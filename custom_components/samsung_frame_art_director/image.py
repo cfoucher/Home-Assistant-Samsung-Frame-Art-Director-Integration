@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from io import BytesIO
 
 from homeassistant.components.image import ImageEntity
 from homeassistant.config_entries import ConfigEntry
@@ -9,11 +10,28 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
+from PIL import Image, ImageOps
 
 from .const import CONF_DUID, DOMAIN
 from .runtime import SamsungFrameConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
+
+PREVIEW_EDGE = 900
+PREVIEW_QUALITY = 82
+
+def _shrink_jpeg(data: bytes) -> bytes:
+    """frameart-preview-patch: return a smaller JPEG copy of the artwork."""
+    try:
+        with Image.open(BytesIO(data)) as raw:
+            image = ImageOps.exif_transpose(raw).convert("RGB")
+            image.thumbnail((PREVIEW_EDGE, PREVIEW_EDGE), Image.LANCZOS)
+            buffer = BytesIO()
+            image.save(buffer, "JPEG", quality=PREVIEW_QUALITY, optimize=True)
+            return buffer.getvalue()
+    except Exception:  # noqa: BLE001
+        return data
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -47,6 +65,8 @@ class SamsungFrameArtImage(ImageEntity):
         )
         self._last_image: bytes | None = None
         self._last_content_id: str | None = None
+        self._preview_source: bytes | None = None
+        self._preview_bytes: bytes | None = None
 
     async def async_image(self) -> bytes | None:
         """Return bytes of image."""
@@ -67,4 +87,12 @@ class SamsungFrameArtImage(ImageEntity):
             self._attr_image_last_updated = dt_util.utcnow()
 
         self._last_image = image_bytes
-        return image_bytes
+        # frameart-preview-patch: serve a smaller copy and cache the encode.
+        if not image_bytes:
+            return None
+        if self._preview_source is not image_bytes:
+            self._preview_bytes = await self.hass.async_add_executor_job(
+                _shrink_jpeg, image_bytes
+            )
+            self._preview_source = image_bytes
+        return self._preview_bytes or image_bytes

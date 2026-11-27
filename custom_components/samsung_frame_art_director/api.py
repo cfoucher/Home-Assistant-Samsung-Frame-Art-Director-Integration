@@ -336,6 +336,8 @@ class SamsungFrameClient:
 
     def _fire_art_changed(self, content_id) -> None:
         """Fire an HA event when the displayed artwork changes (automation hook)."""
+        # frameart-preview-patch: a new artwork means a fresh preview.
+        self._drop_art_preview_cache()
         try:
             self.hass.bus.async_fire(
                 f"{DOMAIN}_art_changed",
@@ -1452,11 +1454,53 @@ class SamsungFrameClient:
         _LOGGER.debug("get_artmode: status=%s on %s", status, self._host)
         return status
 
+    # frameart-preview-patch: read the artwork id Home Assistant already knows.
+    def _known_art_content_id(self) -> str | None:
+        """Return the content id from this entry's media player, if any."""
+        try:
+            db_path = getattr(self, "_db_path", None)
+            if not db_path:
+                return None
+            name = os.path.basename(str(db_path))
+            if not name.startswith("art_library_"):
+                return None
+            entry_id = name[len("art_library_") :].rsplit(".", 1)[0]
+            from homeassistant.helpers import entity_registry as er
+
+            registry = er.async_get(self.hass)
+            for entry in er.async_entries_for_config_entry(registry, entry_id):
+                if entry.domain != "media_player":
+                    continue
+                state = self.hass.states.get(entry.entity_id)
+                if state is None:
+                    continue
+                content_id = state.attributes.get("content_id")
+                if content_id:
+                    return str(content_id)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Art Preview: content id lookup failed: %r", err)
+        return None
+
+    # frameart-preview-patch: forget the preview when the art changes.
+    def _drop_art_preview_cache(self) -> None:
+        """Drop the cached preview so the next request reads the new art."""
+        if hasattr(self, "_art_preview_cache"):
+            del self._art_preview_cache
+        self._art_preview_cache_time = 0.0
+
     async def async_get_current_art(self) -> dict:
         """Fetch info and thumbnail of currently displayed artwork."""
         # Simple caching to avoid over-polling and connection timeouts
         if hasattr(self, "_art_preview_cache") and (monotonic() - self._art_preview_cache_time < ART_PREVIEW_CACHE_SECONDS):
             return self._art_preview_cache
+
+        # frameart-preview-patch: reuse the cached bytes while the media
+        # player reports the same artwork, so a page load opens no TV socket.
+        known = self._known_art_content_id()
+        cached = getattr(self, "_art_preview_cache", None)
+        if known and cached and cached.get("content_id") == known and cached.get("image"):
+            self._art_preview_cache_time = monotonic()
+            return cached
 
         results = {"content_id": None, "image": None}
 
