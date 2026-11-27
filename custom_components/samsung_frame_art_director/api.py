@@ -42,6 +42,10 @@ CONNECTION_ATTEMPT_TIMEOUT_SECONDS = 10
 # The tokenless REST endpoint only has to answer, so it gets a shorter
 # budget than a full authenticated websocket handshake.
 REACHABILITY_PROBE_TIMEOUT_SECONDS = 5
+# frameart-wake-patch: wait for a settled TV before the first websocket.
+WAKE_WAIT_SECONDS = 45
+WAKE_SETTLE_SECONDS = 5
+WAKE_POLL_SECONDS = 5
 ART_OPERATION_TIMEOUT_SECONDS = 15
 ART_PREVIEW_CACHE_SECONDS = 5
 ART_LIBRARY_SCHEMA_VERSION = 1
@@ -1190,6 +1194,11 @@ class SamsungFrameClient:
                 f"No persisted authentication token for {self._host}"
             )
 
+        # frameart-wake-patch: a Frame that is still booting accepts TCP
+        # but stalls the authenticated handshake, and then asks for
+        # approval. Wait for a settled TV before opening any socket.
+        await self._async_wait_for_awake_tv(self._port or 8002)
+
         # Whether the *authenticated* channel ever opened. It separates "the
         # TV never accepted us" from a later failure on an authenticated
         # connection, which is not a pairing problem and must not start reauth.
@@ -1313,6 +1322,53 @@ class SamsungFrameClient:
         raise DeviceUnavailableError(
             f"Unable to validate saved authentication for {self._host}"
         ) from last_error
+
+    # frameart-wake-patch: REST wake gate.
+    async def _async_rest_ready(self, port: int) -> bool:
+        """True only when REST answers and reports the TV powered on."""
+
+        def _probe() -> bool:
+            tv = self._make_tv(port=port, timeout=REACHABILITY_PROBE_TIMEOUT_SECONDS)
+            info = tv.rest_device_info()
+            device = info.get("device") if isinstance(info, dict) else None
+            if not isinstance(device, dict) or not device:
+                return False
+            state = str(device.get("PowerState", "")).strip().lower()
+            return state in ("", "on")
+
+        try:
+            return await self._async_run_blocking_contained(
+                _probe, REACHABILITY_PROBE_TIMEOUT_SECONDS
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "Client: REST wake probe failed host=%s: %r", self._host, err
+            )
+            return False
+
+    async def _async_wait_for_awake_tv(self, port: int) -> None:
+        """Wait for a settled TV so the first websocket cannot prompt."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WAKE_WAIT_SECONDS
+        waited = False
+        while loop.time() < deadline:
+            if await self._async_rest_ready(port):
+                await asyncio.sleep(WAKE_SETTLE_SECONDS)
+                if await self._async_rest_ready(port):
+                    if waited:
+                        _LOGGER.info(
+                            "Client: TV awake after waiting host=%s", self._host
+                        )
+                    return
+            if not waited:
+                _LOGGER.debug(
+                    "Client: waiting for the TV to wake host=%s", self._host
+                )
+                waited = True
+            await asyncio.sleep(WAKE_POLL_SECONDS)
+        raise DeviceUnavailableError(
+            f"{self._host} did not finish waking; skipped the handshake"
+        )
 
     async def _async_device_is_reachable(self, port: int) -> bool:
         """Check REST, then the Remote transport without another pairing attempt.
