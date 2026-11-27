@@ -31,6 +31,22 @@ from custom_components.samsung_frame_art_director.api import (
 from custom_components.samsung_frame_art_director.const import DOMAIN
 
 
+@pytest.fixture(autouse=True)
+def _stub_wake_gate(monkeypatch):
+    """Skip the REST wake gate; it is the subject of tests/test_wake_gate.py.
+
+    The gate runs before the first websocket, so every lifecycle, pairing,
+    and reachability test below would otherwise wait out the 45-second
+    wake deadline (or the 5-second settle) against fake TVs that never
+    report PowerState. The gate's production behaviour is untouched.
+    """
+
+    async def _already_awake(self, port):
+        return None
+
+    monkeypatch.setattr(SamsungFrameClient, "_async_wait_for_awake_tv", _already_awake)
+
+
 def _fake_module(tv_type):
     return SimpleNamespace(SamsungTVWS=tv_type)
 
