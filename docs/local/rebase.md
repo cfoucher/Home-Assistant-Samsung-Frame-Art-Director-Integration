@@ -20,6 +20,12 @@ upstream release the branch sits on, the last part is the local release number.
 4. Resolve conflicts (expected hotspots: `api.py` preview and wake areas,
    `image.py`, `__init__.py` slideshow, `media_player.py`), then
    `git push --force-with-lease origin local`.
+
+   Wake-gate coupling: `async_connect_and_pair` waits for the TV's REST
+   `PowerState` to answer "on" before opening any websocket. That means entry
+   setup depends on the REST endpoint responding; a TV whose REST side stalls
+   keeps retrying `ConfigEntryNotReady` by design — the symptom is repeated
+   setup retries with no reauthentication prompt, never a pairing dialog.
 5. Bump `manifest.json` to `<upstream>.<n>`, then:
    `git add custom_components/samsung_frame_art_director/manifest.json`
    `git commit -m "chore(release): <version>"`

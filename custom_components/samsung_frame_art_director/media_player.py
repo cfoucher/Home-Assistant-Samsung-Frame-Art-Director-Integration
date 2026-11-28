@@ -38,12 +38,15 @@ async def async_setup_entry(
         nonlocal failures
         try:
             data = await client.async_get_state()
-        except Exception:
+        except Exception as err:
             # The TV drops one short-lived socket now and then; one failed poll
             # keeps the previous data so the entity does not flap unavailable.
             failures += 1
             if failures > 1 or coordinator.data is None:
                 raise
+            _LOGGER.debug(
+                "Tolerated poll failure host=%s: %r", client.host, err
+            )
             return coordinator.data
         failures = 0
         return data

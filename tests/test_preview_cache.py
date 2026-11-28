@@ -109,6 +109,36 @@ async def test_preview_without_cache_returns_instead_of_hanging(
     assert result == {"content_id": None, "image": None}
 
 
+def test_art_changed_drops_the_preview_cache():
+    """A new artwork invalidates the cached preview so the next fetch is fresh."""
+    from custom_components.samsung_frame_art_director import api as api_module
+
+    class RecordingBus:
+        def __init__(self):
+            self.events = []
+
+        def async_fire(self, event_type, data=None):
+            self.events.append((event_type, data))
+
+    class FakeHass:
+        def __init__(self):
+            self.bus = RecordingBus()
+
+    fake_hass = FakeHass()
+    client = SamsungFrameClient(fake_hass, "1.2.3.4")
+    client._art_preview_cache = {"content_id": "MY_F0012", "image": b"x"}
+
+    client._fire_art_changed("MY_F0013")
+
+    assert not hasattr(client, "_art_preview_cache")
+    assert fake_hass.bus.events == [
+        (
+            f"{api_module.DOMAIN}_art_changed",
+            {"host": "1.2.3.4", "content_id": "MY_F0013"},
+        )
+    ]
+
+
 async def test_newer_fetch_replaces_the_cache(client, monkeypatch):
     """A second fetch that saw a new artwork must replace the cached preview."""
     from custom_components.samsung_frame_art_director import api as api_module

@@ -1003,6 +1003,11 @@ async def _run_slideshow_job(hass: HomeAssistant, entry: SamsungFrameConfigEntry
 
 async def _do_slideshow_rotation(hass: HomeAssistant, entry: ConfigEntry, client) -> None:
     """Perform a single slideshow rotation (guarded by ``_run_slideshow_job``)."""
+    # Capture runtime once, before any await: an unload during the Art Mode
+    # read must not bring the runtime back from the dead to reset the counter.
+    runtime = entry.runtime_data
+    if runtime is None:
+        return
     # Check if TV is in Art Mode. Do not interrupt movies or wake a fully powered off TV.
     # An unknown status (None) means the TV did not answer: schedule a retry so a
     # single unanswered read does not skip the whole slideshow interval.
@@ -1017,7 +1022,7 @@ async def _do_slideshow_rotation(hass: HomeAssistant, entry: ConfigEntry, client
         if status is None:
             _schedule_slideshow_retry(hass, entry)
         return
-    entry.runtime_data.slideshow_retries = 0
+    runtime.slideshow_retries = 0
 
     source_type = entry.options.get(CONF_SLIDESHOW_SOURCE_TYPE, SLIDESHOW_SOURCE_FOLDER)
     filter_val = entry.options.get(CONF_SLIDESHOW_FILTER)
