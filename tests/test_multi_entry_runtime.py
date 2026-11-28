@@ -77,7 +77,12 @@ async def test_media_player_coordinator_is_owned_by_its_config_entry(hass):
     assert entity.available is True
 
     await entry.runtime_data.coordinator.async_refresh()
-    assert entity.available is False
+    assert entity.available is True
+    assert entry.runtime_data.coordinator.last_update_success is True
+    assert entry.runtime_data.coordinator.data == {
+        "status": "on",
+        "content_id": "MY-FRAME",
+    }
 
     await entry.runtime_data.coordinator.async_refresh()
     assert entity.available is True

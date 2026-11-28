@@ -31,10 +31,22 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Samsung Frame media player from a config entry."""
     client = entry.runtime_data.client
+    failures = 0
 
     async def async_update_data():
         """Fetch art-mode status + current artwork over a single connection."""
-        return await client.async_get_state()
+        nonlocal failures
+        try:
+            data = await client.async_get_state()
+        except Exception:
+            # The TV drops one short-lived socket now and then; one failed poll
+            # keeps the previous data so the entity does not flap unavailable.
+            failures += 1
+            if failures > 1 or coordinator.data is None:
+                raise
+            return coordinator.data
+        failures = 0
+        return data
 
     coordinator = create_entry_coordinator(
         hass,
@@ -87,9 +99,9 @@ class SamsungFrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
     @property
     def state(self):
         """Return the state of the entity based on art mode."""
-        if not self._client.is_connected:
-            return "off"
-
+        # Prefer the coordinator's status: a poll that failed over a dropped
+        # socket still carries the last known art mode, so a cached poll must
+        # not flip the state to off just because the TV socket is closed.
         status = (self.coordinator.data or {}).get("status")
         if status in ("on", "true", "1"):
             return "on"
@@ -105,7 +117,7 @@ class SamsungFrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         status = data.get("status")
         return {
             "art_mode_status": status if status is not None else "unknown",
-            "connected": self._client.is_connected,
+            "connected": self.coordinator.last_update_success and self._client.is_connected,
             "content_id": data.get("content_id"),
         }
 
