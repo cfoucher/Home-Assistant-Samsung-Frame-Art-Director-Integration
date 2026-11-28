@@ -7,7 +7,6 @@ import pytest
 
 from custom_components.samsung_frame_art_director.const import (
     CONF_SLIDESHOW_INTERVAL,
-    SLIDESHOW_INTERVAL_PRESETS,
 )
 from custom_components.samsung_frame_art_director.select import (
     SamsungFrameSlideshowIntervalSelect,
@@ -31,13 +30,20 @@ def test_current_option_maps_minutes(entry):
     assert SamsungFrameSlideshowIntervalSelect(entry).current_option == "2 h"
 
 
-def test_unknown_minutes_fall_back_to_default(entry):
+@pytest.mark.parametrize(
+    ("minutes", "expected"),
+    [
+        (45, "30 min"),  # closest preset not greater than the value
+        (10, "15 min"),  # below the lowest preset: default fallback
+        (500, "6 h"),  # above range: closest preset not greater
+    ],
+)
+def test_non_preset_minutes_resolve_to_closest_preset_or_default(
+    entry, minutes, expected
+):
     """A saved value that is not a preset still yields a valid preset label."""
-    entry.options[CONF_SLIDESHOW_INTERVAL] = 30  # not a preset
-    assert (
-        SamsungFrameSlideshowIntervalSelect(entry).current_option
-        in SLIDESHOW_INTERVAL_PRESETS
-    )
+    entry.options[CONF_SLIDESHOW_INTERVAL] = minutes
+    assert SamsungFrameSlideshowIntervalSelect(entry).current_option == expected
 
 
 async def test_select_option_writes_minutes(entry, hass):
