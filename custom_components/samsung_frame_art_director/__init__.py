@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers.event import async_call_later
 
 from .const import (
     CONF_INBOX_DIR,
@@ -83,6 +84,36 @@ MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_REMOTE_REDIRECTS = 5
 MIN_KEY_HOLD_SECONDS = 0.1
 MAX_KEY_HOLD_SECONDS = 30.0
+
+# When a slideshow tick cannot read Art Mode (the TV did not answer), retry
+# the tick later instead of skipping the whole interval. A drop can otherwise
+# leave one piece of art on the Frame for hours.
+SLIDESHOW_RETRY_SECONDS = 300
+SLIDESHOW_MAX_RETRIES = 3
+
+
+def _schedule_slideshow_retry(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> None:
+    """Schedule one deferred slideshow tick after an unknown Art Mode read."""
+    runtime = entry.runtime_data
+    if runtime is None:
+        _LOGGER.debug("Slideshow retry skipped: entry already unloaded")
+        return
+    if runtime.slideshow_retries >= SLIDESHOW_MAX_RETRIES:
+        _LOGGER.warning(
+            "Slideshow: giving up after %s retries without an Art Mode answer",
+            SLIDESHOW_MAX_RETRIES,
+        )
+        return
+    runtime.slideshow_retries += 1
+
+    def _retry_tick(_now) -> None:
+        runtime.retry_unsub = None
+        if entry.runtime_data is None:
+            _LOGGER.debug("Slideshow retry skipped: entry unloaded since it was scheduled")
+            return
+        hass.async_create_task(_run_slideshow_job(hass, entry))
+
+    runtime.retry_unsub = async_call_later(hass, SLIDESHOW_RETRY_SECONDS, _retry_tick)
 
 
 def _cleanup_params(entry: ConfigEntry, overrides=None) -> dict:
@@ -973,14 +1004,20 @@ async def _run_slideshow_job(hass: HomeAssistant, entry: SamsungFrameConfigEntry
 async def _do_slideshow_rotation(hass: HomeAssistant, entry: ConfigEntry, client) -> None:
     """Perform a single slideshow rotation (guarded by ``_run_slideshow_job``)."""
     # Check if TV is in Art Mode. Do not interrupt movies or wake a fully powered off TV.
+    # An unknown status (None) means the TV did not answer: schedule a retry so a
+    # single unanswered read does not skip the whole slideshow interval.
     try:
         status = await client.async_get_artmode_status()
-        if status not in ("on", "true", "1"):
-            _LOGGER.debug("Slideshow skipped: TV is not in Art Mode (status=%s)", status)
-            return
     except Exception as e:
         _LOGGER.debug("Slideshow skipped: Could not determine Art Mode status: %s", e)
+        _schedule_slideshow_retry(hass, entry)
         return
+    if status not in ("on", "true", "1"):
+        _LOGGER.debug("Slideshow skipped: TV is not in Art Mode (status=%s)", status)
+        if status is None:
+            _schedule_slideshow_retry(hass, entry)
+        return
+    entry.runtime_data.slideshow_retries = 0
 
     source_type = entry.options.get(CONF_SLIDESHOW_SOURCE_TYPE, SLIDESHOW_SOURCE_FOLDER)
     filter_val = entry.options.get(CONF_SLIDESHOW_FILTER)
@@ -1056,6 +1093,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     if runtime.timer_unsub:
         runtime.timer_unsub()
         runtime.timer_unsub = None
+    if runtime.retry_unsub:
+        runtime.retry_unsub()
+        runtime.retry_unsub = None
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:

@@ -22,6 +22,8 @@ class SamsungFrameRuntimeData:
     coordinator: DataUpdateCoordinator[dict[str, Any]] | None = None
     timer_unsub: Callable[[], None] | None = None
     slideshow_running: bool = False
+    slideshow_retries: int = 0
+    retry_unsub: Callable[[], None] | None = None
 
 
 type SamsungFrameConfigEntry = ConfigEntry[SamsungFrameRuntimeData]
