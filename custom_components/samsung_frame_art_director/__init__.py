@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
 
 # Qualified: importing the ``library_runtime`` submodule rebinds that name
@@ -48,7 +49,7 @@ from .file_access import (
     is_local_media_identifier,
     resolve_upload_source,
 )
-from .frame_runtime import TICK_DONE, TICK_UNKNOWN, FrameRuntime
+from .frame_runtime import TICK_DONE, TICK_UNKNOWN, FrameRuntime, windows_from_options
 from .ip_control_actions import (
     IP_CONTROL_ACTIONS,
     async_execute_ip_control_action,
@@ -79,7 +80,24 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
     return True
 
 
-PLATFORMS = ["media_player", "number", "switch", "select", "text", "image", "sensor"]
+PLATFORMS = ["media_player", "number", "switch", "select", "text", "image", "sensor", "button"]
+
+# Frame entities the playlist superseded: (platform, unique ID suffix).
+SUPERSEDED_ENTITIES = (
+    ("text", "slideshow_filter"),
+    ("select", "slideshow_source"),
+    ("switch", "favorites_filter"),
+)
+
+
+def _remove_superseded_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Drop registry entries of superseded frame entities. Idempotent."""
+    registry = er.async_get(hass)
+    for platform, suffix in SUPERSEDED_ENTITIES:
+        entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{entry.entry_id}_{suffix}")
+        if entity_id is not None:
+            _LOGGER.info("Removing superseded entity %s", entity_id)
+            registry.async_remove(entity_id)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1008,6 +1026,7 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     # Load before registering: the sync must never see an unloaded (empty)
     # playlist, or its needed set would evict this frame's cache window.
     frame = FrameRuntime(hass, entry, client, library, entry_db_path)
+    frame.set_windows(windows_from_options(entry.options))
     try:
         await frame.async_load()
     except Exception as err:  # noqa: BLE001
@@ -1016,6 +1035,7 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     frame.restart_timer = partial(_reload_slideshow_timer, hass, entry)
     entry.runtime_data = SamsungFrameRuntimeData(client=client, frame=frame)
     library.register_frame(entry.entry_id, frame)
+    _remove_superseded_entities(hass, entry)
 
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -1044,7 +1064,14 @@ async def async_update_options(hass: HomeAssistant, entry: SamsungFrameConfigEnt
     # If connection-critical options were in 'options', we would check them here.
 
     # Re-apply runtime client preferences
-    entry.runtime_data.client.set_resize_mode(entry.options.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE))
+    runtime = entry.runtime_data
+    if runtime is None:
+        return
+    runtime.client.set_resize_mode(entry.options.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE))
+
+    # Window sizes apply in place (a no-op when the entity already applied them).
+    if runtime.frame is not None:
+        runtime.frame.apply_windows(windows_from_options(entry.options))
 
     # Reload slideshow timer directly
     await _reload_slideshow_timer(hass, entry)

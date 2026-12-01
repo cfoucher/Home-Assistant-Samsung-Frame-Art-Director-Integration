@@ -34,6 +34,13 @@ CONF_CLIENT_KEYS = "client_keys"
 CONF_EXPORT_DIR = "export_dir"
 CONF_THUMBS_DIR = "thumbs_dir"
 DEFAULT_LOOPBACK_PORT = 8123
+# Frame prefetch windows (frame entry options).
+CONF_TV_WINDOW = "tv_window"
+CONF_HA_WINDOW = "ha_window"
+DEFAULT_TV_WINDOW = 15
+DEFAULT_HA_WINDOW = 15
+MAX_TV_WINDOW = 50
+MAX_HA_WINDOW = 100
 
 # Pairing / methods / results aligned with official approach
 METHOD_WEBSOCKET = "websocket"

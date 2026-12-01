@@ -25,16 +25,22 @@ import asyncio
 import logging
 import random
 import sqlite3
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
 from . import frame_store, replica
 from . import playlist as pl
-from .const import resolve_matte
+from .const import (
+    CONF_HA_WINDOW,
+    CONF_TV_WINDOW,
+    DEFAULT_HA_WINDOW,
+    DEFAULT_TV_WINDOW,
+    resolve_matte,
+)
 from .database import sqlite_connection
 from .playlist import Playlist
 from .rules import (
@@ -88,6 +94,21 @@ def _tags(raw: str | None) -> set[str]:
     return {name for part in (raw or "").split(",") if (name := normalize_tag(part))}
 
 
+def windows_from_options(options: Mapping[str, Any]) -> WindowConfig:
+    """The frame's window sizes from its entry options (defaults when unset)."""
+
+    def _size(key: str, default: int) -> int:
+        try:
+            return max(0, int(options.get(key, default)))
+        except (TypeError, ValueError):
+            return default
+
+    return WindowConfig(
+        tv=_size(CONF_TV_WINDOW, DEFAULT_TV_WINDOW),
+        ha=_size(CONF_HA_WINDOW, DEFAULT_HA_WINDOW),
+    )
+
+
 class FrameRuntime:
     """Playlist, display, fill and trim for one frame (implements ``FrameSyncView``)."""
 
@@ -119,6 +140,30 @@ class FrameRuntime:
         self._closed = False
         # Re-arms the slideshow interval timer; set by the frame entry setup.
         self.restart_timer: Callable[[], Awaitable[None]] | None = None
+        # Entities that follow the playlist, the rule and the TV uploads.
+        self._listeners: list[Callable[[], None]] = []
+
+    # -- listeners ------------------------------------------------------------
+
+    @callback
+    def async_add_listener(self, update: Callable[[], None]) -> CALLBACK_TYPE:
+        """Call ``update`` after every playlist, rule or upload change."""
+        self._listeners.append(update)
+
+        @callback
+        def _remove() -> None:
+            if update in self._listeners:
+                self._listeners.remove(update)
+
+        return _remove
+
+    @callback
+    def _notify(self) -> None:
+        for update in list(self._listeners):
+            try:
+                update()
+            except Exception:  # noqa: BLE001 - one entity must not stop the others
+                _LOGGER.exception("Frame %s: listener failed", self.entry.title)
 
     # -- FrameSyncView --------------------------------------------------------
 
@@ -132,8 +177,35 @@ class FrameRuntime:
     def set_windows(self, cfg: WindowConfig) -> None:
         self._windows = cfg
 
+    def apply_windows(self, cfg: WindowConfig) -> bool:
+        """Use new window sizes; the cache and the TV follow. False when unchanged."""
+        if cfg == self._windows:
+            return False
+        self._windows = cfg
+        self.request_sync()
+        self.request_fill()
+        return True
+
     def rule(self) -> str:
         return self._rule
+
+    async def presence(self) -> tuple[int, int]:
+        """(on the TV, in the cache) counts for the playlist's items."""
+        names = list(self._playlist.names)
+        uploaded = await self._uploaded()
+        cache = self.library.cache
+
+        def _cached() -> int:
+            count = 0
+            for name in names:
+                try:
+                    count += cache.has(name)
+                except (ValueError, OSError):
+                    continue
+            return count
+
+        cached = await self.hass.async_add_executor_job(_cached)
+        return sum(1 for name in names if name in uploaded), cached
 
     async def on_library_changed(self, result: ApplyResult) -> None:
         """Recompute membership with the stored rule after a replica change."""
@@ -167,15 +239,17 @@ class FrameRuntime:
             snapshot = self.playlist()
             await self._db(frame_store.save_playlist, snapshot)
 
-    def _request_sync(self) -> None:
+    def request_sync(self) -> None:
+        """Ask the library sync for a run, so the cache window follows."""
         if not self._closed:
             self.library.sync.request_run()
 
     async def _changed(self) -> None:
         """After any playlist change: save, and let the cache and TV windows follow."""
         await self._persist()
-        self._request_sync()
+        self.request_sync()
         self.request_fill()
+        self._notify()
 
     async def async_shutdown(self) -> None:
         """Stop background fills; afterwards nothing new starts."""
@@ -435,8 +509,12 @@ class FrameRuntime:
                 await self.client.async_reconcile_on_tv()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Frame %s: reconcile failed: %s", self.entry.title, err)
-            await self._fill()
-            await self._trim()
+            try:
+                await self._fill()
+                await self._trim()
+            finally:
+                # The on-TV count changed.
+                self._notify()
 
     async def _plan(self):
         uploaded = await self._uploaded()

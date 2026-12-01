@@ -1,66 +1,80 @@
-"""Text platform for Samsung Frame Art Director."""
+"""Text platform: the frame's rotation rule."""
+
+from __future__ import annotations
+
 import logging
 
+from homeassistant.components import persistent_notification
 from homeassistant.components.text import TextEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_DUID, CONF_SLIDESHOW_FILTER, DOMAIN
+from .frame_runtime import FrameRuntime
+from .runtime import SamsungFrameConfigEntry, frame_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
 
+def rule_error_notification_id(entry_id: str) -> str:
+    return f"frame_rule_error_{entry_id}"
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: SamsungFrameConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the text platform."""
-    _LOGGER.debug("Setting up text platform for entry: %s", entry.entry_id)
-    async_add_entities([SamsungFrameSlideshowFilterText(entry)], True)
+    frame = entry.runtime_data.frame
+    if frame is None:
+        return
+    async_add_entities([FrameRotationRuleText(entry, frame)])
 
 
-class SamsungFrameSlideshowFilterText(TextEntity):
-    """Text entity to filter slideshow (Folder filters or Tag list)."""
+class FrameRotationRuleText(TextEntity):
+    """The rotation rule (``a+b-c, favorites``); the frame DB holds the value."""
 
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_name = "Slideshow Filter"
+    _attr_name = "Rotation Rule"
     _attr_icon = "mdi:filter-variant"
+    _attr_should_poll = False
     _attr_native_min = 0
     _attr_native_max = 255
 
-    def __init__(self, entry: ConfigEntry) -> None:
-        """Initialize the text entity."""
+    def __init__(self, entry: SamsungFrameConfigEntry, frame: FrameRuntime) -> None:
         self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_slideshow_filter"
-        # Use duid for device identifiers to ensure all platforms group together
-        device_id = entry.data.get(CONF_DUID) or entry.entry_id
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device_id)},
-            name=entry.title,
-            manufacturer="Samsung",
-            model="The Frame",
-        )
+        self._frame = frame
+        self._attr_unique_id = f"{entry.entry_id}_rotation_rule"
+        self._attr_device_info = frame_device_info(entry)
 
     @property
     def native_value(self) -> str:
-        """Return the value reported by the text entity."""
-        # Fallback for folder: use the old key if new filter is empty, for backward compatibility
-        val = self._entry.options.get(CONF_SLIDESHOW_FILTER)
-        if val is None:
-            val = ""
-        return val
+        return self._frame.rule()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # The rule can also change through the set_rule action.
+        self.async_on_remove(self._frame.async_add_listener(self._handle_change))
+
+    @callback
+    def _handle_change(self) -> None:
+        self.async_write_ha_state()
 
     async def async_set_value(self, value: str) -> None:
-        """Change the value."""
-        new_data = {**self._entry.options}
-        new_data[CONF_SLIDESHOW_FILTER] = value
-
-        self.hass.config_entries.async_update_entry(
-            self._entry, options=new_data
-        )
+        """Apply the rule; on error keep the old rule and say why."""
+        note_id = rule_error_notification_id(self._entry.entry_id)
+        error = await self._frame.set_rule(value)
+        if error:
+            persistent_notification.async_create(
+                self.hass,
+                error,
+                title=f"{self._entry.title}: rotation rule not applied",
+                notification_id=note_id,
+            )
+            self.async_write_ha_state()
+            raise HomeAssistantError(error)
+        persistent_notification.async_dismiss(self.hass, note_id)
         self.async_write_ha_state()

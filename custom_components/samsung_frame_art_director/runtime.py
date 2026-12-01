@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.device_registry import DeviceInfo
+
+from .const import CONF_DUID, DOMAIN
 
 if TYPE_CHECKING:
     from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -29,3 +32,13 @@ class SamsungFrameRuntimeData:
 
 
 type SamsungFrameConfigEntry = ConfigEntry[SamsungFrameRuntimeData]
+
+
+def frame_device_info(entry: ConfigEntry) -> DeviceInfo:
+    """The frame's device, shared by every platform (keyed by DUID when known)."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, entry.data.get(CONF_DUID) or entry.entry_id)},
+        name=entry.title,
+        manufacturer="Samsung",
+        model="The Frame",
+    )

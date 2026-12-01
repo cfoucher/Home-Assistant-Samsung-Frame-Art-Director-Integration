@@ -62,6 +62,9 @@ _LOGGER = logging.getLogger(__name__)
 _GIB = 1024**3
 _MIB = 1024**2
 
+# The library entry's own entities (the sync status sensor).
+LIBRARY_PLATFORMS = ["sensor"]
+
 
 @dataclass
 class PrimaryState:
@@ -268,6 +271,11 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     runtime.unsubs.append(async_at_started(hass, _start))
     entry.async_on_unload(entry.add_update_listener(_async_library_updated))
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, LIBRARY_PLATFORMS)
+    except Exception:
+        await _async_teardown(hass, entry, runtime)
+        raise
 
     # Frames set up before the library failed as not ready, and loaded frames
     # hold the old runtime: set each of them up again once.
@@ -277,11 +285,8 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def async_unload_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def _async_teardown(hass: HomeAssistant, entry: ConfigEntry, runtime: LibraryRuntime) -> None:
     """Stop the sync and the primary's duties and drop the runtime."""
-    runtime: LibraryRuntime | None = entry.runtime_data
-    if runtime is None:
-        return True
     while runtime.unsubs:
         runtime.unsubs.pop()()
     await runtime.sync.async_stop()
@@ -291,6 +296,16 @@ async def async_unload_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if runtime.primary is not None:
         data.pop(SHARE_CONTEXT_KEY, None)
     entry.runtime_data = None
+
+
+async def async_unload_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Stop the sync and the primary's duties and drop the runtime."""
+    runtime: LibraryRuntime | None = entry.runtime_data
+    if runtime is None:
+        return True
+    if not await hass.config_entries.async_unload_platforms(entry, LIBRARY_PLATFORMS):
+        return False
+    await _async_teardown(hass, entry, runtime)
     # Loaded frames hold this runtime: set them up again, so they wait (not
     # ready) until the library is back and then attach to the new runtime.
     if not hass.is_stopping:

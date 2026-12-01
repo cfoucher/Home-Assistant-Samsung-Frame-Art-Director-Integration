@@ -19,8 +19,8 @@ from custom_components.samsung_frame_art_director.sensor import (
 )
 
 
-async def test_library_sensor_uses_renamed_filter_owned_by_its_entry(hass):
-    """Each Frame library follows its own stable filter entity identity."""
+async def test_library_sensor_ignores_superseded_filter_and_counts_replica(hass):
+    """The slideshow filter is gone: the gallery lists every row; the state is the replica size."""
     client = MagicMock()
     client.async_get_library_data = AsyncMock(
         return_value={
@@ -66,10 +66,13 @@ async def test_library_sensor_uses_renamed_filter_owned_by_its_entry(hass):
         await async_setup_entry(hass, entry, add_entities)
 
     sensor = add_entities.call_args.args[0][0]
-    assert sensor.coordinator.data["filtered_count"] == 1
+    assert sensor.coordinator.data["filtered_count"] == 2
     assert [item["id"] for item in sensor.coordinator.data["items"]] == [
-        "local-nature"
+        "local-nature",
+        "local-city",
     ]
+    # The stand-in library's replica is empty.
+    assert sensor.native_value == 0
 
 
 def test_large_gallery_stays_live_without_entering_recorder_history():

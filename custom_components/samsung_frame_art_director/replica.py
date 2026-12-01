@@ -139,6 +139,11 @@ def all_rows(conn: sqlite3.Connection) -> list[dict]:
     ]
 
 
+def count(conn: sqlite3.Connection) -> int:
+    """Return the number of replica rows."""
+    return conn.execute("SELECT COUNT(*) FROM replica").fetchone()[0]
+
+
 def row(conn: sqlite3.Connection, name: str) -> dict | None:
     """Return one replica row, or None if the name is unknown."""
     item = conn.execute(
