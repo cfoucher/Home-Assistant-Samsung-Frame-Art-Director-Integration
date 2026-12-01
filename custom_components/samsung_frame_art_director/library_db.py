@@ -16,6 +16,10 @@ from dataclasses import dataclass, field
 
 _LOGGER = logging.getLogger(__name__)
 
+# Tables that exist only in the shared library database. A per-frame copy
+# would shadow them through an ATTACH (see database._prepare_entry_database).
+SHARED_LIBRARY_TABLES = ("local_art", "library_meta", "local_art_deleted")
+
 ROW_FIELDS = (
     "name",
     "tags",
@@ -235,10 +239,45 @@ def _create_triggers(conn: sqlite3.Connection) -> None:
     )
 
 
+def library_schema(conn: sqlite3.Connection) -> str:
+    """Return the schema holding the authoritative library tables.
+
+    The integration's normal connection opens a per-frame database and
+    attaches the shared library as ``shared_local``. Unqualified names would
+    resolve to ``main`` first, so readers qualify every table with the schema
+    that actually holds ``local_art`` *and* ``library_meta``.
+    """
+    candidates = []
+    for _seq, name, _file in conn.execute("PRAGMA database_list").fetchall():
+        if name == "temp":
+            continue
+        quoted = name.replace('"', '""')
+        tables = {
+            row[0]
+            for row in conn.execute(
+                f'SELECT name FROM "{quoted}".sqlite_master '
+                "WHERE type = 'table' AND name IN (?, ?, ?)",
+                SHARED_LIBRARY_TABLES,
+            )
+        }
+        if tables.issuperset(SHARED_LIBRARY_TABLES):
+            candidates.append(name)
+    if len(candidates) != 1:
+        raise sqlite3.OperationalError(
+            "expected exactly one database with the library revision tables, "
+            f"found {candidates or 'none'}"
+        )
+    return candidates[0]
+
+
+def _q(conn: sqlite3.Connection) -> str:
+    return '"' + library_schema(conn).replace('"', '""') + '".'
+
+
 def current_epoch(conn: sqlite3.Connection) -> str:
     """Return the library epoch; a new epoch invalidates replica revisions."""
     row = conn.execute(
-        "SELECT value FROM library_meta WHERE key = 'epoch'"
+        f"SELECT value FROM {_q(conn)}library_meta WHERE key = 'epoch'"
     ).fetchone()
     return row[0]
 
@@ -246,7 +285,7 @@ def current_epoch(conn: sqlite3.Connection) -> str:
 def max_revision(conn: sqlite3.Connection) -> int:
     """Return the newest revision assigned to a row or a tombstone (0 if none)."""
     row = conn.execute(
-        "SELECT value FROM library_meta WHERE key = 'next_revision'"
+        f"SELECT value FROM {_q(conn)}library_meta WHERE key = 'next_revision'"
     ).fetchone()
     return int(row[0]) - 1
 
@@ -255,7 +294,8 @@ def rotate_epoch(conn: sqlite3.Connection) -> str:
     """Start a new epoch (after a restore) so every replica resyncs fully."""
     epoch = secrets.token_hex(16)
     conn.execute(
-        "INSERT OR REPLACE INTO library_meta (key, value) VALUES ('epoch', ?)",
+        f"INSERT OR REPLACE INTO {_q(conn)}library_meta (key, value) "
+        "VALUES ('epoch', ?)",
         (epoch,),
     )
     return epoch
@@ -265,11 +305,13 @@ def changes_since(
     conn: sqlite3.Connection, since: int | None, epoch: str | None
 ) -> ChangeSet:
     """Return what changed after ``since``, or everything when that is unsafe."""
+    schema = _q(conn)
     current = current_epoch(conn)
     revision = max_revision(conn)
     full = since is None or epoch != current or since > revision
     select = (
-        f"SELECT {', '.join(ROW_FIELDS)} FROM local_art WHERE name IS NOT NULL"
+        f"SELECT {', '.join(ROW_FIELDS)} FROM {schema}local_art "
+        "WHERE name IS NOT NULL"
     )
     if full:
         cursor = conn.execute(f"{select} ORDER BY revision, name")
@@ -281,8 +323,8 @@ def changes_since(
         deleted = [
             row[0]
             for row in conn.execute(
-                "SELECT name FROM local_art_deleted WHERE revision > ? "
-                "ORDER BY revision, name",
+                f"SELECT name FROM {schema}local_art_deleted "
+                "WHERE revision > ? ORDER BY revision, name",
                 (since,),
             )
         ]

@@ -9,11 +9,15 @@ from contextlib import closing
 import pytest
 
 from custom_components.samsung_frame_art_director.api import SamsungFrameClient
+from custom_components.samsung_frame_art_director.database import (
+    _prepare_entry_database,
+)
 from custom_components.samsung_frame_art_director.library_db import (
     ChangeSet,
     changes_since,
     current_epoch,
     ensure_revision_schema,
+    library_schema,
     max_revision,
     rotate_epoch,
 )
@@ -243,6 +247,92 @@ async def test_api_schema_setup_adds_revisions(hass, tmp_path, shared):
         cs = changes_since(conn, None, None)
         assert [(r["name"], r["tags"]) for r in cs.rows] == [("api.jpg", "t")]
         assert cs.revision == max_revision(conn) >= 1
+
+
+async def _client_with_stale_frame_copy(hass, tmp_path):
+    """Shared library plus a per-frame DB copied from it before cleanup."""
+    shared = tmp_path / "shared.db"
+    frame = tmp_path / "frame.db"
+    seed = SamsungFrameClient(hass, "seed")
+    seed.set_db_path(str(shared))
+    await seed.async_initialize_database()
+    # Old _prepare_entry_database: copy everything, drop only local_art.
+    with closing(sqlite3.connect(shared)) as src, closing(
+        sqlite3.connect(frame)
+    ) as dst:
+        src.backup(dst)
+        dst.execute("DROP TABLE local_art")
+        dst.commit()
+
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(frame))
+    client.set_local_db_path(str(shared))
+    await client.async_initialize_database()
+    await client.async_add_local_art(f"{LIB}/one.jpg", "t", "d", 1, 1, 3)
+    return client, shared
+
+
+async def test_reads_through_get_db_use_shared_library(hass, tmp_path):
+    client, shared = await _client_with_stale_frame_copy(hass, tmp_path)
+    with closing(sqlite3.connect(shared)) as direct:
+        expected_rev = max_revision(direct)
+        expected_epoch = current_epoch(direct)
+    assert expected_rev >= 1
+
+    with client._get_db() as conn:
+        assert library_schema(conn) == "shared_local"
+        assert max_revision(conn) == expected_rev
+        assert current_epoch(conn) == expected_epoch
+        cs = changes_since(conn, 0, expected_epoch)
+        assert not cs.full and cs.revision == expected_rev
+        assert [r["name"] for r in cs.rows] == ["one.jpg"]
+        conn.execute("DELETE FROM shared_local.local_art")
+        assert changes_since(conn, expected_rev, expected_epoch).deleted == [
+            "one.jpg"
+        ]
+        new_epoch = rotate_epoch(conn)
+    with closing(sqlite3.connect(shared)) as direct:
+        assert current_epoch(direct) == new_epoch
+
+
+def test_library_schema_refuses_ambiguous_connection(tmp_path):
+    conn = _db(tmp_path)
+    other = tmp_path / "other.db"
+    _db_at(other)
+    conn.execute("ATTACH DATABASE ? AS other", (str(other),))
+    with pytest.raises(sqlite3.OperationalError):
+        max_revision(conn)
+
+
+def _db_at(path) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(_LOCAL_ART_DDL)
+        ensure_revision_schema(conn)
+        conn.commit()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_prepare_entry_database_drops_shared_library_tables(tmp_path, existing):
+    legacy = tmp_path / "art_library.db"
+    entry = tmp_path / "art_library_entry.db"
+    _db_at(legacy)
+    if existing:
+        # A per-frame DB that an older build copied in full.
+        with closing(sqlite3.connect(legacy)) as src, closing(
+            sqlite3.connect(entry)
+        ) as dst:
+            src.backup(dst)
+    _prepare_entry_database(str(legacy), str(entry))
+    with closing(sqlite3.connect(entry)) as conn:
+        names = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    assert not names & {"local_art", "library_meta", "local_art_deleted"}
+    with closing(sqlite3.connect(legacy)) as conn:
+        assert max_revision(conn) == 0
 
 
 def test_rotate_epoch_changes_epoch(tmp_path):
