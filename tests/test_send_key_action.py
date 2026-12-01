@@ -14,7 +14,7 @@ from custom_components.samsung_frame_art_director.const import DOMAIN
 @pytest.fixture
 async def send_key_action(hass):
     """Register the action with one loaded Frame and return its boundary."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     client = MagicMock()
     client.host = "frame.local"

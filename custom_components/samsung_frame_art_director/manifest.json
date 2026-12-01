@@ -1,13 +1,13 @@
 {
   "domain": "samsung_frame_art_director",
   "name": "Frame Curator",
-  "after_dependencies": ["wake_on_lan"],
+  "after_dependencies": ["frontend", "wake_on_lan"],
   "codeowners": [
     "@cfoucher",
     "@janstrm"
   ],
   "config_flow": true,
-  "dependencies": ["http", "media_source"],
+  "dependencies": ["http", "lovelace", "media_source"],
   "dhcp": [
     {
       "hostname": "samsung*"

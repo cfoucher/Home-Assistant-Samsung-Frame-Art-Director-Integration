@@ -70,6 +70,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 async def async_setup(hass: HomeAssistant, config) -> bool:
     """Set up domain-wide interfaces shared by every Frame entry."""
+    from .frontend import async_register_frontend
     from .index import async_setup_index
     from .share_api import register_share_views
     from .views import SamsungFrameThumbnailView
@@ -80,6 +81,8 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
     async_setup_index(hass)
     _register_domain_actions(hass)
     _register_domain_websocket(hass)
+    # The dashboard card ships with the integration.
+    await async_register_frontend(hass)
     return True
 
 

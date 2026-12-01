@@ -12,7 +12,7 @@ from custom_components.samsung_frame_art_director.curator import ContentCurator
 
 
 async def test_tagging_action_uses_selected_entry_and_reports_result(hass):
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     await async_setup(hass, {})
     target = SimpleNamespace(entry=object(), runtime=SimpleNamespace(client=object()))
     with (

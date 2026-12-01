@@ -53,7 +53,7 @@ def _fake_module(tv_type):
 
 async def test_domain_setup_registers_shared_interfaces(hass):
     """The domain owns shared HTTP and action interfaces."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
 
     assert await async_setup(hass, {})
 
@@ -98,7 +98,7 @@ async def test_domain_setup_registers_shared_interfaces(hass):
 
 async def test_domain_setup_registers_websocket_interface(hass):
     """The gallery and card index WebSocket commands are owned by domain setup."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
 
     with patch(
         "homeassistant.components.websocket_api.async_register_command"
@@ -1118,7 +1118,7 @@ async def test_state_poll_and_setting_call_share_one_serialization_lock(hass):
 
 async def test_setup_stops_before_tv_connection_when_database_init_fails(hass):
     """A broken library database is a visible, retryable setup failure."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"host": "frame.local", "port": 8002, "token": "SAVED"},
@@ -1184,7 +1184,7 @@ async def test_platform_setup_failure_clears_partial_runtime(hass):
 
 async def test_config_entry_owns_and_cleans_up_its_runtime(hass):
     """A loaded entry retains and disconnects its own Frame client."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"host": "frame.local", "port": 8002, "token": "SAVED"},
@@ -1224,7 +1224,7 @@ async def test_config_entry_owns_and_cleans_up_its_runtime(hass):
 
 async def test_action_rejects_an_unknown_target(hass):
     """An action never reports success for an unresolved Frame entity."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     entry = MockConfigEntry(
         domain=DOMAIN,

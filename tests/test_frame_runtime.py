@@ -612,7 +612,7 @@ async def test_frame_setup_loads_playlist_before_registering(hass, tmp_path, lib
 
 @pytest.fixture
 async def services(hass, frame):
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await api_init.async_setup(hass, {})
     return frame
 

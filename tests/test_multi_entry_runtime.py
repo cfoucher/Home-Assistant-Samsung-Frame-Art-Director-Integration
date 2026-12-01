@@ -140,7 +140,7 @@ async def test_setup_migrates_legacy_database_into_entry_owned_database(
 
 async def test_unloading_one_frame_keeps_actions_for_the_remaining_runtime(hass):
     """An unloaded runtime cannot make the remaining Frame target ambiguous."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     first_entry = MockConfigEntry(
         domain=DOMAIN,
@@ -240,7 +240,7 @@ async def test_websocket_library_selects_one_frame_by_config_entry_id(hass):
     )
     first_entry.runtime_data = SamsungFrameRuntimeData(client=first_client)
     second_entry.runtime_data = SamsungFrameRuntimeData(client=second_client)
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
 
     with (
         patch(
@@ -287,7 +287,7 @@ async def test_websocket_library_selects_one_frame_by_config_entry_id(hass):
 
 async def test_change_gallery_page_uses_renamed_controls_of_targeted_frame(hass):
     """Gallery paging follows stable entry ownership after entity renames."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -341,7 +341,7 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
     hass,
 ):
     """Targeted actions cannot leak calls or options between two Frames."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     first_entry = MockConfigEntry(
         domain=DOMAIN,

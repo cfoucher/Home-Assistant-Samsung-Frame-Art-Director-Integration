@@ -122,7 +122,7 @@ async def test_guard_allows_small_delete(hass, tmp_path):
 
 
 async def test_sync_library_action_passes_confirm(hass):
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     target = SimpleNamespace(entry=object(), runtime=SimpleNamespace(client=object()))
     result = {"added": 0, "stale_removed": 21, "duplicates_removed": 0}

@@ -82,7 +82,7 @@ class _FakeSession:
 @pytest.fixture
 async def upload_service(hass):
     """Register upload_art with the TV and network boundaries replaced."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     client = MagicMock()
     client.host = "frame.local"

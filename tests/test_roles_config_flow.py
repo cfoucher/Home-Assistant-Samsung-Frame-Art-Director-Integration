@@ -423,7 +423,7 @@ async def test_curator_falls_back_to_frame_options_without_library(hass):
     "service", ["process_inbox", "tag_untagged", "sync_library", "purge_database"]
 )
 async def test_primary_only_services_rejected_on_client(hass, service):
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     _library_entry(role=ROLE_CLIENT).add_to_hass(hass)
     client = MagicMock()

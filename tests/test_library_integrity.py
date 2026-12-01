@@ -17,7 +17,7 @@ from custom_components.samsung_frame_art_director.const import (
 
 async def test_sync_library_action_reports_curator_result(hass):
     """The public action reports every completed synchronization phase."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     client = MagicMock()
     client.host = "frame.local"

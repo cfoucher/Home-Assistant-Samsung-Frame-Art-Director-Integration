@@ -8,7 +8,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.exceptions import ServiceValidationError
@@ -158,7 +158,7 @@ def _install_primary(hass, tmp_path, count: int = 3):
 
 async def test_restore_replace_rotates_epoch(hass, tmp_path):
     db, export_dir, library_dir = _install_primary(hass, tmp_path)
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     await hass.async_add_executor_job(write_export, str(db), export_dir, NOW)
     exported = _rows(db)
@@ -201,7 +201,7 @@ async def test_restore_replace_rotates_epoch(hass, tmp_path):
 
 async def test_restore_refused_on_client_and_for_live_target(hass, tmp_path):
     db, _export_dir, _library_dir = _install_primary(hass, tmp_path)
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     with pytest.raises(ServiceValidationError, match="live database"):
         await hass.services.async_call(
@@ -316,7 +316,7 @@ async def test_export_shrink_repair_cleared_after_normal_export(hass, tmp_path):
 
 async def test_export_now_accepts_shrink(hass, tmp_path):
     db, export_dir, _library_dir = _install_primary(hass, tmp_path, count=100)
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     first = await hass.services.async_call(
         DOMAIN, "export_now", {}, blocking=True, return_response=True
