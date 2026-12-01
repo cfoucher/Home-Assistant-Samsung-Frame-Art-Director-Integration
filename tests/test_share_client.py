@@ -1,0 +1,122 @@
+"""Tests for the share API client used by every box."""
+
+from __future__ import annotations
+
+import aiohttp
+import pytest
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from custom_components.samsung_frame_art_director.share_client import (
+    ShareClient,
+    SourceError,
+)
+
+BASE = "https://frameart.example.test"
+PREFIX = f"{BASE}/api/samsung_frame_art_director/share"
+KEY = "s3cret-client-key-value"
+
+
+def _client(hass, base: str = BASE) -> ShareClient:
+    return ShareClient(async_get_clientsession(hass), base, KEY)
+
+
+async def test_fetch_changes_304_returns_none(hass, aioclient_mock):
+    aioclient_mock.get(f"{PREFIX}/library", status=304, headers={"ETag": '"e-5"'})
+
+    result = await _client(hass).fetch_changes(5, "e", '"e-5"')
+
+    assert result is None
+    _method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert url.query["since"] == "5"
+    assert url.query["epoch"] == "e"
+    assert headers["If-None-Match"] == '"e-5"'
+    assert headers["Authorization"] == f"Bearer {KEY}"
+
+
+async def test_401_raises_source_error(hass, aioclient_mock):
+    aioclient_mock.get(f"{PREFIX}/library", status=401)
+
+    with pytest.raises(SourceError) as info:
+        await _client(hass).fetch_changes(None, None, None)
+
+    assert info.value.status == 401
+    assert KEY not in str(info.value)
+    assert KEY not in repr(info.value)
+
+
+async def test_fetch_changes_returns_body_with_etag(hass, aioclient_mock):
+    body = {"epoch": "e", "revision": 7, "rows": [], "deleted": [], "full": True}
+    aioclient_mock.get(f"{PREFIX}/library", json=body, headers={"ETag": '"e-7"'})
+
+    result = await _client(hass, BASE + "/").fetch_changes(None, None, None)
+
+    assert result == {**body, "etag": '"e-7"'}
+    _method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert "since" not in url.query
+    assert "epoch" not in url.query
+    assert "If-None-Match" not in headers
+
+
+async def test_fetch_changes_non_object_body_raises(hass, aioclient_mock):
+    aioclient_mock.get(f"{PREFIX}/library", json=[1, 2])
+
+    with pytest.raises(SourceError) as info:
+        await _client(hass).fetch_changes(None, None, None)
+    assert info.value.status is None
+
+
+@pytest.mark.parametrize(
+    "exc", [TimeoutError(), aiohttp.ClientConnectionError("refused")]
+)
+async def test_transport_errors_raise_source_error_without_status(
+    hass, aioclient_mock, exc
+):
+    aioclient_mock.get(f"{PREFIX}/library", exc=exc)
+
+    with pytest.raises(SourceError) as info:
+        await _client(hass).fetch_changes(1, "e", None)
+
+    assert info.value.status is None
+    assert info.value.__cause__ is exc
+    assert KEY not in str(info.value)
+
+
+async def test_download_streams_to_dest_and_quotes_name(
+    hass, aioclient_mock, tmp_path
+):
+    payload = b"x" * 300_000
+    aioclient_mock.get(f"{PREFIX}/image/a%20b%23c.jpg", content=payload)
+    dest = tmp_path / "out.part"
+
+    written = await _client(hass).download("image", "a b#c.jpg", dest)
+
+    assert written == len(payload)
+    assert dest.read_bytes() == payload
+    _method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert url.raw_path.endswith("/image/a%20b%23c.jpg")
+    assert headers["Authorization"] == f"Bearer {KEY}"
+
+
+async def test_download_non_200_raises_and_writes_nothing(
+    hass, aioclient_mock, tmp_path
+):
+    aioclient_mock.get(f"{PREFIX}/thumb/a.jpg", status=404)
+    dest = tmp_path / "a.jpg.part"
+
+    with pytest.raises(SourceError) as info:
+        await _client(hass).download("thumb", "a.jpg", dest)
+
+    assert info.value.status == 404
+    assert not dest.exists()
+
+
+async def test_download_over_max_bytes_raises(hass, aioclient_mock, tmp_path):
+    aioclient_mock.get(f"{PREFIX}/image/a.jpg", content=b"x" * 100)
+
+    with pytest.raises(SourceError):
+        await _client(hass).download("image", "a.jpg", tmp_path / "p", max_bytes=10)
+
+
+async def test_download_rejects_unknown_kind(hass, aioclient_mock, tmp_path):
+    with pytest.raises(ValueError):
+        await _client(hass).download("library", "a.jpg", tmp_path / "p")  # type: ignore[arg-type]
