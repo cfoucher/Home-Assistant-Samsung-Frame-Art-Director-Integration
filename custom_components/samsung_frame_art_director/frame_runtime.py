@@ -60,9 +60,28 @@ TICK_UNKNOWN = "unknown"  # the TV did not answer; the caller may retry
 
 _ART_ON = ("on", "true", "1")
 ERROR_NO_MATCH = "No art matches {rule!r}. Rotation left unchanged."
-# TV failures that mean the TV went away (TimeoutError and ConnectionError
-# are OSErrors): stop instead of waiting out every further item's timeout.
-_TV_GONE = OSError
+# Exceptions from the TV's websocket libraries that are not OSErrors, matched
+# by class name (anywhere in the MRO) because ``samsungtvws`` is imported
+# lazily: websocket-client's timeouts and closed connections, and
+# samsungtvws's channel failures.
+_TV_GONE_TYPE_NAMES = frozenset({"WebSocketException", "ConnectionFailure"})
+
+
+class _TvUnreachable(Exception):
+    """Raised by ``display`` when a TV call failed because the TV is gone."""
+
+
+def _tv_gone(err: BaseException) -> bool:
+    """True when a TV operation failed because the TV cannot be reached.
+
+    ``OSError`` covers timeouts and refused connections. Only TV calls are
+    classified with this: local file and decode errors are caught where
+    they happen (the API raises ``ArtworkDecodeError``, a ``ValueError``, for
+    an image Pillow cannot read, though Pillow's own error is an OSError).
+    """
+    if isinstance(err, OSError):
+        return True
+    return any(base.__name__ in _TV_GONE_TYPE_NAMES for base in type(err).__mro__)
 
 
 def _tags(raw: str | None) -> set[str]:
@@ -190,7 +209,9 @@ class FrameRuntime:
         cache = self.library.cache
         try:
             present = await self.hass.async_add_executor_job(cache.has, name)
-        except ValueError:
+        except (ValueError, OSError) as err:
+            # An unsafe name or a local disk error: this item is unavailable.
+            _LOGGER.debug("Frame %s: cache check for %s failed: %s", self.entry.title, name, err)
             return None
         if present:
             return cache.path(name)
@@ -222,8 +243,10 @@ class FrameRuntime:
     async def display(self, name: str, *, fetch: bool = True) -> bool:
         """Show ``name`` on the TV: select it when uploaded, else upload it.
 
-        Returns False when this item cannot be shown. Raises ``OSError`` when
-        the TV cannot be reached, so callers stop instead of trying others.
+        Returns False when this item cannot be shown (not cached, unreadable,
+        undecodable). Raises ``_TvUnreachable`` only when a TV call failed
+        because the TV cannot be reached, so callers stop instead of trying
+        others.
         """
         matte = self._matte()
         content_id = (await self._uploaded()).get(name)
@@ -231,9 +254,9 @@ class FrameRuntime:
             try:
                 if await self.client.async_select_content(content_id, matte):
                     return True
-            except _TV_GONE:
-                raise
             except Exception as err:  # noqa: BLE001
+                if _tv_gone(err):
+                    raise _TvUnreachable(repr(err)) from err
                 _LOGGER.debug("Frame %s: select %s failed: %s", self.entry.title, name, err)
         path = await self._cached_path(name, fetch=fetch)
         if path is None:
@@ -245,9 +268,10 @@ class FrameRuntime:
             return bool(
                 await self.client.async_upload_image(data, matte=matte, source_file=str(path))
             )
-        except _TV_GONE:
-            raise
         except Exception as err:  # noqa: BLE001
+            # A bad image arrives as ArtworkDecodeError (a ValueError): skipped.
+            if _tv_gone(err):
+                raise _TvUnreachable(repr(err)) from err
             _LOGGER.warning("Frame %s: cannot show %s: %r", self.entry.title, name, err)
             return False
 
@@ -279,9 +303,9 @@ class FrameRuntime:
                         name,
                     )
                     return name
-        except _TV_GONE as err:
+        except _TvUnreachable as err:
             _LOGGER.warning(
-                "Frame %s: the TV stopped answering while showing art: %r", self.entry.title, err
+                "Frame %s: the TV stopped answering while showing art: %s", self.entry.title, err
             )
             return None
         _LOGGER.warning(
@@ -296,8 +320,8 @@ class FrameRuntime:
         """``display`` for Previous and Show now: no skipping, never raises for the TV."""
         try:
             shown = await self.display(name)
-        except _TV_GONE as err:
-            _LOGGER.warning("Frame %s: the TV stopped answering: %r", self.entry.title, err)
+        except _TvUnreachable as err:
+            _LOGGER.warning("Frame %s: the TV stopped answering: %s", self.entry.title, err)
             return False
         if not shown:
             _LOGGER.warning("Frame %s: cannot show %s", self.entry.title, name)
@@ -438,10 +462,11 @@ class FrameRuntime:
                 await self.client.async_upload_image(
                     data, matte=matte, source_file=str(path), select=False
                 )
-            except _TV_GONE as err:
-                _LOGGER.info("Frame %s: fill stopped at %s: %r", self.entry.title, name, err)
-                return
             except Exception as err:  # noqa: BLE001
+                if _tv_gone(err):
+                    _LOGGER.info("Frame %s: fill stopped at %s: %r", self.entry.title, name, err)
+                    return
+                # A bad image (ArtworkDecodeError) or another per-item failure.
                 _LOGGER.warning("Frame %s: fill cannot upload %s: %r", self.entry.title, name, err)
 
     async def _trim(self) -> None:

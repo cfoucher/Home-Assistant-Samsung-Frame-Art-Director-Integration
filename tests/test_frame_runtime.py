@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from PIL import Image
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from samsungtvws.exceptions import ConnectionFailure
+from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 import custom_components.samsung_frame_art_director as api_init
 from custom_components.samsung_frame_art_director import frame_store
@@ -302,6 +304,69 @@ async def test_tv_drop_stops_skip_walk(hass, frame, tv, library):
     tv.async_upload_image.assert_not_awaited()
     assert frame.playlist().cursor == 0
     assert _shown(frame) == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        WebSocketTimeoutException("timed out"),
+        WebSocketConnectionClosedException("closed"),
+        ConnectionFailure({"event": "ms.channel.timeOut"}),
+    ],
+    ids=["ws-timeout", "ws-closed", "channel-failure"],
+)
+async def test_websocket_timeout_stops_walk(hass, frame, tv, error):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    _mark_uploaded(frame, "b.jpg", "MY_B")
+    _mark_uploaded(frame, "c.jpg", "MY_C")
+    tv.async_select_content.side_effect = error
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+
+    tv.async_select_content.assert_awaited_once_with("MY_B", "none")
+    assert frame.playlist().cursor == 0
+    assert _shown(frame) == []
+
+
+async def test_undecodable_image_is_skipped_not_frozen(hass, frame, tv, library, tmp_path):
+    # The real client's upload: Pillow's error for a bad file is an OSError,
+    # which must not be mistaken for a TV that stopped answering.
+    real = await _client(hass, tmp_path)
+    tv.async_upload_image = real.async_upload_image
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    _cache(library, "b.jpg", b"this is not an image")
+    _cache(library, "c.jpg", _jpeg())
+    frame.fill_and_trim = AsyncMock()
+    state = _state(available=[])
+
+    with patch.dict(sys.modules, {"samsungtvws": _fake_tv(state)}):
+        assert await frame.tick() == TICK_DONE
+
+    assert state["uploads"] == 1  # only c reached the TV
+    assert state["selected"] == ["MY_NEW"]
+    assert frame.playlist().cursor == 2
+    assert _shown(frame) == ["c.jpg"]
+
+
+async def test_cache_error_skips_item(hass, frame, tv, library, monkeypatch):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    _mark_uploaded(frame, "c.jpg", "MY_C")
+    real_has = library.cache.has
+
+    def _has(name):
+        if name == "b.jpg":
+            raise PermissionError("cache disk unreadable")
+        return real_has(name)
+
+    monkeypatch.setattr(library.cache, "has", _has)
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+
+    tv.async_select_content.assert_awaited_once_with("MY_C", "none")
+    assert frame.playlist().cursor == 2
+    assert _shown(frame) == ["c.jpg"]
 
 
 async def test_skip_walk_capped_at_tv_window(hass, frame, tv, library):

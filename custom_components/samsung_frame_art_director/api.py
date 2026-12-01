@@ -91,6 +91,10 @@ def _canonical_source_identity(hass: HomeAssistant, source: str) -> str:
         return os.path.realpath(os.path.expanduser(source))
 
 
+class ArtworkDecodeError(ValueError):
+    """An image could not be decoded or preprocessed (a local file problem)."""
+
+
 class AuthenticationRejectedError(Exception):
     """Raised when the TV explicitly rejects the persisted identity."""
 
@@ -1811,7 +1815,12 @@ class SamsungFrameClient:
             if existing_content_id:
                 return existing_content_id
 
-        processed = await self.async_preprocess_image(image_bytes)
+        try:
+            processed = await self.async_preprocess_image(image_bytes)
+        except Exception as err:  # noqa: BLE001 - local decode, never the TV
+            # Pillow's UnidentifiedImageError is an OSError; callers must not
+            # mistake a bad file for a TV that stopped answering.
+            raise ArtworkDecodeError(f"cannot decode image: {err}") from err
         _LOGGER.debug("Upload: processed image size=%s bytes for host=%s", len(processed), self._host)
 
         # Optional preflight removed to reduce chatter; rely on upload errors for feedback
