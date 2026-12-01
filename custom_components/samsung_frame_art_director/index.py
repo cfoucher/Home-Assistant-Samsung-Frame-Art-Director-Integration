@@ -57,11 +57,13 @@ _LOGGER = logging.getLogger(__name__)
 
 LOCAL_PATH = "/api/samsung_frame_art_director/local"
 SIGN_EXPIRY = timedelta(hours=12)
-# A signed copy of an index is handed out for at most half the URL lifetime,
-# so every URL a card receives stays valid for at least six hours.
+# A token's signed URLs are handed out for at most half the URL lifetime, so
+# every URL a card receives stays valid for at least six hours.
 _SIGNED_REUSE_SECONDS = SIGN_EXPIRY.total_seconds() / 2
-# Signed copies kept per frame (one per refresh token that asked).
-_SIGNED_PER_FRAME = 8
+# Refresh tokens whose signed URLs are kept (the oldest set is dropped).
+_SIGNED_TOKENS = 8
+# Signed names no longer in the library tolerated before a prune.
+_SIGNED_SLACK = 256
 INDEX_KEY = "card_index"
 _THUMB_CONTENT_TYPE = "image/jpeg"
 _FALLBACK_MIME = "application/octet-stream"
@@ -132,15 +134,21 @@ def _title(name: str) -> str:
 
 @dataclass
 class _Built:
-    """One frame's index without URLs, plus signed copies of it."""
+    """One frame's index without URLs (they are added per caller)."""
 
     frame: FrameRuntime
     generated: str
     frame_part: dict[str, Any]
     items: list[dict[str, Any]]
     tags: list[dict[str, Any]]
-    # refresh token id -> (monotonic signing time, signed index)
-    signed: dict[str | None, tuple[float, dict[str, Any]]] = field(default_factory=dict)
+
+
+@dataclass
+class _SignedUrls:
+    """One refresh token's signed URLs by name: (thumb, full)."""
+
+    signed_at: float
+    urls: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str]]:
@@ -203,7 +211,14 @@ def build_index_data(
 
 
 class CardIndex:
-    """Per-frame index cache with invalidation."""
+    """Per-frame index cache with invalidation, and per-token signed URLs.
+
+    Indexes are cheap to rebuild (one executor pass) and are dropped on every
+    frame event and sync result. Signatures are the expensive part (two JWS
+    per item, on the loop), so they live apart from the indexes: kept per
+    refresh token for up to six hours, made only for names that token has
+    not been given yet.
+    """
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
@@ -213,6 +228,8 @@ class CardIndex:
         self._generation = 0
         # Frame entry id -> (runtime it listens to, unsubscribe).
         self._listening: dict[str, tuple[FrameRuntime, Callable[[], None]]] = {}
+        # Refresh token id -> its signed URLs; survives index rebuilds.
+        self._signed: dict[str | None, _SignedUrls] = {}
 
     @callback
     def invalidate(self, entry_id: str | None = None) -> None:
@@ -229,6 +246,7 @@ class CardIndex:
             unsub()
         self._listening.clear()
         self._built.clear()
+        self._signed.clear()
 
     @callback
     def _listen(self, entry_id: str, frame: FrameRuntime) -> None:
@@ -237,11 +255,18 @@ class CardIndex:
             return
         if current is not None:
             current[1]()
-        unsub = frame.async_add_listener(lambda: self.invalidate(entry_id))
+        # Every frame's index: a fill on one frame changes the shared cache,
+        # so the other frames' ``cached`` flags move too.
+        unsub = frame.async_add_listener(self.invalidate)
         self._listening[entry_id] = (frame, unsub)
 
     async def _base(self, entry_id: str, frame: FrameRuntime) -> _Built:
+        # Every loaded frame, not only this one: any frame's fill changes
+        # this frame's ``cached`` flags.
         self._listen(entry_id, frame)
+        for target in loaded_frame_targets(self.hass):
+            if target.runtime.frame is not None:
+                self._listen(target.entry.entry_id, target.runtime.frame)
         lock = self._locks.setdefault(entry_id, asyncio.Lock())
         async with lock:
             built = self._built.get(entry_id)
@@ -280,33 +305,42 @@ class CardIndex:
     ) -> dict[str, Any]:
         """The signed index for one frame, for the caller's refresh token."""
         built = await self._base(entry_id, frame)
-        now = time.monotonic()
-        cached = built.signed.get(refresh_token_id)
-        if cached is not None and now - cached[0] < _SIGNED_REUSE_SECONDS:
-            return cached[1]
-        hass = self.hass
-        result = {
+        urls = self._urls(refresh_token_id, [item["id"] for item in built.items])
+        return {
             "generated": built.generated,
             "frame": built.frame_part,
             "items": [
-                {
-                    **item,
-                    "thumb": signed_local_url(
-                        hass, "thumb", item["id"], refresh_token_id=refresh_token_id
-                    ),
-                    "full": signed_local_url(
-                        hass, "image", item["id"], refresh_token_id=refresh_token_id
-                    ),
-                }
+                {**item, "thumb": urls[item["id"]][0], "full": urls[item["id"]][1]}
                 for item in built.items
             ],
             "tags": built.tags,
         }
-        if len(built.signed) >= _SIGNED_PER_FRAME:
-            oldest = min(built.signed, key=lambda key: built.signed[key][0])
-            built.signed.pop(oldest)
-        built.signed[refresh_token_id] = (now, result)
-        return result
+
+    @callback
+    def _urls(
+        self, refresh_token_id: str | None, names: list[str]
+    ) -> dict[str, tuple[str, str]]:
+        """The token's signed URLs, signing only the names it has not been given."""
+        now = time.monotonic()
+        signed = self._signed.get(refresh_token_id)
+        if signed is None or now - signed.signed_at >= _SIGNED_REUSE_SECONDS:
+            self._signed.pop(refresh_token_id, None)
+            if len(self._signed) >= _SIGNED_TOKENS:
+                oldest = min(self._signed, key=lambda key: self._signed[key].signed_at)
+                self._signed.pop(oldest)
+            signed = self._signed[refresh_token_id] = _SignedUrls(signed_at=now)
+        urls = signed.urls
+        hass = self.hass
+        for name in names:
+            if name not in urls:
+                urls[name] = (
+                    signed_local_url(hass, "thumb", name, refresh_token_id=refresh_token_id),
+                    signed_local_url(hass, "image", name, refresh_token_id=refresh_token_id),
+                )
+        if len(urls) > len(names) + _SIGNED_SLACK:
+            # Names left the library: keep only the current ones.
+            signed.urls = urls = {name: urls[name] for name in names}
+        return urls
 
 
 def card_index(hass: HomeAssistant) -> CardIndex:

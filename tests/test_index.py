@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import sqlite3
 from contextlib import closing
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import quote
 
 import aiohttp
@@ -17,6 +17,7 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.samsung_frame_art_director import frame_store
+from custom_components.samsung_frame_art_director import index as index_module
 from custom_components.samsung_frame_art_director.const import DOMAIN
 from custom_components.samsung_frame_art_director.frame_runtime import FrameRuntime
 from custom_components.samsung_frame_art_director.index import (
@@ -192,6 +193,84 @@ async def test_index_is_cached_and_invalidated(hass, ws, frame, library):
     await hass.async_block_till_done()
     synced = (await _index(ws, frame.entry.entry_id, 5))["result"]
     assert {i["id"]: i["cached"] for i in synced["items"]}["a.jpg"] is True
+
+
+@pytest.fixture
+def sign_spy():
+    with patch.object(
+        index_module, "async_sign_path", wraps=index_module.async_sign_path
+    ) as spy:
+        yield spy
+
+
+async def test_tick_does_not_resign_urls(hass, ws, frame, sign_spy):
+    first = (await _index(ws, frame.entry.entry_id, 1))["result"]
+    assert sign_spy.call_count == 2 * len(ROWS)
+
+    # A frame event (what a tick, fill or trim sends) and a sync result each
+    # rebuild the index, but the token's URLs are reused.
+    await frame.move_to_end("a.jpg")
+    second = (await _index(ws, frame.entry.entry_id, 2))["result"]
+    async_dispatcher_send(hass, SIGNAL_SYNC_STATUS, SyncStatus(None, 0, 0, 0, None))
+    await hass.async_block_till_done()
+    third = (await _index(ws, frame.entry.entry_id, 3))["result"]
+
+    # The index itself was rebuilt.
+    assert second["frame"]["playlist"] == ["b c.jpg", "d.png", "a.jpg"]
+    assert sign_spy.call_count == 2 * len(ROWS)
+    assert [i["thumb"] for i in third["items"]] == [i["thumb"] for i in first["items"]]
+
+
+async def test_new_name_signed_once(hass, ws, frame, library, sign_spy):
+    await _index(ws, frame.entry.entry_id, 1)
+    signed = sign_spy.call_count
+    with closing(sqlite3.connect(library.replica_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO replica (name, tags, processed_at, file_size, revision) "
+            "VALUES ('new.jpg', 'fresh', '2026-02-01', 4, 2)"
+        )
+    async_dispatcher_send(hass, SIGNAL_SYNC_STATUS, SyncStatus(None, 0, 0, 0, None))
+    await hass.async_block_till_done()
+
+    result = (await _index(ws, frame.entry.entry_id, 2))["result"]
+    assert sign_spy.call_count == signed + 2
+    new = next(item for item in result["items"] if item["id"] == "new.jpg")
+    assert new["thumb"].startswith(f"{LOCAL}/thumb/new.jpg?authSig=")
+    assert new["full"].startswith(f"{LOCAL}/image/new.jpg?authSig=")
+
+    await frame.move_to_end("a.jpg")
+    await _index(ws, frame.entry.entry_id, 3)
+    assert sign_spy.call_count == signed + 2
+
+
+async def test_fill_on_one_frame_refreshes_other_frames_cached_flags(
+    hass, ws, frame, library, tmp_path
+):
+    other_db = str(tmp_path / "art_library_other.db")
+    with closing(sqlite3.connect(other_db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE art_library (content_id TEXT PRIMARY KEY, created_at TIMESTAMP, "
+            "on_tv INTEGER DEFAULT 0, source_file TEXT, name TEXT)"
+        )
+    other_entry = MockConfigEntry(
+        domain=DOMAIN, data={"host": "other.local"}, options={}, title="Study"
+    )
+    other_entry.add_to_hass(hass)
+    other = FrameRuntime(hass, other_entry, MagicMock(), library, other_db)
+    await other.async_load()
+    other_entry.runtime_data = SamsungFrameRuntimeData(client=MagicMock(), frame=other)
+
+    before = (await _index(ws, other_entry.entry_id, 1))["result"]
+    assert {i["id"]: i["cached"] for i in before["items"]}["a.jpg"] is False
+
+    # The first frame's fill puts a.jpg in the shared cache and notifies.
+    library.cache.root.mkdir(parents=True, exist_ok=True)
+    (library.cache.root / "a.jpg").write_bytes(b"full")
+    frame._notify()
+
+    after = (await _index(ws, other_entry.entry_id, 2))["result"]
+    assert {i["id"]: i["cached"] for i in after["items"]}["a.jpg"] is True
+    await other.async_shutdown()
 
 
 async def test_index_unknown_frame(hass, ws, frame):
