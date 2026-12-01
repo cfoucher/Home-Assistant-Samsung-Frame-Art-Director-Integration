@@ -72,18 +72,26 @@ async def test_domain_setup_registers_shared_interfaces(hass):
         "set_artmode",
         "upload_art",
         "art_diagnostics",
-        "rotate_art_now",
-        "cleanup_storage",
         "process_inbox",
         "sync_library",
         "tag_untagged",
         "purge_database",
         "toggle_favorite",
         "delete_art",
-        "rotate_favorites",
         "change_gallery_page",
+        "playlist_next",
+        "playlist_previous",
+        "playlist_shuffle",
+        "playlist_move",
+        "playlist_play_next",
+        "playlist_move_to_end",
+        "show_now",
+        "trim_tv",
+        "set_rule",
     ):
         assert hass.services.has_service(DOMAIN, action), action
+    for removed in ("rotate_art_now", "rotate_favorites", "cleanup_storage"):
+        assert not hass.services.has_service(DOMAIN, removed), removed
 
 
 async def test_domain_setup_registers_websocket_interface(hass):
@@ -1099,57 +1107,6 @@ async def test_state_poll_and_setting_call_share_one_serialization_lock(hass):
         assert await brightness_task == 5
 
     assert events == ["state-start", "state-end", "brightness"]
-
-
-async def test_cleanup_revalidates_current_art_before_deleting(hass, tmp_path):
-    """A selection between cleanup scan and delete must be preserved."""
-    current_ids = iter(["MY-OTHER", "MY-DELETE"])
-    deleted_ids = []
-
-    class FakeArt:
-        token = "SAVED"
-
-        def get_current(self):
-            return {"content_id": next(current_ids)}
-
-        def available(self):
-            return [{"content_id": "MY-DELETE"}]
-
-        def delete_list(self, content_ids):
-            deleted_ids.extend(content_ids)
-
-        def close(self):
-            return None
-
-    class FakeTV:
-        token = "SAVED"
-
-        def __init__(self, *_args, **_kwargs):
-            self._art = FakeArt()
-
-        def art(self):
-            return self._art
-
-        def close(self):
-            return None
-
-    client = SamsungFrameClient(hass, "frame.local", token="SAVED")
-    client.set_db_path(str(tmp_path / "art.db"))
-    await client.async_track_art(
-        "MY-DELETE",
-        source_file="/media/frame/library/delete.jpg",
-    )
-
-    with patch.dict(sys.modules, {"samsungtvws": _fake_module(FakeTV)}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            preserve_current=True,
-        )
-
-    assert deleted_ids == []
-    assert summary["deleted"] == []
-    assert summary["to_delete"] == []
-    assert "MY-DELETE" in summary["skipped_current"]
 
 
 async def test_setup_stops_before_tv_connection_when_database_init_fails(hass):

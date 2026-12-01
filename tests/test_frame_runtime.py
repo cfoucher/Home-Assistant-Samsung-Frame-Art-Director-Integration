@@ -1,0 +1,683 @@
+"""The playlist-driven frame runtime: tick, next, previous, show now, fill, trim."""
+
+from __future__ import annotations
+
+import io
+import random
+import sqlite3
+import sys
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from PIL import Image
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+import custom_components.samsung_frame_art_director as api_init
+from custom_components.samsung_frame_art_director import frame_store
+from custom_components.samsung_frame_art_director.api import SamsungFrameClient
+from custom_components.samsung_frame_art_director.cache import FrameCache
+from custom_components.samsung_frame_art_director.const import DOMAIN
+from custom_components.samsung_frame_art_director.frame_runtime import (
+    TICK_DONE,
+    TICK_GATED,
+    TICK_UNKNOWN,
+    FrameRuntime,
+)
+from custom_components.samsung_frame_art_director.library_runtime import LibraryRuntime
+from custom_components.samsung_frame_art_director.playlist import Playlist
+from custom_components.samsung_frame_art_director.replica import (
+    ApplyResult,
+    ensure_replica_schema,
+)
+from custom_components.samsung_frame_art_director.rules import ERROR_EMPTY
+from custom_components.samsung_frame_art_director.runtime import SamsungFrameRuntimeData
+from custom_components.samsung_frame_art_director.share_client import SourceError
+from custom_components.samsung_frame_art_director.windows import WindowConfig
+
+ROWS = [
+    # name, tags, processed_at
+    ("a.jpg", "nature, sky", "2026-01-01"),
+    ("b.jpg", "nature", "2026-01-02"),
+    ("c.jpg", "city", "2026-01-03"),
+    ("d.jpg", "nature, city", "2026-01-04"),
+]
+
+
+def _jpeg() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 36), "navy").save(buffer, "JPEG")
+    return buffer.getvalue()
+
+
+def _add_replica_row(path, name, tags, processed_at):
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO replica (name, tags, processed_at, file_size, sha256, revision) "
+            "VALUES (?, ?, ?, ?, ?, 1)",
+            (name, tags, processed_at, 4, None),
+        )
+
+
+@pytest.fixture
+def replica_path(tmp_path):
+    path = str(tmp_path / "library_replica.db")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        ensure_replica_schema(conn)
+    for row in ROWS:
+        _add_replica_row(path, *row)
+    return path
+
+
+@pytest.fixture
+def frame_db(tmp_path):
+    path = str(tmp_path / "art_library_frame.db")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE art_library (content_id TEXT PRIMARY KEY, created_at TIMESTAMP, "
+            "last_displayed_at TIMESTAMP, on_tv INTEGER DEFAULT 0, is_favorite INTEGER DEFAULT 0, "
+            "tags TEXT, category TEXT, source_file TEXT, deleted_at TIMESTAMP, "
+            "width INTEGER, height INTEGER)"
+        )
+    return path
+
+
+@pytest.fixture
+def tv():
+    client = MagicMock(name="tv")
+    client.host = "frame.local"
+    client.async_get_artmode_status = AsyncMock(return_value="on")
+    client.async_select_content = AsyncMock(return_value=True)
+    client.async_upload_image = AsyncMock(return_value="MY_NEW")
+    client.async_delete_content = AsyncMock(side_effect=lambda ids: list(ids))
+    client.async_reconcile_on_tv = AsyncMock(return_value=None)
+    return client
+
+
+@pytest.fixture
+def library(tmp_path, replica_path):
+    runtime = MagicMock(spec=LibraryRuntime)
+    runtime.replica_path = replica_path
+    runtime.cache = FrameCache(tmp_path / "cache")
+    runtime.sync = MagicMock()
+    runtime.client = MagicMock()
+    runtime.client.download = AsyncMock(side_effect=SourceError("down"))
+    return runtime
+
+
+@pytest.fixture
+async def frame(hass, tv, library, frame_db):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local"}, options={})
+    entry.add_to_hass(hass)
+    runtime = FrameRuntime(hass, entry, tv, library, frame_db, rng=random.Random(0))
+    await runtime.async_load()
+    runtime.restart_timer = AsyncMock()
+    entry.runtime_data = SamsungFrameRuntimeData(client=tv, frame=runtime)
+    yield runtime
+    await runtime.async_shutdown()
+
+
+async def _set_playlist(frame, names, cursor):
+    with closing(sqlite3.connect(frame.db_path)) as conn, conn:
+        frame_store.save_playlist(conn, Playlist(list(names), cursor))
+    await frame.async_load()
+
+
+def _mark_uploaded(frame, name, content_id):
+    with closing(sqlite3.connect(frame.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO art_library (content_id, created_at, on_tv, source_file, name) "
+            "VALUES (?, '2026-01-01', 1, ?, ?)",
+            (content_id, f"/media/frameart_cache/{name}", name),
+        )
+
+
+def _cache(library, name, data=b"jpeg"):
+    library.cache.root.mkdir(parents=True, exist_ok=True)
+    library.cache.path(name).write_bytes(data)
+
+
+def _shown(frame):
+    with closing(sqlite3.connect(frame.db_path)) as conn:
+        return [row[0] for row in conn.execute("SELECT name FROM shown ORDER BY rowid")]
+
+
+async def test_gated_tick_holds_cursor(hass, frame, tv):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    _mark_uploaded(frame, "b.jpg", "MY_B")
+    tv.async_get_artmode_status.return_value = "off"
+
+    assert await frame.tick() == TICK_GATED
+    await hass.async_block_till_done()
+
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg", "c.jpg"], 0)
+    assert _shown(frame) == []
+    tv.async_select_content.assert_not_awaited()
+    tv.async_upload_image.assert_not_awaited()
+
+
+async def test_unknown_status_still_retries(hass, frame, tv, monkeypatch):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    tv.async_get_artmode_status.return_value = None
+    scheduled = []
+    monkeypatch.setattr(
+        api_init,
+        "async_call_later",
+        lambda _hass, delay, _cb: scheduled.append(delay) or MagicMock(),
+    )
+
+    assert await frame.tick() == TICK_UNKNOWN
+    await api_init._do_slideshow_rotation(hass, frame.entry, tv)
+
+    assert scheduled == [300]
+    assert frame.entry.runtime_data.slideshow_retries == 1
+    assert frame.playlist().cursor == 0
+    assert _shown(frame) == []
+
+
+async def test_tick_selects_uploaded_without_upload(hass, frame, tv):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    _mark_uploaded(frame, "b.jpg", "MY_B")
+
+    assert await frame.tick() == TICK_DONE
+    await hass.async_block_till_done()
+
+    tv.async_select_content.assert_any_await("MY_B", "none")
+    assert all(
+        call.kwargs.get("select") is False for call in tv.async_upload_image.await_args_list
+    )
+    assert frame.playlist().cursor == 1
+    assert _shown(frame) == ["b.jpg"]
+    frame.library.sync.request_run.assert_called()
+
+
+async def test_tick_uploads_from_cache_when_not_on_tv(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _cache(library, "b.jpg", b"B-BYTES")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+
+    tv.async_select_content.assert_not_awaited()
+    tv.async_upload_image.assert_awaited_once()
+    call = tv.async_upload_image.await_args
+    assert call.args[0] == b"B-BYTES"
+    assert call.kwargs["source_file"] == str(library.cache.path("b.jpg"))
+    assert call.kwargs.get("select", True) is True
+    assert frame.playlist().cursor == 1
+    assert _shown(frame) == ["b.jpg"]
+
+
+async def test_tick_fetches_into_cache_before_upload(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    frame.fill_and_trim = AsyncMock()
+
+    async def _download(kind, name, part, max_bytes=None):
+        part.write_bytes(b"BBBB")
+        return 4
+
+    library.client.download = AsyncMock(side_effect=_download)
+
+    assert await frame.tick() == TICK_DONE
+
+    assert library.cache.path("b.jpg").read_bytes() == b"BBBB"
+    assert tv.async_upload_image.await_args.args[0] == b"BBBB"
+    assert frame.playlist().cursor == 1
+
+
+async def test_tick_skips_unavailable_item(hass, frame, tv, library, caplog):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    _cache(library, "c.jpg", b"C-BYTES")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+
+    library.client.download.assert_awaited()  # b was tried first
+    assert tv.async_upload_image.await_args.args[0] == b"C-BYTES"
+    assert frame.playlist().cursor == 2
+    assert _shown(frame) == ["c.jpg"]
+    assert sum("b.jpg" in record.getMessage() for record in caplog.records if record.levelname == "WARNING") == 1
+
+
+async def test_tick_with_nothing_available_holds_cursor(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+
+    assert frame.playlist().cursor == 0
+    assert _shown(frame) == []
+
+
+async def test_empty_playlist_tick_is_noop(hass, frame, tv):
+    assert frame.playlist() == Playlist([], -1)
+
+    assert await frame.tick() == TICK_DONE
+    await hass.async_block_till_done()
+
+    tv.async_get_artmode_status.assert_not_awaited()
+    tv.async_select_content.assert_not_awaited()
+    tv.async_upload_image.assert_not_awaited()
+    tv.async_delete_content.assert_not_awaited()
+
+
+async def test_rule_no_match_keeps_playlist(hass, frame):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 1)
+
+    error = await frame.set_rule("volcano")
+
+    assert error == "No art matches 'volcano'. Rotation left unchanged."
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg"], 1)
+    assert await frame.set_rule("  ") == ERROR_EMPTY
+    assert await frame.set_rule("-city") == "Group 1 needs at least one + tag or favorites."
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg"], 1)
+    assert frame.rule() == ""
+
+
+async def test_rule_sets_membership_in_processed_order(hass, frame):
+    assert await frame.set_rule("nature-city") is None
+
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg"], 0)
+    assert frame.rule() == "nature-city"
+    frame.library.sync.request_run.assert_called()
+    # Persisted: a fresh load sees the same state.
+    await frame.async_load()
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg"], 0)
+
+
+async def test_rule_favorites_uses_this_frames_favourites(hass, frame):
+    assert await frame.toggle_favorite("c.jpg") is True
+
+    assert await frame.set_rule("favorites, sky") is None
+
+    assert frame.playlist().names == ["a.jpg", "c.jpg"]
+
+
+async def test_next_records_shown_and_restarts_timer(hass, frame, tv):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    _mark_uploaded(frame, "b.jpg", "MY_B")
+    frame.fill_and_trim = AsyncMock()
+
+    await frame.next()
+    await hass.async_block_till_done()
+
+    assert frame.playlist().cursor == 1
+    assert _shown(frame) == ["b.jpg"]
+    frame.restart_timer.assert_awaited_once()
+    frame.fill_and_trim.assert_awaited()
+
+
+async def test_next_is_gated_too(hass, frame, tv):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    tv.async_get_artmode_status.return_value = "off"
+
+    await frame.next()
+
+    assert frame.playlist().cursor == 0
+    assert _shown(frame) == []
+
+
+async def test_previous_uses_back_buffer(hass, frame, tv):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 2)
+    _mark_uploaded(frame, "a.jpg", "MY_A")
+    _mark_uploaded(frame, "b.jpg", "MY_B")
+    frame.fill_and_trim = AsyncMock()
+
+    await frame.previous()
+    await hass.async_block_till_done()
+
+    tv.async_select_content.assert_awaited_once_with("MY_B", "none")
+    tv.async_upload_image.assert_not_awaited()
+    assert frame.playlist().cursor == 1
+    assert _shown(frame) == []
+    frame.restart_timer.assert_awaited_once()
+
+
+async def test_show_now_keeps_cursor(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _cache(library, "d.jpg", b"D")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.show_now("d.jpg") is True
+
+    assert tv.async_upload_image.await_args.args[0] == b"D"
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg"], 0)
+    assert _shown(frame) == []
+    frame.restart_timer.assert_not_awaited()
+
+
+async def test_fill_and_trim_follow_plan(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 0)
+    frame.set_windows(WindowConfig(tv=1, ha=0, back=0))
+    _mark_uploaded(frame, "a.jpg", "MY_A")  # current: kept
+    _mark_uploaded(frame, "x.jpg", "MY_X")  # one-off: trimmed
+    _mark_uploaded(frame, "f.jpg", "MY_F")  # favourite: kept
+    _mark_uploaded(frame, "c.jpg", "MY_C")  # already shown, outside window: trimmed
+    await frame.toggle_favorite("f.jpg")
+    _cache(library, "b.jpg", b"B")
+
+    await frame.fill_and_trim()
+
+    tv.async_reconcile_on_tv.assert_awaited_once()
+    tv.async_upload_image.assert_awaited_once()
+    call = tv.async_upload_image.await_args
+    assert call.args[0] == b"B"
+    assert call.kwargs["select"] is False
+    assert call.kwargs["source_file"] == str(library.cache.path("b.jpg"))
+    tv.async_delete_content.assert_awaited_once_with(["MY_C", "MY_X"])
+    tv.async_select_content.assert_not_awaited()
+    assert frame.playlist().cursor == 0
+
+
+async def test_fill_needs_art_mode(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _cache(library, "b.jpg", b"B")
+    tv.async_get_artmode_status.return_value = "off"
+
+    await frame.fill_and_trim()
+
+    tv.async_upload_image.assert_not_awaited()
+    tv.async_delete_content.assert_not_awaited()
+
+
+async def test_library_change_appends_new_matches(hass, frame, replica_path):
+    assert await frame.set_rule("nature") is None
+    await _set_playlist(frame, ["b.jpg", "a.jpg", "d.jpg"], 1)
+    frame.library.sync.request_run.reset_mock()
+    _add_replica_row(replica_path, "e.jpg", "nature", "2026-02-01")
+    _add_replica_row(replica_path, "c.jpg", "city, nature", "2026-01-03")
+
+    await frame.on_library_changed(ApplyResult(added=["e.jpg"], updated=["c.jpg"]))
+
+    assert frame.playlist() == Playlist(["b.jpg", "a.jpg", "d.jpg", "c.jpg", "e.jpg"], 1)
+    frame.library.sync.request_run.assert_called()
+
+
+async def test_library_change_without_rule_keeps_playlist(hass, frame):
+    await _set_playlist(frame, ["a.jpg"], 0)
+
+    await frame.on_library_changed(ApplyResult(added=["e.jpg"]))
+
+    assert frame.playlist() == Playlist(["a.jpg"], 0)
+
+
+async def test_playlist_mutators_save_and_request_sync(hass, frame):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 0)
+
+    await frame.play_next("d.jpg")
+    assert frame.playlist() == Playlist(["a.jpg", "d.jpg", "b.jpg", "c.jpg"], 0)
+    await frame.move_to_end("d.jpg")
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 0)
+    await frame.move("c.jpg", 0)
+    assert frame.playlist() == Playlist(["c.jpg", "a.jpg", "b.jpg", "d.jpg"], 1)
+    await frame.shuffle()
+    assert frame.playlist().names[0] == "a.jpg"
+    assert frame.library.sync.request_run.call_count == 4
+    with pytest.raises(ValueError):
+        await frame.move("zzz.jpg", 0)
+
+    saved = frame.playlist()
+    await frame.async_load()
+    assert frame.playlist() == saved
+
+
+async def test_playlist_view_is_a_copy(hass, frame):
+    await _set_playlist(frame, ["a.jpg"], 0)
+    frame.playlist().names.append("b.jpg")
+    assert frame.playlist().names == ["a.jpg"]
+
+
+# -- frame entry setup and actions ---------------------------------------------
+
+
+async def test_frame_setup_loads_playlist_before_registering(hass, tmp_path, library_loaded):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local", "token": "SAVED"})
+    entry.add_to_hass(hass)
+    db_path = tmp_path / "samsung_frame_director" / f"art_library_{entry.entry_id}.db"
+    db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        frame_store.ensure_frame_schema(conn)
+        frame_store.save_playlist(conn, Playlist(["a.jpg", "b.jpg"], 1))
+    client = MagicMock()
+    client.token = "SAVED"
+    client.async_initialize_database = AsyncMock()
+    client.async_connect_and_pair = AsyncMock()
+    client.async_disconnect = AsyncMock()
+    seen = []
+    library_loaded.register_frame.side_effect = lambda entry_id, view: seen.append(
+        (entry_id, view.playlist())
+    )
+
+    with (
+        patch.object(hass.config, "path", side_effect=lambda *parts: str(tmp_path.joinpath(*parts))),
+        patch(
+            "custom_components.samsung_frame_art_director.api.SamsungFrameClient",
+            return_value=client,
+        ),
+        patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
+        patch(
+            "custom_components.samsung_frame_art_director._reload_slideshow_timer",
+            AsyncMock(),
+        ),
+    ):
+        assert await api_init.async_setup_entry(hass, entry)
+
+    assert seen == [(entry.entry_id, Playlist(["a.jpg", "b.jpg"], 1))]
+    assert entry.runtime_data.frame is not None
+    library_loaded.sync.request_run.assert_called()
+
+    with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+        assert await api_init.async_unload_entry(hass, entry)
+    library_loaded.unregister_frame.assert_called_once_with(entry.entry_id)
+
+
+@pytest.fixture
+async def services(hass, frame):
+    hass.http = MagicMock()
+    assert await api_init.async_setup(hass, {})
+    return frame
+
+
+async def test_services_drive_the_frame(hass, services, tv, library):
+    frame = services
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    frame.fill_and_trim = AsyncMock()
+    _mark_uploaded(frame, "b.jpg", "MY_B")
+
+    await hass.services.async_call(DOMAIN, "playlist_play_next", {"name": "c.jpg"}, blocking=True)
+    assert frame.playlist().names == ["a.jpg", "c.jpg", "b.jpg"]
+    await hass.services.async_call(
+        DOMAIN, "playlist_move", {"name": "a.jpg", "index": 2}, blocking=True
+    )
+    assert frame.playlist() == Playlist(["c.jpg", "b.jpg", "a.jpg"], 2)
+    await hass.services.async_call(DOMAIN, "playlist_move_to_end", {"name": "c.jpg"}, blocking=True)
+    assert frame.playlist() == Playlist(["b.jpg", "a.jpg", "c.jpg"], 1)
+    await hass.services.async_call(DOMAIN, "playlist_previous", {}, blocking=True)
+    assert frame.playlist().cursor == 0
+    tv.async_select_content.assert_awaited_with("MY_B", "none")
+
+    response = await hass.services.async_call(
+        DOMAIN, "set_rule", {"rule": "volcano"}, blocking=True, return_response=True
+    )
+    assert response == {
+        "error": "No art matches 'volcano'. Rotation left unchanged.",
+        "count": 3,
+    }
+    response = await hass.services.async_call(
+        DOMAIN, "set_rule", {"rule": "nature"}, blocking=True, return_response=True
+    )
+    assert response == {"error": None, "count": 3}
+    assert frame.playlist().names == ["b.jpg", "a.jpg", "d.jpg"]
+
+    await hass.services.async_call(DOMAIN, "toggle_favorite", {"name": "c.jpg"}, blocking=True)
+    with closing(sqlite3.connect(frame.db_path)) as conn:
+        assert frame_store.favorites(conn) == {"c.jpg"}
+
+    from homeassistant.exceptions import ServiceValidationError
+
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN, "playlist_play_next", {"name": "zzz.jpg"}, blocking=True
+        )
+    for removed in ("rotate_art_now", "rotate_favorites", "cleanup_storage"):
+        assert not hass.services.has_service(DOMAIN, removed)
+    for added in ("playlist_next", "playlist_shuffle", "show_now", "trim_tv"):
+        assert hass.services.has_service(DOMAIN, added)
+
+
+# -- the TV client -------------------------------------------------------------
+
+
+class _FakeArt:
+    token = "token"
+
+    def __init__(self, state):
+        self.state = state
+
+    def get_artmode(self):
+        return "on"
+
+    def supported(self):
+        return True
+
+    def get_current(self):
+        return {"content_id": self.state["current"]}
+
+    def available(self):
+        return [{"content_id": cid} for cid in self.state["available"]]
+
+    def upload(self, _image, **_kwargs):
+        self.state["uploads"] += 1
+        self.state["available"].append("MY_NEW")
+        return "MY_NEW"
+
+    def select_image(self, content_id, *, show=True, **_kwargs):
+        self.state["selected"].append(content_id)
+
+    def delete_list(self, ids):
+        self.state["deleted"].extend(ids)
+        self.state["available"] = [c for c in self.state["available"] if c not in ids]
+
+    def close(self):
+        return None
+
+
+def _fake_tv(state):
+    class FakeTV:
+        token = "token"
+
+        def __init__(self, *_args, **_kwargs):
+            self._art = _FakeArt(state)
+
+        def art(self):
+            return self._art
+
+        def close(self):
+            return None
+
+    return SimpleNamespace(SamsungTVWS=FakeTV)
+
+
+def _state(**kwargs):
+    state = {"current": "MY_A", "available": [], "uploads": 0, "selected": [], "deleted": []}
+    state.update(kwargs)
+    return state
+
+
+async def _client(hass, tmp_path):
+    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
+    client.set_db_path(str(tmp_path / "art_library_x.db"))
+    client.set_local_db_path(str(tmp_path / "art_library.db"))
+    await client.async_initialize_database()
+    return client
+
+
+def _rows(client):
+    with closing(sqlite3.connect(client._db_path)) as conn:
+        return {
+            row[0]: (row[1], row[2])
+            for row in conn.execute("SELECT content_id, on_tv, name FROM art_library")
+        }
+
+
+async def test_database_has_frame_tables_and_track_sets_name(hass, tmp_path):
+    client = await _client(hass, tmp_path)
+    await client.async_track_art("MY_1", source_file="/media/frameart_cache/sun.jpg")
+
+    with closing(sqlite3.connect(client._db_path)) as conn:
+        assert frame_store.load_playlist(conn) == Playlist([], -1)
+        assert frame_store.uploaded_by_name(conn) == {"sun.jpg": "MY_1"}
+
+
+async def test_upload_without_select_does_not_select(hass, tmp_path):
+    client = await _client(hass, tmp_path)
+    state = _state()
+    with patch.dict(sys.modules, {"samsungtvws": _fake_tv(state)}):
+        content_id = await client.async_upload_image(
+            _jpeg(), source_file="/media/frameart_cache/sun.jpg", select=False
+        )
+        assert content_id == "MY_NEW"
+        assert state["selected"] == []
+        # The reuse path does not select either.
+        assert (
+            await client.async_upload_image(
+                _jpeg(), source_file="/media/frameart_cache/sun.jpg", select=False
+            )
+            == "MY_NEW"
+        )
+    assert state["uploads"] == 1
+    assert state["selected"] == []
+    assert _rows(client)["MY_NEW"] == (1, "sun.jpg")
+
+
+async def test_select_content(hass, tmp_path):
+    client = await _client(hass, tmp_path)
+    state = _state(available=["MY_B"])
+    with patch.dict(sys.modules, {"samsungtvws": _fake_tv(state)}):
+        assert await client.async_select_content("MY_B", "none") is True
+        assert await client.async_select_content("MY_GONE", "none") is False
+    assert state["selected"] == ["MY_B"]
+
+
+async def test_delete_content_spares_current_and_updates_rows(hass, tmp_path):
+    client = await _client(hass, tmp_path)
+    for cid, name in (("MY_A", "a.jpg"), ("MY_B", "b.jpg"), ("MY_C", "c.jpg")):
+        await client.async_track_art(cid, source_file=f"/media/frameart_cache/{name}")
+    state = _state(current="MY_A", available=["MY_A", "MY_B", "MY_C"])
+
+    with patch.dict(sys.modules, {"samsungtvws": _fake_tv(state)}):
+        deleted = await client.async_delete_content(["MY_A", "MY_B"])
+
+    assert deleted == ["MY_B"]
+    assert state["deleted"] == ["MY_B"]
+    rows = _rows(client)
+    assert rows["MY_A"][0] == 1
+    assert rows["MY_B"][0] == 0
+    assert rows["MY_C"][0] == 1
+
+
+async def test_delete_content_fails_closed_without_current(hass, tmp_path):
+    client = await _client(hass, tmp_path)
+    await client.async_track_art("MY_B", source_file="/media/frameart_cache/b.jpg")
+    state = _state(current=None, available=["MY_B"])
+
+    with patch.dict(sys.modules, {"samsungtvws": _fake_tv(state)}):
+        assert await client.async_delete_content(["MY_B"]) == []
+
+    assert state["deleted"] == []
+    assert _rows(client)["MY_B"][0] == 1
+
+
+async def test_reconcile_clears_rows_missing_from_the_tv(hass, tmp_path):
+    client = await _client(hass, tmp_path)
+    for cid, name in (("MY_A", "a.jpg"), ("MY_B", "b.jpg")):
+        await client.async_track_art(cid, source_file=f"/media/frameart_cache/{name}")
+    state = _state(available=["MY_A", "SAM_1"])
+
+    with patch.dict(sys.modules, {"samsungtvws": _fake_tv(state)}):
+        await client.async_reconcile_on_tv()
+
+    rows = _rows(client)
+    assert rows["MY_A"][0] == 1
+    assert rows["MY_B"][0] == 0

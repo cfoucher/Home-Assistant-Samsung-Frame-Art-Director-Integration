@@ -65,12 +65,6 @@ CONF_SESSION_ID = "session_id"
 DB_DIR = "samsung_frame_director"
 DB_FILE = "art_library.db"
 
-# Cleanup defaults
-DEFAULT_CLEANUP_MAX_ITEMS = 50
-DEFAULT_CLEANUP_PRESERVE_CURRENT = True
-DEFAULT_CLEANUP_ONLY_INTEGRATION_MANAGED = True
-DEFAULT_CLEANUP_DRY_RUN = False
-
 # Slideshow constants
 CONF_SLIDESHOW_INTERVAL = "slideshow_interval"
 CONF_SLIDESHOW_SOURCE_PATH = "slideshow_source_dir"  # Legacy, kept for folder path default

@@ -310,25 +310,33 @@ stored content ID against each target TV, so a mapping from a different Frame
 cannot suppress a required upload. If the image was removed from that TV, it is
 uploaded again automatically.
 
-#### rotate_art_now
-Force an immediate rotation of the displayed art. Picks a random image from the library (optionally filtered by tags). Automatically retries if a selected image no longer exists on disk.
+#### Playlist actions
+Each Frame plays an ordered playlist built from its rotation rule. The
+slideshow timer advances it; when the Frame is off or not in Art Mode the
+playlist holds and nothing is skipped. Artworks are named by their library
+file name.
+
 ```yaml
-action: samsung_frame_art_director.rotate_art_now
+action: samsung_frame_art_director.set_rule   # response: {error, count}
 target:
   entity_id: media_player.samsung_frame
 data:
-  source: library       # library | folder
-  tags: "nature, ocean" # Optional: only rotate images matching these tags
-  match_all: false      # Optional: require ALL tags to match (default: any)
+  rule: "nature+sky-neon, favorites"   # favorites = this Frame's favourites
 ```
 
-#### rotate_favorites
-Rotate art but only pick from images marked as favorites.
-```yaml
-action: samsung_frame_art_director.rotate_favorites
-target:
-  entity_id: media_player.samsung_frame
-```
+| Action | Data | Effect |
+|---|---|---|
+| `playlist_next` | | show the next artwork now; recorded as shown; restarts the timer |
+| `playlist_previous` | | show the previous artwork now; restarts the timer |
+| `playlist_shuffle` | | shuffle once, current artwork first |
+| `playlist_move` | `name`, `index` | move an artwork to a position (0 = top) |
+| `playlist_play_next` | `name` | place an artwork right after the current one |
+| `playlist_move_to_end` | `name` | move an artwork to the end |
+| `show_now` | `name` | show one artwork without moving the playlist |
+| `trim_tv` | | fill the TV window and trim old uploads now |
+
+An empty rule, or one that matches nothing, leaves the playlist unchanged and
+returns the reason in `error`.
 
 ### Library actions
 
@@ -372,13 +380,15 @@ target:
 ### Gallery management actions
 
 #### toggle_favorite
-Toggle the favorite status of an artwork in the library database.
+Toggle an artwork as this Frame's favourite. Favourites stay on the TV and match
+`favorites` in the rotation rule. Without `name`, the playlist's current artwork
+is used.
 ```yaml
 action: samsung_frame_art_director.toggle_favorite
 target:
   entity_id: media_player.samsung_frame
 data:
-  content_id: "local-<opaque-library-id>"
+  name: "sunrise-over-hills.jpg"
 ```
 
 #### delete_art
@@ -397,30 +407,13 @@ Gallery thumbnails use short-lived Home Assistant signed URLs. Filesystem paths
 are never placed in gallery attributes, thumbnail URLs, or Media Source
 identifiers.
 
-#### cleanup_storage
-Remove non-favorite artworks from the **TV's internal storage** to free up space.
-```yaml
-action: samsung_frame_art_director.cleanup_storage
-target:
-  entity_id: media_player.samsung_frame
-data:
-  max_items: 50                  # Optional: keep at most N items
-  max_age_days: 30               # Optional: delete items older than N days
-  preserve_current: true # Optional: don't delete the currently displayed artwork
-  dry_run: false         # Optional: preview what would be deleted without actually deleting
-```
-
-Cleanup is fail-safe: only artworks with integration upload provenance
-(`source_file`) can be deleted. Manually uploaded *My Photos* and Art Store
-items are protected even if the legacy `only_integration_managed` option is
-set to `false` in an older automation, or provenance data cannot be read. The
-legacy option is still accepted for compatibility but is no longer shown in
-new service and options forms. `max_items` counts only deletion-eligible uploads
-managed by this integration, not protected TV art. With `preserve_current`
-enabled, an unknown current artwork aborts cleanup without deleting anything;
-`dry_run` performs the same safety checks and reports that plan without applying
-it. The saved cleanup policy is also used after uploads and slideshows and by a
-manual cleanup action unless the action explicitly overrides a value.
+#### TV storage
+The TV keeps the current artwork, the next 15 playlist items (prefetched while
+the Frame is in Art Mode), the 2 behind it, and this Frame's favourites. Every
+other upload the integration tracks is deleted after each fill, including
+`upload_art` and `show_now` one-offs. Art the integration did not upload, such
+as *My Photos* and Art Store items, is never deleted, and nothing is deleted
+when the current artwork cannot be read. Run `trim_tv` to do it now.
 
 #### change_gallery_page
 

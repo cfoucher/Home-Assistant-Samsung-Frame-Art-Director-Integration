@@ -54,10 +54,6 @@ async def test_local_import_then_tag_preserves_favorites_and_existing_tags(hass,
     assert await api.async_get_untagged_local_art_paths() == [path]
     assert (library / "art.png").exists()
     assert not (inbox / "art.png").exists()
-    with patch.object(api, "async_upload_image", new_callable=AsyncMock) as upload:
-        assert await api.async_rotate_art()
-        upload.assert_awaited_once()
-        assert not await api.async_rotate_art(tags=["nature"])
     with api._get_db() as conn:
         conn.execute("UPDATE local_art SET is_favorite=1 WHERE file_path=?", (path,))
         before = dict(conn.execute("SELECT * FROM local_art").fetchone())

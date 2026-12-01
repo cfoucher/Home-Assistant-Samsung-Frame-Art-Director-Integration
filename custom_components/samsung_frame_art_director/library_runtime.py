@@ -86,6 +86,8 @@ class LibraryRuntime:
     cache: FrameCache
     sync: LibrarySync
     primary: PrimaryState | None
+    # The share API client the sync uses; frames fetch missing files with it.
+    client: ShareClient | None = None
     # Frames that feed the sync's needed set, by frame entry id.
     frames: dict[str, FrameSyncView] = field(default_factory=dict)
     last_seen: LastSeen | None = None
@@ -233,6 +235,7 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         cache=cache,
         sync=sync,
         primary=primary,
+        client=client,
         frames=frames,
         last_seen=last_seen,
         snapshot=_snapshot(entry),
@@ -288,6 +291,12 @@ async def async_unload_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if runtime.primary is not None:
         data.pop(SHARE_CONTEXT_KEY, None)
     entry.runtime_data = None
+    # Loaded frames hold this runtime: set them up again, so they wait (not
+    # ready) until the library is back and then attach to the new runtime.
+    if not hass.is_stopping:
+        for frame in frame_entries(hass):
+            if frame.state is ConfigEntryState.LOADED:
+                hass.config_entries.async_schedule_reload(frame.entry_id)
     return True
 
 

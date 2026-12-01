@@ -155,9 +155,9 @@ Responsibilities:
   without moving the authenticated remote channel.
 - **Art Mode** — `async_set_artmode()`, `async_get_artmode_status()`.
 - **Upload** — `async_preprocess_image()` (Pillow resize/crop), `async_upload_image()`.
-- **Rotation** — `async_rotate_art()` (DB-driven, tag/favorite filtered),
-  `async_rotate_from_folder()`, `async_rotate_art_now()` (older mode-based variant),
-  `_async_select_image_id()`.
+- **Select** — `async_select_content()` (an image already on the TV),
+  `_async_select_image_id()`. `async_upload_image(select=False)` prefetches
+  without changing what is shown.
 - **Preview** — `async_get_current_art()` (current content id + thumbnail bytes,
   5-second monotonic cache measured from completion). Concurrent callers check
   the cache again under the Art lock; successful and failed downloads are both
@@ -167,12 +167,13 @@ Responsibilities:
   reset the receive budget. Worker draining and Art serialization remain unchanged.
 - **Library DB** — schema init/migration (`_ensure_db()`), tracking, favorites,
   delete, dedup, stale-cleanup, purge, and the gallery data query.
-- **TV storage cleanup** — `async_cleanup_storage()`.
+- **TV storage** — `async_reconcile_on_tv()`, `async_delete_content()` (one
+  call; never the current image; nothing when the current image is unknown).
 - **Diagnostics** — `async_art_diagnostics()`.
 
 A single `asyncio.Lock` (`self._art_lock`) serializes every "art channel"
 operation, including reads/polling, previews, settings, upload, select,
-diagnostics, and cleanup, so concurrent calls don't collide on the TV's single
+diagnostics, and trim, so concurrent calls don't collide on the TV's single
 WebSocket art channel.
 
 ### `bridge.py`
@@ -451,28 +452,22 @@ The `upload_art` service obtains the source bytes, then calls
 
 - Timer: `_reload_slideshow_timer()` registers `async_track_time_interval`
   when slideshow is enabled and interval > 0.
-- `_run_slideshow_job()` **skips unless the TV is in Art Mode** (don't interrupt
-  a movie or wake a powered-off TV), then honors live **dashboard filters**
-  (favorites switch, free-text tag filter incl. `-negative` tags) before falling
-  back to the configured source type (folder / tags / library).
-- `async_rotate_art()` gathers candidates from both tables, fuzzy-matches tags
-  (substring, any/all), optionally restricts to favorites, then picks a random
-  winner. For TV items it re-selects; for local items it uploads. It **retries**
-  on stale local entries (file deleted out from under the DB).
+- `_run_slideshow_job()` runs one `FrameRuntime.tick()` (`frame_runtime.py`).
+  A tick advances the frame's playlist and shows that item: select by content
+  ID when uploaded, else upload from the frame cache (fetching the file first),
+  else skip forward to the next item on the TV or cached. When the TV answers
+  that Art Mode is off the cursor holds; an unanswered read is retried.
+- After each display, fill and trim run in the background while Art Mode is
+  on: missing TV-window items are uploaded unselected, then tracked uploads
+  outside the window (not current, not favourites) are deleted.
 
-### Cleanup TV storage
+### TV storage
 
-`async_cleanup_storage()` reads the TV's current + available content and always
-restricts deletion candidates to rows with a non-empty `source_file` (proof of
-integration upload provenance). Missing or unreadable provenance fails closed,
-so manual *My Photos* and Art Store items cannot be deleted. It **preserves
-favorites and the current image**, applies optional age and `max_items` limits
-(counting only deletion-eligible integration uploads and deleting oldest first),
-then deletes via `delete_list` (fallback: per-id `delete`) and reconciles the
-`on_tv` flags in the DB. If current art is unknown initially or at the final
-pre-delete check, it deletes nothing. `dry_run` follows that same planning path.
-Saved cleanup options are used consistently after uploads, slideshows, and the
-manual cleanup action unless that action explicitly overrides a value.
+`windows.plan_tv()` decides what stays: the current image, the TV window ahead,
+the back buffer and the frame's favourites. Only uploads the integration tracks
+by name in `art_library` are ever deleted, so manual *My Photos* and Art Store
+items are never touched. `async_delete_content()` rereads the current image and
+deletes nothing if it is unknown, then reconciles the `on_tv` flags.
 
 ---
 
@@ -638,9 +633,6 @@ the [README](README.md#-services).
 - **`art_library` schema is two-place** — `CREATE TABLE` *and* the `ALTER`
   migrations must stay in sync (see [§5](#5-data-model-sqlite)). Adding a column
   in only one place silently breaks either fresh installs or upgrades.
-- **`async_rotate_art_now()` legacy modes.** Its `library` and `aware` modes are
-  unimplemented no-ops; the live rotation path is `async_rotate_art()` /
-  `async_rotate_from_folder()`. Don't confuse the two.
 - **Configured media paths.** `/media/frame/inbox` and `/media/frame/library`
   are defaults. The options flow can override both; every resolved path still
   has to remain under Home Assistant's allowed config/media roots.

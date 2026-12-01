@@ -64,8 +64,8 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
 
     async_add_entities([SamsungFrameMediaPlayer(hass, entry, coordinator)])
-    # NOTE: the set_artmode / upload_art / rotate_art_now services are registered
-    # as domain services in __init__.py (with WoL / power-key / matte / cleanup
+    # NOTE: the set_artmode / upload_art / playlist services are registered
+    # as domain services in __init__.py (with WoL / power-key / matte
     # handling) and target this entity via services.yaml. They are intentionally
     # not registered as entity-platform services here to avoid a duplicate,
     # divergent implementation.

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sqlite3
+from functools import partial
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
@@ -25,14 +26,8 @@ from .const import (
     CONF_RESIZE_MODE,
     CONF_ROLE,
     CONF_SLIDESHOW_ENABLED,
-    CONF_SLIDESHOW_FILTER,
     CONF_SLIDESHOW_INTERVAL,
     CONF_SLIDESHOW_SOURCE_PATH,
-    CONF_SLIDESHOW_SOURCE_TYPE,
-    DEFAULT_CLEANUP_DRY_RUN,
-    DEFAULT_CLEANUP_MAX_ITEMS,
-    DEFAULT_CLEANUP_ONLY_INTEGRATION_MANAGED,
-    DEFAULT_CLEANUP_PRESERVE_CURRENT,
     DEFAULT_LIBRARY_DIR,
     DEFAULT_MATTE_COLOR,
     DEFAULT_MATTE_STYLE,
@@ -43,8 +38,6 @@ from .const import (
     KIND_LIBRARY,
     MATTE_STYLE_NONE,
     ROLE_CLIENT,
-    SLIDESHOW_SOURCE_FOLDER,
-    SLIDESHOW_SOURCE_TAGS,
     resolve_matte,
 )
 from .database import async_prepare_entry_database
@@ -54,11 +47,13 @@ from .file_access import (
     is_local_media_identifier,
     resolve_upload_source,
 )
+from .frame_runtime import TICK_DONE, TICK_UNKNOWN, FrameRuntime
 from .ip_control_actions import (
     IP_CONTROL_ACTIONS,
     async_execute_ip_control_action,
 )
 from .log_safety import install_credential_log_filters
+from .playlist import current as playlist_current
 from .runtime import SamsungFrameConfigEntry, SamsungFrameRuntimeData
 from .targets import (
     async_resolve_action_targets,
@@ -124,24 +119,6 @@ def _schedule_slideshow_retry(hass: HomeAssistant, entry: SamsungFrameConfigEntr
         hass.async_create_task(_run_slideshow_job(hass, entry))
 
     runtime.retry_unsub = async_call_later(hass, SLIDESHOW_RETRY_SECONDS, _retry_tick)
-
-
-def _cleanup_params(entry: ConfigEntry, overrides=None) -> dict:
-    """Build one cleanup policy from config-entry options and call overrides."""
-    params = {
-        "max_items": entry.options.get("cleanup_max_items", DEFAULT_CLEANUP_MAX_ITEMS),
-        "max_age_days": entry.options.get("cleanup_max_age_days") or None,
-        "preserve_current": entry.options.get("cleanup_preserve_current", DEFAULT_CLEANUP_PRESERVE_CURRENT),
-        "only_integration_managed": entry.options.get(
-            "cleanup_only_integration_managed",
-            DEFAULT_CLEANUP_ONLY_INTEGRATION_MANAGED,
-        ),
-        "dry_run": entry.options.get("cleanup_dry_run", DEFAULT_CLEANUP_DRY_RUN),
-    }
-    for key, value in (overrides or {}).items():
-        if key in params:
-            params[key] = value
-    return params
 
 
 def _send_magic_packet(mac: str, broadcast_ips: list[str] | None = None) -> None:
@@ -494,13 +471,7 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                 )
                 if content_id:
                     content_ids.append(str(content_id))
-
-                # Run automatic cleanup (defaults from const)
-                # We do this asynchronously to not block the service return too long,
-                # though here we await it for simplicity as the user expects "done" state.
-                # If performance is an issue, we could fire a task.
-                await client.async_cleanup_storage(**_cleanup_params(target.entry))
-
+                # A one-off upload: the frame's next fill trims it.
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("upload_art failed on host=%s: %r", getattr(client, "host", "?"), err)
         if call.return_response:
@@ -586,86 +557,6 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         "art_diagnostics",
         _svc_art_diagnostics,
         schema=vol.Schema({vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)}),
-    )
-
-    async def _svc_rotate_art_now(call: ServiceCall) -> None:
-        tags = call.data.get("tags")
-        match_all = call.data.get("match_all", False)
-        source = call.data.get("source", "library")
-        requested_path = call.data.get("path")
-
-        _LOGGER.debug("Action rotate_art_now called: tags=%s match_all=%s source=%s path=%s", tags, match_all, source, requested_path)
-
-        tag_list = [t.strip() for t in tags.split(",")] if tags else None
-
-        targets = await async_resolve_action_targets(hass, call)
-        for target in targets:
-            client = target.runtime.client
-            matte = resolve_matte(target.entry.options)
-            try:
-                if source == "folder":
-                    path = requested_path or target.entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
-                    success = await client.async_rotate_from_folder(path, matte=matte)
-                    if success:
-                        _LOGGER.info("rotate_art_now(folder) success on host=%s", getattr(client, "host", "?"))
-                    else:
-                        _LOGGER.warning("rotate_art_now(folder) failed on host=%s", getattr(client, "host", "?"))
-                else:
-                    success = await client.async_rotate_art(tags=tag_list, match_all=match_all, matte=matte)
-                    if success:
-                        _LOGGER.info("rotate_art_now(library) success on host=%s", getattr(client, "host", "?"))
-                    else:
-                        _LOGGER.warning(
-                            "rotate_art_now(library) found no matches on host=%s for tags=%s", getattr(client, "host", "?"), tags
-                        )
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("rotate_art_now failed on host=%s: %r", getattr(client, "host", "?"), err)
-
-    hass.services.async_register(
-        DOMAIN,
-        "rotate_art_now",
-        _svc_rotate_art_now,
-        schema=vol.Schema(
-            {
-                vol.Optional("tags"): str,
-                vol.Optional("match_all"): bool,
-                vol.Optional("source"): vol.In(["library", "folder"]),
-                vol.Optional("path"): str,
-                vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list),
-            }
-        ),
-    )
-
-    async def _svc_cleanup_storage(call: ServiceCall) -> None:
-        targets = await async_resolve_action_targets(hass, call)
-        for target in targets:
-            client = target.runtime.client
-            params = _cleanup_params(target.entry, call.data)
-            _LOGGER.debug(
-                "Action cleanup_storage called for host=%s: %s",
-                getattr(client, "host", "?"),
-                params,
-            )
-            try:
-                summary = await client.async_cleanup_storage(**params)
-                _LOGGER.info("cleanup_storage summary on %s: %s", getattr(client, "host", "?"), summary)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("cleanup_storage failed on host=%s: %r", getattr(client, "host", "?"), err)
-
-    hass.services.async_register(
-        DOMAIN,
-        "cleanup_storage",
-        _svc_cleanup_storage,
-        schema=vol.Schema(
-            {
-                vol.Optional("max_items"): int,
-                vol.Optional("max_age_days"): int,
-                vol.Optional("preserve_current"): bool,
-                vol.Optional("only_integration_managed"): bool,
-                vol.Optional("dry_run"): bool,
-                vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list),
-            }
-        ),
     )
 
     # Register Services
@@ -830,35 +721,102 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         supports_response=SupportsResponse.ONLY,
     )
 
-    # New Favorites Services
+    def _frame(target) -> FrameRuntime:
+        frame = target.runtime.frame
+        if frame is None:
+            raise ServiceValidationError("The Samsung Frame playlist is not ready")
+        return frame
+
+    async def async_toggle_favorite(call: ServiceCall) -> None:
+        for target in await async_resolve_action_targets(hass, call):
+            frame = _frame(target)
+            name = call.data.get("name") or playlist_current(frame.playlist())
+            if not name:
+                raise ServiceValidationError("No artwork named and the playlist is empty")
+            new_state = await frame.toggle_favorite(name)
+            persistent_notification.async_create(
+                hass,
+                f"{'Added to' if new_state else 'Removed from'} favorites: {name}",
+                title="Art Director",
+            )
+
+    hass.services.async_register(
+        DOMAIN,
+        "toggle_favorite",
+        async_toggle_favorite,
+        schema=vol.Schema(
+            {vol.Optional("name"): cv.string, vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)}
+        ),
+    )
+
+    async def async_playlist_action(call: ServiceCall) -> None:
+        name = call.data.get("name")
+        for target in await async_resolve_action_targets(hass, call):
+            frame = _frame(target)
+            try:
+                if call.service == "playlist_next":
+                    await frame.next()
+                elif call.service == "playlist_previous":
+                    await frame.previous()
+                elif call.service == "playlist_shuffle":
+                    await frame.shuffle()
+                elif call.service == "playlist_move":
+                    await frame.move(name, call.data["index"])
+                elif call.service == "playlist_play_next":
+                    await frame.play_next(name)
+                elif call.service == "playlist_move_to_end":
+                    await frame.move_to_end(name)
+                elif call.service == "show_now":
+                    await frame.show_now(name)
+                elif call.service == "trim_tv":
+                    await frame.trim_tv()
+            except ValueError as err:
+                raise ServiceValidationError(str(err)) from err
+
+    target_only = vol.Schema({vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)})
+    with_name = target_only.extend({vol.Required("name"): cv.string})
+    playlist_schemas = {
+        "playlist_next": target_only,
+        "playlist_previous": target_only,
+        "playlist_shuffle": target_only,
+        "trim_tv": target_only,
+        "playlist_move": with_name.extend(
+            {vol.Required("index"): vol.All(vol.Coerce(int), vol.Range(min=0))}
+        ),
+        "playlist_play_next": with_name,
+        "playlist_move_to_end": with_name,
+        "show_now": with_name,
+    }
+    for service, schema in playlist_schemas.items():
+        hass.services.async_register(DOMAIN, service, async_playlist_action, schema=schema)
+
+    async def async_set_rule(call: ServiceCall):
+        error = None
+        count = 0
+        for target in await async_resolve_action_targets(hass, call):
+            frame = _frame(target)
+            frame_error = await frame.set_rule(call.data["rule"])
+            error = error or frame_error
+            count += len(frame.playlist().names)
+        if error:
+            _LOGGER.info("set_rule: %s", error)
+        return {"error": error, "count": count}
+
+    hass.services.async_register(
+        DOMAIN,
+        "set_rule",
+        async_set_rule,
+        schema=vol.Schema(
+            {vol.Required("rule"): cv.string, vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)}
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
     async def async_fav_handler(call: ServiceCall) -> None:
         targets = await async_resolve_action_targets(hass, call)
         for target in targets:
             client = target.runtime.client
-            if call.service == "toggle_favorite":
-                content_id = call.data.get("content_id")
-                if not content_id:
-                    try:
-                        current = await client.async_get_current_art()
-                        content_id = current.get("content_id")
-                    except Exception:  # noqa: BLE001
-                        content_id = None
-                if content_id:
-                    new_state = await client.async_toggle_favorite(content_id)
-                    _LOGGER.debug(
-                        "Toggled favorite for %s on host=%s: %s",
-                        content_id,
-                        getattr(client, "host", "?"),
-                        new_state,
-                    )
-                    persistent_notification.async_create(
-                        hass,
-                        f"{'Added to' if new_state else 'Removed from'} favorites: {content_id}",
-                        title="Art Director",
-                    )
-                else:
-                    _LOGGER.warning("toggle_favorite: no content_id provided and no current artwork detected")
-            elif call.service == "delete_art":
+            if call.service == "delete_art":
                 content_id = call.data.get("content_id")
                 if content_id:
                     success = await client.async_delete_art(content_id)
@@ -870,13 +828,8 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                         )
                     else:
                         raise ServiceValidationError("Artwork is not a tracked local artwork or could not be deleted")
-            elif call.service == "rotate_favorites":
-                matte = resolve_matte(target.entry.options)
-                await client.async_rotate_art(source="favorites", matte=matte)
 
-    hass.services.async_register(DOMAIN, "toggle_favorite", async_fav_handler)
     hass.services.async_register(DOMAIN, "delete_art", async_fav_handler)
-    hass.services.async_register(DOMAIN, "rotate_favorites", async_fav_handler)
 
     # Service to change gallery page (Avoiding Jinja in frontend tap_action)
     async def async_change_page(call: ServiceCall) -> None:
@@ -1036,17 +989,35 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
         new_data = {**entry.data, "token": client.token}
         hass.config_entries.async_update_entry(entry, data=new_data)
 
-    entry.runtime_data = SamsungFrameRuntimeData(client=client)
+    library = roles.library_runtime(hass)
+    if library is None:
+        await client.async_disconnect()
+        raise ConfigEntryNotReady("library entry not loaded")
+    # Load before registering: the sync must never see an unloaded (empty)
+    # playlist, or its needed set would evict this frame's cache window.
+    frame = FrameRuntime(hass, entry, client, library, entry_db_path)
+    try:
+        await frame.async_load()
+    except Exception as err:  # noqa: BLE001
+        await client.async_disconnect()
+        raise ConfigEntryNotReady(f"Frame playlist could not be loaded: {err}") from err
+    frame.restart_timer = partial(_reload_slideshow_timer, hass, entry)
+    entry.runtime_data = SamsungFrameRuntimeData(client=client, frame=frame)
+    library.register_frame(entry.entry_id, frame)
 
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         await _reload_slideshow_timer(hass, entry)
     except Exception:
+        library.unregister_frame(entry.entry_id)
         try:
+            await frame.async_shutdown()
             await client.async_disconnect()
         finally:
             entry.runtime_data = None
         raise
+    # The cache window follows this frame from now on.
+    library.sync.request_run()
 
     # Register update listener to reload entry when options change
     entry.async_on_unload(entry.add_update_listener(async_update_options))
@@ -1073,6 +1044,8 @@ async def async_update_options(hass: HomeAssistant, entry: SamsungFrameConfigEnt
 async def _reload_slideshow_timer(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> None:
     """Start or stop the slideshow timer based on options."""
     runtime = entry.runtime_data
+    if runtime is None:
+        return
 
     # Cancel existing timer if any
     if runtime.timer_unsub:
@@ -1095,7 +1068,7 @@ async def _reload_slideshow_timer(hass: HomeAssistant, entry: SamsungFrameConfig
 
 
 async def _run_slideshow_job(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> None:
-    """Pick a random image from source_dir and upload it."""
+    """Advance this frame's playlist once, unless a tick is still running."""
     runtime = entry.runtime_data
     client = runtime.client
 
@@ -1113,92 +1086,22 @@ async def _run_slideshow_job(hass: HomeAssistant, entry: SamsungFrameConfigEntry
 
 
 async def _do_slideshow_rotation(hass: HomeAssistant, entry: ConfigEntry, client) -> None:
-    """Perform a single slideshow rotation (guarded by ``_run_slideshow_job``)."""
+    """Perform a single playlist tick (guarded by ``_run_slideshow_job``)."""
     # Capture runtime once, before any await: an unload during the Art Mode
     # read must not bring the runtime back from the dead to reset the counter.
     runtime = entry.runtime_data
-    if runtime is None:
+    if runtime is None or runtime.frame is None:
         return
-    # Check if TV is in Art Mode. Do not interrupt movies or wake a fully powered off TV.
-    # An unknown status (None) means the TV did not answer: schedule a retry so a
-    # single unanswered read does not skip the whole slideshow interval.
-    try:
-        status = await client.async_get_artmode_status()
-    except Exception as e:
-        _LOGGER.debug("Slideshow skipped: Could not determine Art Mode status: %s", e)
+    # A tick never interrupts live TV or wakes a powered-off TV: when Art Mode
+    # is not on the cursor holds. An unknown status (None) means the TV did
+    # not answer: retry, so one unanswered read does not skip the interval.
+    result = await runtime.frame.tick()
+    if result == TICK_UNKNOWN:
+        _LOGGER.debug("Slideshow tick deferred: Art Mode status unknown")
         _schedule_slideshow_retry(hass, entry)
         return
-    if status not in ("on", "true", "1"):
-        _LOGGER.debug("Slideshow skipped: TV is not in Art Mode (status=%s)", status)
-        if status is None:
-            _schedule_slideshow_retry(hass, entry)
-        return
-    runtime.slideshow_retries = 0
-
-    source_type = entry.options.get(CONF_SLIDESHOW_SOURCE_TYPE, SLIDESHOW_SOURCE_FOLDER)
-    filter_val = entry.options.get(CONF_SLIDESHOW_FILTER)
-    matte = resolve_matte(entry.options)
-
-    # --- NEW LOGIC: Respect Dashboard Filters ---
-    # 1. Favorites Filter
-    fav_entity_id = entry_entity_id(hass, entry, "switch", "favorites_filter")
-    fav_switch = hass.states.get(fav_entity_id) if fav_entity_id else None
-    fav_only = fav_switch and fav_switch.state == "on"
-
-    # 2. Text/Tag Filter
-    text_entity_id = entry_entity_id(hass, entry, "text", "slideshow_filter")
-    text_filter = hass.states.get(text_entity_id) if text_entity_id else None
-    tags_filter = []
-    neg_filter = []
-
-    if text_filter and text_filter.state not in (None, "unknown", "", "unavailable"):
-        # Split by comma if multiple tags
-        raw_tags = [t.strip() for t in text_filter.state.split(",")]
-        for t in raw_tags:
-            if t.startswith("-") and len(t) > 1:
-                neg_filter.append(t[1:])
-            elif t:
-                tags_filter.append(t)
-
-    # If any dashboard filter is active, override the default options
-    if fav_only or tags_filter or neg_filter:
-        _LOGGER.debug(f"Slideshow: Using Dashboard filters (Fav={fav_only}, Tags={tags_filter}, Exclude={neg_filter})")
-        await client.async_rotate_art(
-            tags=tags_filter, negative_tags=neg_filter, source="favorites" if fav_only else "library", matte=matte
-        )
-        # Cleanup and exit early (skip default logic)
-        try:
-            await client.async_cleanup_storage(**_cleanup_params(entry))
-        except Exception:
-            pass
-        return
-    # --------------------------------------------
-
-    library_dir = entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
-
-    # Fallback if filter is empty but path exists (legacy)
-    if not filter_val and source_type == SLIDESHOW_SOURCE_FOLDER:
-        filter_val = entry.options.get(CONF_SLIDESHOW_SOURCE_PATH, library_dir)
-
-    if source_type == SLIDESHOW_SOURCE_FOLDER:
-        path = filter_val or library_dir
-        await client.async_rotate_from_folder(path, matte=matte)
-    elif source_type == SLIDESHOW_SOURCE_TAGS:
-        tags = [t.strip() for t in filter_val.split(",")] if filter_val else []
-        if tags:
-            await client.async_rotate_art(tags=tags, matte=matte)
-        else:
-            _LOGGER.warning("Slideshow: Tags source selected but no tags configured")
-    else:
-        # All Library
-        await client.async_rotate_art(match_all=True, matte=matte)
-
-    # Force cleanup to keep integration-managed TV storage within the configured
-    # limit. Manual and Art Store images are never deletion-eligible.
-    try:
-        await client.async_cleanup_storage(**_cleanup_params(entry))
-    except Exception as e:
-        _LOGGER.warning("Slideshow cleanup failed: %s", e)
+    if result == TICK_DONE:
+        runtime.slideshow_retries = 0
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
@@ -1221,6 +1124,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         try:
+            frame = runtime.frame
+            if frame is not None:
+                frame.library.unregister_frame(entry.entry_id)
+                await frame.async_shutdown()
             await runtime.client.async_disconnect()
         finally:
             entry.runtime_data = None

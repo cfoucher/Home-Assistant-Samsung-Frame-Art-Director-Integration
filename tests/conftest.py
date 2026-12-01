@@ -1,10 +1,17 @@
 """Shared pytest fixtures."""
+import sqlite3
+from contextlib import closing
 from unittest.mock import MagicMock
 
 import pytest
 
+from custom_components.samsung_frame_art_director.cache import FrameCache
 from custom_components.samsung_frame_art_director.const import DOMAIN, ROLE_PRIMARY
+from custom_components.samsung_frame_art_director.library_runtime import LibraryRuntime
+from custom_components.samsung_frame_art_director.replica import ensure_replica_schema
 from custom_components.samsung_frame_art_director.roles import LIBRARY_RUNTIME_KEY
+from custom_components.samsung_frame_art_director.share_client import ShareClient
+from custom_components.samsung_frame_art_director.sync import LibrarySync
 
 
 def pytest_configure(config):
@@ -32,7 +39,19 @@ def library_loaded(request):
         yield None
         return
     hass = request.getfixturevalue("hass")
-    runtime = MagicMock(name="library_runtime")
+    # Its own directory: tests that list their tmp_path must not see these.
+    tmp_path = request.getfixturevalue("tmp_path_factory").mktemp("stand_in_library")
+    replica_path = str(tmp_path / "library_replica.db")
+    with closing(sqlite3.connect(replica_path)) as conn, conn:
+        ensure_replica_schema(conn)
+    # Spec'd, so frames cannot lean on attributes the real runtime lacks.
+    runtime = MagicMock(spec=LibraryRuntime, name="library_runtime")
     runtime.role = ROLE_PRIMARY
+    runtime.replica_path = replica_path
+    runtime.cache = FrameCache(tmp_path / "frame_cache")
+    runtime.sync = MagicMock(spec=LibrarySync)
+    runtime.primary = None
+    runtime.client = MagicMock(spec=ShareClient)
+    runtime.frames = {}
     hass.data.setdefault(DOMAIN, {})[LIBRARY_RUNTIME_KEY] = runtime
     yield runtime

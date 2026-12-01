@@ -1,0 +1,498 @@
+"""The per-frame runtime: a playlist that plays on one TV.
+
+Each frame advances an ordered playlist (``playlist.py``) stored in its own
+DB, keeps the next items uploaded on the TV (``windows.plan_tv``), trims the
+uploads it no longer needs, and reads image files from the local frame cache
+(``cache.FrameCache``), never from the library mount.
+
+* A tick, Next and Previous display one item. When Art Mode is not on the
+  cursor holds and nothing is recorded as shown.
+* Display selects the item by content ID when it is already on the TV, and
+  otherwise uploads it from the cache, fetching the file first when needed.
+  A tick or Next whose item cannot be shown skips forward to the next item
+  that is on the TV or cached, at most one lap.
+* After a display, fill and trim run in the background while Art Mode is
+  on: missing window items are uploaded without being selected, then
+  tracked uploads outside the window are deleted in one TV call.
+* Every playlist change asks the library sync for a run, so the cache
+  window follows the cursor.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import sqlite3
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
+
+from . import frame_store, replica
+from . import playlist as pl
+from .const import resolve_matte
+from .database import sqlite_connection
+from .playlist import Playlist
+from .rules import (
+    known_tags,
+    normalize_tag,
+    parse_rule,
+    row_matches,
+    validate_groups,
+)
+from .share_client import SourceError
+from .windows import WindowConfig, plan_tv
+
+if TYPE_CHECKING:
+    from .library_runtime import LibraryRuntime
+    from .replica import ApplyResult
+
+_LOGGER = logging.getLogger(__name__)
+
+# Outcomes of ``FrameRuntime.tick``.
+TICK_DONE = "done"  # the tick ran (or had nothing to do)
+TICK_GATED = "gated"  # the TV answered and is not in Art Mode
+TICK_UNKNOWN = "unknown"  # the TV did not answer; the caller may retry
+
+_ART_ON = ("on", "true", "1")
+ERROR_NO_MATCH = "No art matches {rule!r}. Rotation left unchanged."
+# Upload failures that mean the TV went away: stop the fill instead of
+# waiting out every remaining upload's timeout.
+_TV_GONE = (TimeoutError, ConnectionError, OSError)
+
+
+def _tags(raw: str | None) -> set[str]:
+    return {name for part in (raw or "").split(",") if (name := normalize_tag(part))}
+
+
+class FrameRuntime:
+    """Playlist, display, fill and trim for one frame (implements ``FrameSyncView``)."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        client,
+        library: LibraryRuntime,
+        db_path: str,
+        *,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.client = client
+        self.library = library
+        self.db_path = db_path
+        self._rng = rng or random.Random()
+        self._playlist = Playlist([], -1)
+        self._rule = ""
+        self._windows = WindowConfig()
+        # Display operations (tick, next, previous, show now) one at a time.
+        self._display_lock = asyncio.Lock()
+        self._save_lock = asyncio.Lock()
+        self._fill_lock = asyncio.Lock()
+        self._fill_task: asyncio.Task | None = None
+        self._fill_again = False
+        self._closed = False
+        # Re-arms the slideshow interval timer; set by the frame entry setup.
+        self.restart_timer: Callable[[], Awaitable[None]] | None = None
+
+    # -- FrameSyncView --------------------------------------------------------
+
+    def playlist(self) -> Playlist:
+        """A copy of the playlist; callers cannot change the runtime's state."""
+        return Playlist(list(self._playlist.names), self._playlist.cursor)
+
+    def windows(self) -> WindowConfig:
+        return self._windows
+
+    def set_windows(self, cfg: WindowConfig) -> None:
+        self._windows = cfg
+
+    def rule(self) -> str:
+        return self._rule
+
+    async def on_library_changed(self, result: ApplyResult) -> None:
+        """Recompute membership with the stored rule after a replica change."""
+        if not self._rule.strip():
+            return
+        error = await self._apply_rule(self._rule, store=False)
+        if error:
+            _LOGGER.debug("Frame %s: library change left the playlist: %s", self.entry.title, error)
+
+    # -- persistence ----------------------------------------------------------
+
+    async def _db(self, func, *args):
+        def _run():
+            with sqlite_connection(self.db_path) as conn:
+                return func(conn, *args)
+
+        return await self.hass.async_add_executor_job(_run)
+
+    async def async_load(self) -> None:
+        """Create the frame tables and read the playlist and rule."""
+
+        def _load(conn: sqlite3.Connection) -> tuple[Playlist, str]:
+            frame_store.ensure_frame_schema(conn)
+            return frame_store.load_playlist(conn), frame_store.get_rule(conn)
+
+        self._playlist, self._rule = await self._db(_load)
+
+    async def _persist(self) -> None:
+        """Write the current playlist; saves run in order, the last one wins."""
+        async with self._save_lock:
+            snapshot = self.playlist()
+            await self._db(frame_store.save_playlist, snapshot)
+
+    def _request_sync(self) -> None:
+        if not self._closed:
+            self.library.sync.request_run()
+
+    async def _changed(self) -> None:
+        await self._persist()
+        self._request_sync()
+
+    async def async_shutdown(self) -> None:
+        """Stop background fills; afterwards nothing new starts."""
+        self._closed = True
+        task = self._fill_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    # -- the TV ---------------------------------------------------------------
+
+    async def _art_status(self) -> str | None:
+        """'on', another known status, or None when the TV did not answer."""
+        try:
+            status = await self.client.async_get_artmode_status()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Frame %s: Art Mode status unknown: %s", self.entry.title, err)
+            return None
+        if status is None:
+            return None
+        return "on" if str(status).lower() in _ART_ON else str(status)
+
+    def _matte(self) -> str:
+        return resolve_matte(self.entry.options)
+
+    async def _uploaded(self) -> dict[str, str]:
+        return await self._db(frame_store.uploaded_by_name)
+
+    async def _cached_path(self, name: str, fetch: bool = True):
+        """The cache path for ``name``, fetching it first when allowed; else None."""
+        cache = self.library.cache
+        try:
+            present = await self.hass.async_add_executor_job(cache.has, name)
+        except ValueError:
+            return None
+        if present:
+            return cache.path(name)
+        if not fetch:
+            return None
+
+        def _row():
+            with sqlite_connection(self.library.replica_path) as conn:
+                replica.ensure_replica_schema(conn)
+                return replica.row(conn, name)
+
+        item = await self.hass.async_add_executor_job(_row)
+        if item is None:
+            return None
+        try:
+            await cache.fetch(self.library.client, name, item["file_size"], item["sha256"])
+        except (SourceError, OSError, ValueError) as err:
+            _LOGGER.debug("Frame %s: cannot fetch %s: %s", self.entry.title, name, err)
+            return None
+        return cache.path(name)
+
+    async def _read(self, path) -> bytes | None:
+        try:
+            return await self.hass.async_add_executor_job(path.read_bytes)
+        except OSError as err:
+            _LOGGER.debug("Frame %s: cannot read %s: %s", self.entry.title, path, err)
+            return None
+
+    async def display(self, name: str, *, fetch: bool = True) -> bool:
+        """Show ``name`` on the TV: select it when uploaded, else upload it."""
+        matte = self._matte()
+        content_id = (await self._uploaded()).get(name)
+        if content_id:
+            try:
+                if await self.client.async_select_content(content_id, matte):
+                    return True
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Frame %s: select %s failed: %s", self.entry.title, name, err)
+        path = await self._cached_path(name, fetch=fetch)
+        if path is None:
+            return False
+        data = await self._read(path)
+        if data is None:
+            return False
+        try:
+            return bool(
+                await self.client.async_upload_image(data, matte=matte, source_file=str(path))
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Frame %s: cannot show %s: %r", self.entry.title, name, err)
+            return False
+
+    async def _display_from(self, start: Playlist) -> str | None:
+        """Show the item at ``start``'s cursor, else the next available one.
+
+        After the first item fails, only items already on the TV or cached
+        are tried, for at most one lap. Logs once; returns the shown name.
+        """
+        first = pl.current(start)
+        if first is None:
+            return None
+        if await self.display(first):
+            return first
+        uploaded = await self._uploaded()
+        total = len(start.names)
+        for step in range(1, total):
+            name = start.names[(start.cursor + step) % total]
+            available = name in uploaded or await self._cached_path(name, fetch=False) is not None
+            if available and await self.display(name, fetch=False):
+                _LOGGER.warning(
+                    "Frame %s: %s is not available; showing %s instead",
+                    self.entry.title,
+                    first,
+                    name,
+                )
+                return name
+        _LOGGER.warning(
+            "Frame %s: %s is not available and no other playlist item is on the TV or cached",
+            self.entry.title,
+            first,
+        )
+        return None
+
+    async def _land_on(self, name: str) -> None:
+        """Move the cursor to ``name`` in the current playlist and save."""
+        names = self._playlist.names
+        if name in names:
+            self._playlist = Playlist(list(names), names.index(name))
+        await self._changed()
+
+    async def _record_shown(self, name: str) -> None:
+        await self._db(frame_store.record_shown, name, dt_util.utcnow())
+
+    # -- display operations ---------------------------------------------------
+
+    async def tick(self) -> str:
+        """Advance and show the next item; see the module docstring for gating."""
+        async with self._display_lock:
+            if pl.current(self._playlist) is None:
+                return TICK_DONE
+            status = await self._art_status()
+            if status is None:
+                return TICK_UNKNOWN
+            if status != "on":
+                _LOGGER.debug("Frame %s: tick held, Art Mode is %s", self.entry.title, status)
+                return TICK_GATED
+            await self._step_forward()
+            return TICK_DONE
+
+    async def _step_forward(self) -> None:
+        shown = await self._display_from(pl.advance(self._playlist))
+        if shown is not None:
+            await self._land_on(shown)
+            await self._record_shown(shown)
+        self.request_fill()
+
+    async def _gate(self, action: str) -> bool:
+        status = await self._art_status()
+        if status != "on":
+            _LOGGER.info(
+                "Frame %s: %s skipped, Art Mode is %s", self.entry.title, action, status or "unknown"
+            )
+            return False
+        return True
+
+    async def _restart_timer(self) -> None:
+        if self.restart_timer is not None:
+            await self.restart_timer()
+
+    async def next(self) -> None:
+        """Show the next item now; counts as a tick and restarts the timer."""
+        async with self._display_lock:
+            if pl.current(self._playlist) is None or not await self._gate("Next"):
+                return
+            await self._step_forward()
+        await self._restart_timer()
+
+    async def previous(self) -> None:
+        """Show the previous item now; not recorded as shown; restarts the timer."""
+        async with self._display_lock:
+            if pl.current(self._playlist) is None or not await self._gate("Previous"):
+                return
+            target = pl.current(pl.back(self._playlist))
+            if await self.display(target):
+                await self._land_on(target)
+            else:
+                _LOGGER.warning("Frame %s: cannot show %s", self.entry.title, target)
+            self.request_fill()
+        await self._restart_timer()
+
+    async def show_now(self, name: str) -> bool:
+        """Show one item now without moving the cursor."""
+        async with self._display_lock:
+            if not await self._gate("Show now"):
+                return False
+            shown = await self.display(name)
+            if not shown:
+                _LOGGER.warning("Frame %s: cannot show %s", self.entry.title, name)
+        self.request_fill()
+        return shown
+
+    # -- fill and trim --------------------------------------------------------
+
+    def request_fill(self) -> None:
+        """Run fill and trim in the background; requests during a run coalesce."""
+        if self._closed:
+            return
+        if self._fill_task is not None and not self._fill_task.done():
+            self._fill_again = True
+            return
+        self._fill_task = self.hass.async_create_background_task(
+            self._fill_loop(), f"frame fill {self.entry.entry_id}"
+        )
+
+    async def _fill_loop(self) -> None:
+        while True:
+            self._fill_again = False
+            try:
+                await self.fill_and_trim()
+            except Exception:  # noqa: BLE001 - background work must not raise
+                _LOGGER.exception("Frame %s: fill and trim failed", self.entry.title)
+            if not self._fill_again or self._closed:
+                return
+
+    async def fill_and_trim(self) -> None:
+        """Upload missing window items, then delete tracked uploads outside it."""
+        async with self._fill_lock:
+            if pl.current(self._playlist) is None:
+                return
+            if await self._art_status() != "on":
+                return
+            try:
+                await self.client.async_reconcile_on_tv()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Frame %s: reconcile failed: %s", self.entry.title, err)
+            await self._fill()
+            await self._trim()
+
+    async def _plan(self):
+        uploaded = await self._uploaded()
+        favourites = await self._db(frame_store.favorites)
+        snapshot = self.playlist()
+        current_id = uploaded.get(pl.current(snapshot) or "")
+        return plan_tv(snapshot, self._windows, uploaded, current_id, favourites)
+
+    async def _fill(self) -> None:
+        plan = await self._plan()
+        matte = self._matte()
+        for name in plan.upload:
+            if self._closed:
+                return
+            path = await self._cached_path(name)
+            if path is None:
+                _LOGGER.debug("Frame %s: fill skips %s (not cached)", self.entry.title, name)
+                continue
+            data = await self._read(path)
+            if data is None:
+                continue
+            try:
+                await self.client.async_upload_image(
+                    data, matte=matte, source_file=str(path), select=False
+                )
+            except _TV_GONE as err:
+                _LOGGER.info("Frame %s: fill stopped at %s: %r", self.entry.title, name, err)
+                return
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Frame %s: fill cannot upload %s: %r", self.entry.title, name, err)
+
+    async def _trim(self) -> None:
+        if self._closed:
+            return
+        # Planned again: the cursor may have moved during the uploads.
+        plan = await self._plan()
+        if not plan.delete:
+            return
+        try:
+            deleted = await self.client.async_delete_content(plan.delete)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Frame %s: trim failed: %r", self.entry.title, err)
+            return
+        _LOGGER.info("Frame %s: trimmed %d upload(s) from the TV", self.entry.title, len(deleted))
+
+    async def trim_tv(self) -> None:
+        """Run fill and trim now (the Trim TV action)."""
+        await self.fill_and_trim()
+
+    # -- membership and order -------------------------------------------------
+
+    async def _members(self, rule: str) -> tuple[list[str], str | None]:
+        """Names matching ``rule`` in processed order, or an error text."""
+
+        def _read():
+            with sqlite_connection(self.library.replica_path) as conn:
+                replica.ensure_replica_schema(conn)
+                return replica.all_rows(conn), replica.names_by_processed_at(conn)
+
+        rows, order = await self.hass.async_add_executor_job(_read)
+        favourites = await self._db(frame_store.favorites)
+        groups = parse_rule(rule, known_tags(item["tags"] for item in rows))
+        error = validate_groups(groups)
+        if error:
+            return [], error
+        matching = {
+            item["name"]
+            for item in rows
+            if row_matches(groups, _tags(item["tags"]), item["name"] in favourites)
+        }
+        if not matching:
+            return [], ERROR_NO_MATCH.format(rule=rule)
+        return [name for name in order if name in matching], None
+
+    async def _apply_rule(self, rule: str, *, store: bool) -> str | None:
+        members, error = await self._members(rule)
+        if error:
+            return error
+        self._playlist = pl.recompute(self._playlist, members)
+        if store:
+            self._rule = rule
+            await self._db(frame_store.set_rule, rule)
+        await self._changed()
+        return None
+
+    async def set_rule(self, rule: str) -> str | None:
+        """Set the rotation rule; return the error text, or None when applied."""
+        return await self._apply_rule(rule, store=True)
+
+    async def toggle_favorite(self, name: str) -> bool:
+        """Flip a favourite; a rule using ``favorites`` follows at once."""
+        state = await self._db(frame_store.toggle_favorite, name)
+        if self._rule.strip():
+            await self._apply_rule(self._rule, store=False)
+        return state
+
+    async def shuffle(self) -> None:
+        self._playlist = pl.shuffle(self._playlist, self._rng)
+        await self._changed()
+
+    async def move(self, name: str, index: int) -> None:
+        self._playlist = pl.move(self._playlist, name, index)
+        await self._changed()
+
+    async def play_next(self, name: str) -> None:
+        self._playlist = pl.play_next(self._playlist, name)
+        await self._changed()
+
+    async def move_to_end(self, name: str) -> None:
+        self._playlist = pl.move_to_end(self._playlist, name)
+        await self._changed()

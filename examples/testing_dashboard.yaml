@@ -125,18 +125,18 @@ views:
             square: false
             cards:
               - type: button
-                name: Rotate now
+                name: Next artwork
+                icon: mdi:skip-next
+                tap_action:
+                  action: perform-action
+                  perform_action: samsung_frame_art_director.playlist_next
+                  target: { entity_id: media_player.samsung_frame }
+              - type: button
+                name: Shuffle playlist
                 icon: mdi:shuffle-variant
                 tap_action:
                   action: perform-action
-                  perform_action: samsung_frame_art_director.rotate_art_now
-                  target: { entity_id: media_player.samsung_frame }
-              - type: button
-                name: Rotate favorites
-                icon: mdi:heart-multiple
-                tap_action:
-                  action: perform-action
-                  perform_action: samsung_frame_art_director.rotate_favorites
+                  perform_action: samsung_frame_art_director.playlist_shuffle
                   target: { entity_id: media_player.samsung_frame }
               - type: button
                 name: Favorite current
@@ -178,13 +178,12 @@ views:
                   action: perform-action
                   perform_action: samsung_frame_art_director.sync_library
               - type: button
-                name: Cleanup TV (dry run)
+                name: Trim TV now
                 icon: mdi:delete-sweep
                 tap_action:
                   action: perform-action
-                  perform_action: samsung_frame_art_director.cleanup_storage
+                  perform_action: samsung_frame_art_director.trim_tv
                   target: { entity_id: media_player.samsung_frame }
-                  data: { dry_run: true }
               - type: button
                 name: Purge Database
                 icon: mdi:database-remove

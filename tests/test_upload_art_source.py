@@ -94,20 +94,14 @@ async def upload_service(hass):
     client.async_set_artmode = AsyncMock()
     client.async_upload_image = AsyncMock()
     client.async_track_art = AsyncMock()
-    client.async_cleanup_storage = AsyncMock()
+    client.async_delete_content = AsyncMock()
     client.async_delete_art = AsyncMock()
     client.async_read_local_art = AsyncMock()
 
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"host": "frame.local", "token": "token"},
-        options={
-            "use_power_key_on_off": True,
-            "cleanup_max_items": 7,
-            "cleanup_max_age_days": 14,
-            "cleanup_preserve_current": False,
-            "cleanup_dry_run": True,
-        },
+        options={"use_power_key_on_off": True},
     )
     entry.add_to_hass(hass)
 
@@ -128,8 +122,8 @@ async def upload_service(hass):
     yield client
 
 
-async def test_upload_art_cleanup_uses_configured_options(hass, upload_service):
-    """Automatic cleanup after upload uses the same configured policy."""
+async def test_upload_art_is_a_one_off_upload(hass, upload_service):
+    """upload_art uploads and shows; trimming is left to the frame's next fill."""
     hass.config.allowlist_external_urls.add("https://render.local/")
     upload_service.async_upload_image.return_value = "MY-UPLOADED"
     session = _FakeSession(_FakeResponse(b"JPEGDATA"))
@@ -144,13 +138,9 @@ async def test_upload_art_cleanup_uses_configured_options(hass, upload_service):
             blocking=True,
         )
 
-    upload_service.async_cleanup_storage.assert_awaited_once_with(
-        max_items=7,
-        max_age_days=14,
-        preserve_current=False,
-        only_integration_managed=True,
-        dry_run=True,
-    )
+    upload_service.async_upload_image.assert_awaited_once()
+    assert upload_service.async_upload_image.await_args.kwargs.get("select", True) is True
+    upload_service.async_delete_content.assert_not_awaited()
 
 
 async def test_upload_art_accepts_case_insensitive_https_scheme(hass, upload_service):

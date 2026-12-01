@@ -13,6 +13,7 @@ from custom_components.samsung_frame_art_director import (
     async_setup,
     async_setup_entry,
     async_unload_entry,
+    frame_store,
 )
 from custom_components.samsung_frame_art_director.api import DeviceUnavailableError
 from custom_components.samsung_frame_art_director.const import DB_DIR, DB_FILE, DOMAIN
@@ -38,9 +39,7 @@ def _client(host: str) -> MagicMock:
         }
     )
     client.async_upload_image = AsyncMock(return_value=f"MY-{host}")
-    client.async_cleanup_storage = AsyncMock()
     client.async_purge_database = AsyncMock()
-    client.async_toggle_favorite = AsyncMock(return_value=True)
     client.async_disconnect = AsyncMock()
     return client
 
@@ -346,7 +345,6 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
         options={
             "matte_style": "shadowbox",
             "matte_color": "polar",
-            "cleanup_max_items": 11,
         },
         unique_id="frame-a",
     )
@@ -355,7 +353,6 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
         data={"host": "frame-b.local", "token": "SAVED"},
         options={
             "matte_style": "none",
-            "cleanup_max_items": 22,
         },
         unique_id="frame-b",
     )
@@ -407,32 +404,8 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
         source_file="/media/frame/library/tracked.png",
         tags=None,
     )
-    first_client.async_cleanup_storage.assert_awaited_once_with(
-        max_items=11,
-        max_age_days=None,
-        preserve_current=True,
-        only_integration_managed=True,
-        dry_run=False,
-    )
     second_client.async_read_local_art.assert_not_awaited()
     second_client.async_upload_image.assert_not_awaited()
-    second_client.async_cleanup_storage.assert_not_awaited()
-
-    first_client.async_cleanup_storage.reset_mock()
-    await hass.services.async_call(
-        DOMAIN,
-        "cleanup_storage",
-        {"entity_id": entity.entity_id},
-        blocking=True,
-    )
-    first_client.async_cleanup_storage.assert_awaited_once_with(
-        max_items=11,
-        max_age_days=None,
-        preserve_current=True,
-        only_integration_managed=True,
-        dry_run=False,
-    )
-    second_client.async_cleanup_storage.assert_not_awaited()
 
     await hass.services.async_call(
         DOMAIN,
@@ -447,9 +420,11 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
     await hass.services.async_call(
         DOMAIN,
         "toggle_favorite",
-        {"entity_id": entity.entity_id, "content_id": "MY-SHARED-ID"},
+        {"entity_id": entity.entity_id, "name": "shared.jpg"},
         blocking=True,
     )
 
-    first_client.async_toggle_favorite.assert_awaited_once_with("MY-SHARED-ID")
-    second_client.async_toggle_favorite.assert_not_awaited()
+    with closing(sqlite3.connect(first_db_path)) as connection:
+        assert frame_store.favorites(connection) == {"shared.jpg"}
+    with closing(sqlite3.connect(second_db_path)) as connection:
+        assert frame_store.favorites(connection) == set()

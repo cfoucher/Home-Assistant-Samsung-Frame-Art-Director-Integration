@@ -333,6 +333,27 @@ async def test_library_setup_reloads_loaded_frames(http, hass, cache_root, aiocl
     waiting.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 
+async def test_library_unload_reloads_loaded_frames(http, hass, cache_root, aioclient_mock):
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.client is not None
+    loaded = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "a"})
+    loaded.add_to_hass(hass)
+    loaded.mock_state(hass, ConfigEntryState.LOADED)
+    idle = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "b"})
+    idle.add_to_hass(hass)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as reload:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert [call.args[0] for call in reload.call_args_list] == [loaded.entry_id]
+    loaded.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
 async def test_share_view_touches_last_seen(http, hass, tmp_path, hass_client_no_auth):
     from custom_components.samsung_frame_art_director.share_api import (
         SHARE_CONTEXT_KEY,

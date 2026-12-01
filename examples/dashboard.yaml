@@ -185,11 +185,11 @@ views:
             square: false
             cards:
               - type: button
-                name: Rotate Now
-                icon: mdi:shuffle-variant
+                name: Next Artwork
+                icon: mdi:skip-next
                 tap_action:
                   action: perform-action
-                  perform_action: samsung_frame_art_director.rotate_art_now
+                  perform_action: samsung_frame_art_director.playlist_next
                   target:
                     entity_id: media_player.samsung_frame
               - type: button
@@ -237,15 +237,15 @@ views:
                   - type: toggle
 
               - type: button
-                name: Clean TV Storage
+                name: Trim TV Now
                 icon: mdi:delete-sweep
                 tap_action:
                   action: perform-action
-                  perform_action: samsung_frame_art_director.cleanup_storage
+                  perform_action: samsung_frame_art_director.trim_tv
                   target:
                     entity_id: media_player.samsung_frame
                   confirmation:
-                    text: "Delete eligible non-favorite artwork from the TV?"
+                    text: "Delete integration uploads outside the playlist window from the TV?"
 
           # Pagination Controls
           - type: horizontal-stack
@@ -367,7 +367,7 @@ views:
                                             "action": "perform-action",
                                             "perform_action": "samsung_frame_art_director.toggle_favorite",
                                             "target": { "entity_id": "media_player.samsung_frame" },
-                                            "data": { "content_id": item.id }
+                                            "data": { "name": item.name }
                                           }
                                         },
                                         {
