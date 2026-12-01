@@ -333,6 +333,44 @@ async def test_library_setup_reloads_loaded_frames(http, hass, cache_root, aiocl
     waiting.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 
+async def test_library_setup_does_not_reload_attached_frames(
+    http, hass, cache_root, aioclient_mock
+):
+    """A frame that attached to the new runtime during setup is not reloaded;
+    a library reload reloads each detached frame exactly once."""
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    attached = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "a"})
+    attached.add_to_hass(hass)
+    attached.mock_state(hass, ConfigEntryState.LOADED)
+    attached.runtime_data = SimpleNamespace(frame=SimpleNamespace(library=None))
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+    real_forward = hass.config_entries.async_forward_entry_setups
+
+    async def forward_and_attach(config_entry, platforms):
+        # Boot order: the frame sets up (and attaches) while the library awaits.
+        if attached.runtime_data.frame.library is None:
+            attached.runtime_data.frame.library = config_entry.runtime_data
+        return await real_forward(config_entry, platforms)
+
+    with (
+        patch.object(hass.config_entries, "async_forward_entry_setups", forward_and_attach),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert reload.call_args_list == []
+
+        # A library reload: the frame holds the old runtime and is reloaded once.
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    assert [call.args[0] for call in reload.call_args_list] == [attached.entry_id]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    attached.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
 async def test_library_unload_reloads_loaded_frames(http, hass, cache_root, aioclient_mock):
     aioclient_mock.get("https://primary.example" + SHARE, status=304)
     entry = _client_entry()

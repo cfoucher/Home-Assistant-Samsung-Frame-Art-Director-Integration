@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.start import async_at_started
@@ -278,11 +278,28 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise
 
     # Frames set up before the library failed as not ready, and loaded frames
-    # hold the old runtime: set each of them up again once.
-    for frame in frame_entries(hass):
-        if frame.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
-            hass.config_entries.async_schedule_reload(frame.entry_id)
+    # may hold an old runtime: set each of those up again once. A frame that
+    # already attached to this runtime (it set up during the await above) is
+    # left alone.
+    _reload_detached_frames(hass, runtime, include_retry=True)
     return True
+
+
+def _attached(frame: ConfigEntry, runtime: LibraryRuntime | None) -> bool:
+    """True when a loaded frame's runtime uses ``runtime`` as its library."""
+    frame_runtime = getattr(getattr(frame, "runtime_data", None), "frame", None)
+    return runtime is not None and getattr(frame_runtime, "library", None) is runtime
+
+
+@callback
+def _reload_detached_frames(
+    hass: HomeAssistant, runtime: LibraryRuntime | None, include_retry: bool
+) -> None:
+    for frame in frame_entries(hass):
+        if frame.state is ConfigEntryState.SETUP_RETRY and include_retry:
+            hass.config_entries.async_schedule_reload(frame.entry_id)
+        elif frame.state is ConfigEntryState.LOADED and not _attached(frame, runtime):
+            hass.config_entries.async_schedule_reload(frame.entry_id)
 
 
 async def _async_teardown(hass: HomeAssistant, entry: ConfigEntry, runtime: LibraryRuntime) -> None:
@@ -308,11 +325,24 @@ async def async_unload_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await _async_teardown(hass, entry, runtime)
     # Loaded frames hold this runtime: set them up again, so they wait (not
     # ready) until the library is back and then attach to the new runtime.
+    # Decided once the entry's setup lock is free: when this unload is half
+    # of a reload, the setup that follows reloads them instead, so each frame
+    # is reloaded once per library reload.
     if not hass.is_stopping:
-        for frame in frame_entries(hass):
-            if frame.state is ConfigEntryState.LOADED:
-                hass.config_entries.async_schedule_reload(frame.entry_id)
+        hass.async_create_task(
+            _async_reload_frames_after_unload(hass, entry),
+            f"{DOMAIN} frame reloads after library unload",
+        )
     return True
+
+
+async def _async_reload_frames_after_unload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    async with entry.setup_lock:
+        pass
+    if hass.is_stopping or entry.state is ConfigEntryState.LOADED:
+        # Reloaded: the new setup already set the detached frames up again.
+        return
+    _reload_detached_frames(hass, None, include_retry=False)
 
 
 async def _async_library_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
