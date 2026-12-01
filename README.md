@@ -1,16 +1,16 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/main/custom_components/samsung_frame_art_director/icon.png" alt="Samsung Frame Art Director" width="200" style="border-radius:20px"/>
+  <img src="https://raw.githubusercontent.com/cfoucher/frame-curator/main/custom_components/samsung_frame_art_director/icon.png" alt="Frame Curator" width="200" style="border-radius:20px"/>
 </p>
 
-# 🖼️ Samsung Frame Art Director
+# 🖼️ Frame Curator
 > **A Custom Integration for Home Assistant to control Samsung Frame TV Art Mode.**
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Latest release](https://img.shields.io/github/v/release/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration)](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/releases/latest)
-[![Tests](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/actions/workflows/test.yml/badge.svg)](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/actions/workflows/test.yml)
+[![Latest release](https://img.shields.io/github/v/release/cfoucher/frame-curator)](https://github.com/cfoucher/frame-curator/releases/latest)
+[![Tests](https://github.com/cfoucher/frame-curator/actions/workflows/test.yml/badge.svg)](https://github.com/cfoucher/frame-curator/actions/workflows/test.yml)
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=janstrm&repository=Home-Assistant-Samsung-Frame-Art-Director-Integration&category=integration)
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=cfoucher&repository=frame-curator&category=integration)
 
 Control your Samsung Frame TV's Art Mode directly from Home Assistant. Upload local images or fetch them from trusted HTTP(S) URLs with automatic resizing, rotate art on a schedule, manage TV storage, and build gallery dashboards. Optional cloud classification through Google Gemini, OpenAI, or Anthropic can auto-tag images placed in an inbox folder.
 
@@ -46,10 +46,10 @@ Use the **Open in Home Assistant** button above. If you prefer to add the reposi
 
 1. Open HACS in Home Assistant.
 2. Open the three-dot menu and select **Custom repositories**.
-3. Add `https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration` as an **Integration**.
-4. Open **Samsung Frame Art Director** and select **Download**.
+3. Add `https://github.com/cfoucher/frame-curator` as an **Integration**.
+4. Open **Frame Curator** and select **Download**.
 5. Restart Home Assistant.
-6. Open **Settings → Devices & services**, select **Add integration**, and search for **Samsung Frame Art Director**.
+6. Open **Settings → Devices & services**, select **Add integration**, and search for **Frame Curator**.
 
 ### Method 2: Manual installation
 1. Download this repository.
@@ -60,7 +60,7 @@ Use the **Open in Home Assistant** button above. If you prefer to add the reposi
 
 ## ⚙️ Configuration
 
-If your TV is on, Home Assistant usually discovers it automatically. Look for **Samsung Frame Art Director** under **Settings → Devices & services** and select **Configure**. Otherwise select **Add integration** and search for **Samsung Frame Art Director**.
+If your TV is on, Home Assistant usually discovers it automatically. Look for **Frame Curator** under **Settings → Devices & services** and select **Configure**. Otherwise select **Add integration** and search for **Frame Curator**.
 
 ### Initial setup
 - You will be asked for the TV's IP address and a Name (pre-filled when discovered).
@@ -515,7 +515,7 @@ trigger:
 | Art uploads stall or fail | Ensure the TV is paired. Try turning on manually and watching for permission popups. |
 | The TV repeatedly asks to allow Home Assistant | Update the integration, restart HA, and confirm the TV's **Device Connection Manager → Access Notification** setting is **First Time Only**. A normal restart reuses the saved token and must not show a prompt; a single new prompt is expected only when HA starts reauthentication, which happens when the saved token is rejected or expired, or when the TV leaves the handshake hanging on its approval dialog. |
 | The integration stays unavailable and never asks for anything | The TV is most likely showing **"Allow this device?"** and waiting. Home Assistant starts reauthentication for this, so answer the repair under **Settings → Devices & services**; approve the prompt on the panel while the integration is connecting. If no prompt appears, remove Home Assistant from the TV's **Device Connection Manager → Device List** and reload the entry to force a fresh one. |
-| "No … API key" warning | Select a provider and add its API key under **Settings → Devices & services → Integrations → Samsung Frame Art Director → Configure**. |
+| "No … API key" warning | Select a provider and add its API key under **Settings → Devices & services → Integrations → Frame Curator → Configure**. |
 | "Local file missing" warnings during rotation | Run **Purge Database** then **Sync Library** to clean up stale entries. |
 | Gallery shows no images | Ensure images exist in `/media/frame/library/` and run **Sync Library**. |
 | Rate limit (429) during inbox processing | Provider tiers have request limits. Wait a few minutes and try again. |
@@ -531,7 +531,7 @@ Check HA logs filtered by `samsung_frame_art_director` for detailed error messag
 ## 🤝 Contributing
 
 Contributions, issues, and feature requests are welcome!
-Feel free to check the [issues page](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/issues).
+Feel free to check the [issues page](https://github.com/cfoucher/frame-curator/issues).
 
 > **Working on the code?** See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup and checks. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before changing the TV API fallback logic; it explains the module layout, SQLite data model, key control flows, and design constraints.
 
@@ -553,4 +553,8 @@ This project is licensed under the [MIT License](LICENSE).
 
 It uses the third-party `samsungtvws` library, which is licensed under the GNU LGPL-3.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
 
-> **Samsung trademark notice:** Samsung, Samsung The Frame, and related product names and marks are trademarks of Samsung Electronics Co., Ltd. Samsung Frame Art Director is an independent open-source project and is not affiliated with, endorsed by, sponsored by, or otherwise associated with Samsung Electronics.
+> **Samsung trademark notice:** Samsung, Samsung The Frame, and related product names and marks are trademarks of Samsung Electronics Co., Ltd. Frame Curator is an independent open-source project and is not affiliated with, endorsed by, sponsored by, or otherwise associated with Samsung Electronics.
+
+## Origin
+
+Frame Curator started as a fork of janstrm's [Samsung Frame Art Director](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration) integration. Thanks to janstrm for the original work. Frame Curator keeps that project's MIT licence and its copyright notice.

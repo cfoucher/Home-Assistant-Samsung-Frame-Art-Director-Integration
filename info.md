@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/main/custom_components/samsung_frame_art_director/icon.png" alt="Samsung Frame Art Director" width="160"/>
+  <img src="https://raw.githubusercontent.com/cfoucher/frame-curator/main/custom_components/samsung_frame_art_director/icon.png" alt="Frame Curator" width="160"/>
 </p>
 
-# Samsung Frame Art Director
+# Frame Curator
 
 Control Samsung The Frame Art Mode from Home Assistant. Upload images, rotate local artwork, browse a gallery, manage TV storage, and optionally generate image tags with Google Gemini, OpenAI, or Anthropic.
 
@@ -15,7 +15,7 @@ You need Home Assistant 2024.7 or newer, HACS, and a Samsung Frame TV on the sam
 1. Select **Download** in HACS
 2. Restart Home Assistant
 3. Open **Settings → Devices & services**
-4. Select **Add integration** and search for **Samsung Frame Art Director**
+4. Select **Add integration** and search for **Frame Curator**
 5. Enter the TV address and approve the connection prompt on the TV
 
 Once setup finishes, try Art Mode from **Developer tools → Actions**:
@@ -38,7 +38,7 @@ Replace `media_player.your_frame_tv` with the media-player entity created for yo
 - Browse and display your local art through Home Assistant Media
 - Pair Samsung IP Control for explicit power-on, power-off, and reboot actions
 - Clean up integration-managed images in the TV's internal storage
-- Use the included [gallery dashboard](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/blob/main/examples/dashboard.yaml)
+- Use the included [gallery dashboard](https://github.com/cfoucher/frame-curator/blob/main/examples/dashboard.yaml)
 
 ## Optional cloud image tagging
 
@@ -54,8 +54,8 @@ The full image leaves Home Assistant when you use cloud tagging. Your provider m
 
 ## Documentation and support
 
-- Read the [complete setup and action reference](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration#readme)
-- Use the [testing dashboard](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/blob/main/examples/testing_dashboard.yaml) to exercise common entities and actions
-- Review [open issues](https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/issues) or submit a bug report with your TV model, Home Assistant version, integration version, and filtered logs
+- Read the [complete setup and action reference](https://github.com/cfoucher/frame-curator#readme)
+- Use the [testing dashboard](https://github.com/cfoucher/frame-curator/blob/main/examples/testing_dashboard.yaml) to exercise common entities and actions
+- Review [open issues](https://github.com/cfoucher/frame-curator/issues) or submit a bug report with your TV model, Home Assistant version, integration version, and filtered logs
 
 This project is not affiliated with Samsung. It uses the TV's internal WebSocket and Art Mode APIs.

@@ -1201,7 +1201,7 @@ class SamsungFrameClient:
         # approval. Wait for a settled TV before opening any socket.
         # Setup waits for REST PowerState on; a TV whose REST endpoint
         # stalls will keep retrying ConfigEntryNotReady by design (see
-        # docs/local/rebase.md).
+        # docs/local/release.md).
         await self._async_wait_for_awake_tv(self._port or 8002)
 
         # Whether the *authenticated* channel ever opened. It separates "the

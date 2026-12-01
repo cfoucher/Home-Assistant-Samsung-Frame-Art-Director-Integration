@@ -1,8 +1,9 @@
 {
   "domain": "samsung_frame_art_director",
-  "name": "Samsung Frame Art Director",
+  "name": "Frame Curator",
   "after_dependencies": ["wake_on_lan"],
   "codeowners": [
+    "@cfoucher",
     "@janstrm"
   ],
   "config_flow": true,
@@ -12,9 +13,9 @@
       "hostname": "samsung*"
     }
   ],
-  "documentation": "https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration",
+  "documentation": "https://github.com/cfoucher/frame-curator",
   "iot_class": "local_polling",
-  "issue_tracker": "https://github.com/janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration/issues",
+  "issue_tracker": "https://github.com/cfoucher/frame-curator/issues",
   "loggers": [
     "samsungtvws"
   ],
