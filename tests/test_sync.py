@@ -313,6 +313,115 @@ async def test_concurrent_requests_coalesce(hass, tmp_path):
     assert len(client.calls) == 2
 
 
+def _three_file_sync(hass, tmp_path, files):
+    names = ["a.jpg", "b.jpg", "c.jpg"]
+    rows = [_row(name, i + 1) for i, name in enumerate(names)]
+    frame = FakeFrame(names)
+    client = FakeClient([_change("E", 3, rows, full=True)], files=files)
+    sync, cache, _replica_path = _sync(hass, tmp_path, client, [frame])
+    cache.root.mkdir()
+    (cache.root / "old.jpg").write_bytes(b"gone from library")
+    return sync, cache, client
+
+
+async def test_transport_error_stops_downloads(hass, tmp_path):
+    down = SourceError("library source unreachable (TimeoutError)")
+    down.__cause__ = TimeoutError()
+    sync, cache, client = _three_file_sync(hass, tmp_path, {"a.jpg": down})
+
+    status = await sync.run()
+
+    assert client.downloads == ["a.jpg"]
+    assert "unreachable" in status.last_error
+    assert status.pending == 3
+    assert _cached(cache.root) == []  # eviction still ran (old.jpg not needed)
+
+
+async def test_key_refused_and_5xx_stop_downloads(hass, tmp_path):
+    for status_code in (401, 503):
+        root = tmp_path / str(status_code)
+        root.mkdir()
+        refused = SourceError(f"HTTP {status_code}", status_code)
+        sync, _cache, client = _three_file_sync(hass, root, {"a.jpg": refused})
+        await sync.run()
+        assert client.downloads == ["a.jpg"]
+
+
+async def test_404_continues_downloads(hass, tmp_path):
+    gone = SourceError("library source returned HTTP 404 for image", 404)
+    sync, cache, client = _three_file_sync(hass, tmp_path, {"a.jpg": gone})
+
+    status = await sync.run()
+
+    assert client.downloads == ["a.jpg", "b.jpg", "c.jpg"]
+    assert _cached(cache.root) == ["b.jpg", "c.jpg"]
+    assert "404" in status.last_error
+    assert status.pending == 1
+
+
+async def test_verification_error_continues_downloads(hass, tmp_path):
+    # FrameCache reports a sha256 mismatch as SourceError with no status.
+    sync, cache, client = _three_file_sync(
+        hass, tmp_path, {"a.jpg": b"x" * len(_data("a.jpg"))}
+    )
+
+    status = await sync.run()
+
+    assert client.downloads == ["a.jpg", "b.jpg", "c.jpg"]
+    assert _cached(cache.root) == ["b.jpg", "c.jpg"]
+    assert "sha256" in status.last_error
+
+
+async def test_stop_cancels_running_and_queued_runs(hass, tmp_path):
+    frame = FakeFrame(["a.jpg"])
+    client = FakeClient([_change("E", 1, [_row("a.jpg", 1)], full=True)] * 4)
+    client.gate = asyncio.Event()
+    sync, cache, _replica_path = _sync(hass, tmp_path, client, [frame])
+    seen = []
+    async_dispatcher_connect(hass, SIGNAL_SYNC_STATUS, seen.append)
+
+    sync.async_start(timedelta(minutes=15))
+    await asyncio.wait_for(client.entered.wait(), 5)
+    sync.request_run()  # queued behind the running one
+    assert len(sync._tasks) == 2
+
+    await sync.async_stop()
+
+    assert sync._tasks == set()
+    client.gate.set()
+    sync.request_run()
+    await sync.run()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=40))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert len(client.calls) == 1
+    assert frame.results == []
+    assert seen == []
+    assert not cache.root.exists()
+
+
+async def test_cancelled_queued_run_does_not_block_future_runs(hass, tmp_path):
+    client = FakeClient([None, None, None])
+    client.gate = asyncio.Event()
+    sync, _cache, _replica_path = _sync(hass, tmp_path, client, [FakeFrame([])])
+
+    sync.request_run()
+    await asyncio.wait_for(client.entered.wait(), 5)
+    running = set(sync._tasks)
+    sync.request_run()
+    (queued,) = sync._tasks - running
+    queued.cancel()
+    await asyncio.gather(queued, return_exceptions=True)
+
+    client.gate.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(client.calls) == 1
+
+    sync.request_run()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(client.calls) == 2
+
+
 async def test_async_start_runs_now_and_on_interval(hass, tmp_path):
     client = FakeClient([None, None, None])
     sync, _cache, _replica_path = _sync(hass, tmp_path, client, [FakeFrame([])])

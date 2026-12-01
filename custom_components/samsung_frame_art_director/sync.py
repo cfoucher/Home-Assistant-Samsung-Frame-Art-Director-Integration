@@ -14,12 +14,17 @@ Failure rules:
 * Any error in step 1 (``SourceError`` for 401, 5xx, timeout; a malformed
   change set) ends the run there: the replica, the frames and the cache are
   untouched and ``last_error`` is set.
-* An error fetching one file in step 4 is recorded in ``last_error`` and the
-  other files are still fetched. Eviction still runs, because it only ever
+* An error fetching one file in step 4 is recorded in ``last_error``. A
+  per-file error (404, size/sha256 mismatch, local write error) lets the
+  other files be fetched; a source failure (transport error, 401/403, 5xx)
+  ends the downloads for this run. Eviction still runs, because it only ever
   removes names outside the needed set; a file that failed to download is
   not on disk, so nothing needed is lost.
 * With no frames at all the needed set is unknowable (frames not set up
   yet), so nothing is evicted.
+
+Lifecycle: ``async_stop`` (on unload) cancels the timer and every running or
+queued run and waits for them; afterwards no run starts.
 
 ``RevisionWatcher`` runs on the primary: it notices tag changes made by any
 writer (including tools outside Home Assistant) by polling ``max_revision``.
@@ -139,6 +144,21 @@ def _cached_bytes(cache: FrameCache) -> int:
     return total
 
 
+def _source_down(err: SourceError) -> bool:
+    """True when the source itself failed, so further downloads are pointless.
+
+    Stops on a transport failure, 401/403 (key refused) and 5xx. A 404 or
+    another 4xx is about one file. ``FrameCache`` also raises ``SourceError``
+    with no status for a size/sha256 mismatch or an oversized body; those
+    are about one file too. ``ShareClient`` raises its transport failures
+    ``from`` the aiohttp/timeout error, so a status-less error counts as a
+    transport failure only when it has a cause.
+    """
+    if err.status is None:
+        return err.__cause__ is not None
+    return err.status in (401, 403) or err.status >= 500
+
+
 def _missing(cache: FrameCache, names: list[str]) -> list[str]:
     missing = []
     for name in names:
@@ -172,6 +192,9 @@ class LibrarySync:
         self._frames = frames
         self._lock = asyncio.Lock()
         self._queued = False
+        self._stopped = False
+        self._tasks: set[asyncio.Task] = set()
+        self._unsub_timer: Callable[[], None] | None = None
         # The ETag is only valid for the replica state it was served with.
         self._etag: str | None = None
         self._etag_state: tuple[str | None, int | None] | None = None
@@ -185,41 +208,93 @@ class LibrarySync:
         return await self.hass.async_add_executor_job(func, *args)
 
     async def run(self) -> SyncStatus:
-        """Run one sync now (after any run in progress) and return its status."""
-        async with self._lock:
-            return await self._run_locked()
+        """Run one sync now (after any run in progress) and return its status.
+
+        After ``async_stop`` this returns the last status without running.
+        A caller's task is tracked while it runs, so ``async_stop`` cancels it.
+        """
+        if self._stopped:
+            return self._status
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
+        try:
+            async with self._lock:
+                return await self._run_locked()
+        finally:
+            if task is not None:
+                self._tasks.discard(task)
 
     @callback
     def request_run(self) -> None:
-        """Ask for a run; requests made while one waits are coalesced."""
-        if self._queued:
+        """Ask for a run; requests made while one waits are coalesced.
+
+        A no-op after ``async_stop``.
+        """
+        if self._stopped or self._queued:
             return
         self._queued = True
-        self.hass.async_create_background_task(
+        task = self.hass.async_create_background_task(
             self._run_requested(), f"{DOMAIN} library sync"
         )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _run_requested(self) -> None:
-        async with self._lock:
-            # From here on a new request queues a follow-up run.
-            self._queued = False
-            await self._run_locked()
+        took_lock = False
+        try:
+            async with self._lock:
+                # From here on a new request queues a follow-up run.
+                took_lock = True
+                self._queued = False
+                await self._run_locked()
+        finally:
+            # Cancelled while still waiting for the lock: this request is
+            # gone, so later requests must not be coalesced into it.
+            if not took_lock:
+                self._queued = False
 
     @callback
     def async_start(
         self, interval: timedelta = DEFAULT_SYNC_INTERVAL
     ) -> Callable[[], None]:
-        """Run once now and then every ``interval``; return the unsubscribe."""
+        """Run once now and then every ``interval``; return the unsubscribe.
+
+        The unsubscribe stops only the timer; ``async_stop`` also stops runs.
+        """
 
         @callback
         def _tick(_now: datetime) -> None:
             self.request_run()
 
-        unsub = async_track_time_interval(
+        cancel = async_track_time_interval(
             self.hass, _tick, interval, name=f"{DOMAIN} library sync"
         )
+
+        @callback
+        def _unsub() -> None:
+            if self._unsub_timer is _unsub:
+                self._unsub_timer = None
+                cancel()
+
+        self._unsub_timer = _unsub
         self.request_run()
-        return unsub
+        return _unsub
+
+    async def async_stop(self) -> None:
+        """Stop the timer, cancel running and queued runs, and wait for them.
+
+        Afterwards ``request_run`` does nothing and ``run`` returns at once.
+        """
+        self._stopped = True
+        if self._unsub_timer is not None:
+            self._unsub_timer()
+        current = asyncio.current_task()
+        tasks = [task for task in self._tasks if task is not current]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run_locked(self) -> SyncStatus:
         try:
@@ -228,7 +303,8 @@ class LibrarySync:
             _LOGGER.exception("Library sync failed")
             status = await self._summary([], f"sync failed: {type(err).__name__}")
         self._status = status
-        async_dispatcher_send(self.hass, SIGNAL_SYNC_STATUS, status)
+        if not self._stopped:
+            async_dispatcher_send(self.hass, SIGNAL_SYNC_STATUS, status)
         return status
 
     async def _run_steps(self) -> SyncStatus:
@@ -270,7 +346,13 @@ class LibrarySync:
             size, sha256 = info[name]
             try:
                 await self._cache.fetch(self._client, name, size, sha256)
-            except (SourceError, OSError, ValueError) as err:
+            except SourceError as err:
+                _LOGGER.warning("Library sync: cannot fetch %s: %s", name, err)
+                last_error = str(err)
+                if _source_down(err):
+                    # Every other file would wait out its own timeout.
+                    break
+            except (OSError, ValueError) as err:
                 _LOGGER.warning("Library sync: cannot fetch %s: %s", name, err)
                 last_error = str(err)
 
