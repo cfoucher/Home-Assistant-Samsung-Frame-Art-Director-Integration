@@ -38,6 +38,7 @@ from .const import (
     DEFAULT_LIBRARY_DIR,
 )
 from .file_access import UnsafeLocalPathError, ensure_allowed_local_path
+from .roles import library_entry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,20 +112,30 @@ class ContentCurator:
         self.hass = hass
         self.entry = entry
         self.api = api
-        self._inbox_dir = entry.options.get(CONF_INBOX_DIR) or DEFAULT_INBOX_DIR
-        self._library_dir = entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
+        options = self._options()
+        self._inbox_dir = options.get(CONF_INBOX_DIR) or DEFAULT_INBOX_DIR
+        self._library_dir = options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
+
+    def _options(self):
+        """AI and folder options: the library entry's, else the frame's own.
+
+        The frame fallback covers frames from before the library entry.
+        """
+        library = library_entry(self.hass)
+        return library.options if library is not None else self.entry.options
 
     def _configured_provider(self) -> tuple[AIProviderSpec | None, str, str]:
         """Return provider spec, matching credential and model atomically."""
-        provider = self.entry.options.get(
+        options = self._options()
+        provider = options.get(
             CONF_AI_PROVIDER,
             "gemini",
         ).lower()
         spec = get_provider_spec(provider)
         if spec is None:
             return None, "", ""
-        api_key = self.entry.options.get(spec.credential_option, "")
-        model = self.entry.options.get(spec.model_option, "") or self.entry.options.get(CONF_AI_MODEL, "") or spec.default_model
+        api_key = options.get(spec.credential_option, "")
+        model = options.get(spec.model_option, "") or options.get(CONF_AI_MODEL, "") or spec.default_model
         return spec, api_key, model
 
     def _build_analyzer(self):
@@ -134,7 +145,7 @@ class ContentCurator:
         """
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-        if self.entry.options.get(CONF_AI_PROVIDER) == AI_PROVIDER_NONE:
+        if self._options().get(CONF_AI_PROVIDER) == AI_PROVIDER_NONE:
             return None, "", None
         spec, api_key, model = self._configured_provider()
         if spec is None:

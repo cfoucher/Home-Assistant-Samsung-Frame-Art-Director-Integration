@@ -118,3 +118,8 @@ class LastSeen:
 
     def get(self, key_id: str) -> str | None:
         return self._data.get(key_id)
+
+    def remove(self, key_id: str) -> None:
+        """Forget a revoked key."""
+        if self._data.pop(key_id, None) is not None:
+            self._store.async_delay_save(lambda: dict(self._data), LAST_SEEN_SAVE_DELAY)

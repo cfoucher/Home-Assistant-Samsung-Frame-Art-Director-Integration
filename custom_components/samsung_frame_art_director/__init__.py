@@ -12,13 +12,17 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers.event import async_call_later
 
+# Qualified: importing the ``library_runtime`` submodule rebinds that name
+# on this package, so the roles helper must not be imported bare.
+from . import roles
 from .const import (
-    CONF_INBOX_DIR,
+    CONF_KIND,
     CONF_LIBRARY_DIR,
     CONF_MATTE_COLOR,
     CONF_MATTE_ENABLED,
     CONF_MATTE_STYLE,
     CONF_RESIZE_MODE,
+    CONF_ROLE,
     CONF_SLIDESHOW_ENABLED,
     CONF_SLIDESHOW_FILTER,
     CONF_SLIDESHOW_INTERVAL,
@@ -28,14 +32,16 @@ from .const import (
     DEFAULT_CLEANUP_MAX_ITEMS,
     DEFAULT_CLEANUP_ONLY_INTEGRATION_MANAGED,
     DEFAULT_CLEANUP_PRESERVE_CURRENT,
-    DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
     DEFAULT_MATTE_COLOR,
     DEFAULT_MATTE_STYLE,
     DEFAULT_RESIZE_MODE,
     DEFAULT_SLIDESHOW_INTERVAL,
     DOMAIN,
+    KIND_FRAME,
+    KIND_LIBRARY,
     MATTE_STYLE_NONE,
+    ROLE_CLIENT,
     SLIDESHOW_SOURCE_FOLDER,
     SLIDESHOW_SOURCE_TAGS,
     resolve_matte,
@@ -174,12 +180,22 @@ def _send_magic_packet(mac: str, broadcast_ips: list[str] | None = None) -> None
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Migrate old config entries to the current schema (idempotent)."""
-    if entry.version > 3:
+    if entry.version > 4:
         # Downgrade not supported.
         return False
+    if entry.version < 3:
+        _migrate_to_v3(hass, entry)
     if entry.version == 3:
-        return True
+        # Every entry before the library existed is a frame. The full split
+        # of library settings out of the frames comes later.
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_KIND: KIND_FRAME}, version=4
+        )
+        _LOGGER.info("Migrated config entry %s to version 4", entry.entry_id)
+    return True
 
+
+def _migrate_to_v3(hass: HomeAssistant, entry: ConfigEntry) -> None:
     new_options = dict(entry.options or {})
 
     # Legacy matte on/off switch -> matte style + color.
@@ -198,7 +214,6 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.config_entries.async_update_entry(entry, options=new_options, version=3)
     _LOGGER.info("Migrated config entry %s to version 3", entry.entry_id)
-    return True
 
 
 def _enable_verbose_logging() -> None:
@@ -654,6 +669,10 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
     # Register Services
     async def async_service_handler(call: ServiceCall) -> None:
         """Handle service calls."""
+        # These act on the authoritative table and the mount: primary only.
+        library = roles.library_entry(hass)
+        if library is not None and library.data.get(CONF_ROLE) == ROLE_CLIENT:
+            raise ServiceValidationError("Only available on the library primary")
         targets = await async_resolve_action_targets(hass, call)
         for target in targets:
             client = target.runtime.client
@@ -809,7 +828,19 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
-    """Set up Samsung Frame Art Director from a config entry."""
+    """Set up a library entry or a frame entry."""
+    if roles.entry_kind(entry) == KIND_LIBRARY:
+        from .library_runtime import async_setup_library
+
+        return await async_setup_library(hass, entry)
+    if roles.library_runtime(hass) is None:
+        # Library setup reloads waiting frames once it is loaded.
+        raise ConfigEntryNotReady("library entry not loaded")
+    return await _async_setup_frame(hass, entry)
+
+
+async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
+    """Set up one frame (TV) entry."""
     _LOGGER.info("Setting up Samsung Frame Art Director for host=%s", entry.data.get("host"))
 
     # Import here to avoid blocking config_flow import on package import
@@ -861,18 +892,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry)
     except Exception:  # noqa: BLE001
         pass
 
-    # Best-effort: create the inbox/library folders so users can drop images
-    # immediately without first running a service.
-    try:
-        import os as _os
-
-        for _d in (
-            entry.options.get(CONF_INBOX_DIR) or DEFAULT_INBOX_DIR,
-            entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR,
-        ):
-            _os.makedirs(_d, exist_ok=True)
-    except Exception:  # noqa: BLE001
-        _LOGGER.debug("Could not pre-create media folders", exc_info=True)
+    # The inbox and library folders belong to the library primary, which
+    # creates them at its own setup.
 
     # Initialize with the persisted ConfigEntry identity. The pairing file path
     # is retained only so an obsolete config-flow token file can be removed
@@ -1093,7 +1114,12 @@ async def _do_slideshow_rotation(hass: HomeAssistant, entry: ConfigEntry, client
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
-    """Unload a config entry."""
+    """Unload a library entry or a frame entry."""
+    if roles.entry_kind(entry) == KIND_LIBRARY:
+        from .library_runtime import async_unload_library
+
+        return await async_unload_library(hass, entry)
+
     _LOGGER.info("Unloading Samsung Frame Art Director")
 
     runtime = entry.runtime_data

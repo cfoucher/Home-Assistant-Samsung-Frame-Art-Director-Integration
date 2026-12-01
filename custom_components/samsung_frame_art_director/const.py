@@ -10,6 +10,31 @@ DATA_CLIENT = "client"
 DATA_REAUTH_CONNECTION = "reauth_connection"
 REAUTH_CONNECTION_IP_CONTROL = "ip_control"
 
+# Entry kinds and library roles. Every entry of this domain is either the
+# one library entry (role primary or client) or a frame entry (one per TV).
+CONF_KIND = "kind"
+KIND_LIBRARY = "library"
+KIND_FRAME = "frame"
+LIBRARY_UNIQUE_ID = "library"
+CONF_ROLE = "role"
+ROLE_PRIMARY = "primary"
+ROLE_CLIENT = "client"
+# Client: where the primary's share API is, and this box's key for it.
+CONF_SOURCE_URL = "source_url"
+CONF_SOURCE_KEY = "source_key"
+# Primary: the loopback key the library entry creates and never shows.
+CONF_INTERNAL_KEY = "internal_key"
+INTERNAL_KEY_NAME = "This Home Assistant"
+CONF_CACHE_CAP_GB = "cache_cap_gb"
+DEFAULT_CACHE_CAP_GB = 4
+DEFAULT_THUMB_CAP_MB = 200
+CONF_SYNC_INTERVAL = "sync_interval_min"
+DEFAULT_SYNC_INTERVAL_MIN = 15
+CONF_CLIENT_KEYS = "client_keys"
+CONF_EXPORT_DIR = "export_dir"
+CONF_THUMBS_DIR = "thumbs_dir"
+DEFAULT_LOOPBACK_PORT = 8123
+
 # Pairing / methods / results aligned with official approach
 METHOD_WEBSOCKET = "websocket"
 METHOD_ENCRYPTED = "encrypted"

@@ -9,7 +9,8 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
 from .compat import async_extract_entity_ids
-from .const import DOMAIN
+from .const import DOMAIN, KIND_FRAME
+from .roles import entry_kind, frame_entries
 from .runtime import SamsungFrameConfigEntry, SamsungFrameRuntimeData
 
 
@@ -25,7 +26,7 @@ def loaded_frame_targets(hass: HomeAssistant) -> list[FrameActionTarget]:
     """Return every config entry that currently owns a loaded Frame runtime."""
     return [
         FrameActionTarget(entry, runtime)
-        for entry in hass.config_entries.async_entries(DOMAIN)
+        for entry in frame_entries(hass)
         if (runtime := getattr(entry, "runtime_data", None)) is not None
     ]
 
@@ -92,7 +93,12 @@ async def async_resolve_action_targets(
             else None
         )
         runtime = getattr(entry, "runtime_data", None) if entry else None
-        if entry is None or entry.domain != DOMAIN or runtime is None:
+        if (
+            entry is None
+            or entry.domain != DOMAIN
+            or entry_kind(entry) != KIND_FRAME
+            or runtime is None
+        ):
             invalid.append(entity_id)
             continue
         resolved[entry.entry_id] = FrameActionTarget(entry, runtime)

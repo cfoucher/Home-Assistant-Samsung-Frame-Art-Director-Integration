@@ -3,6 +3,49 @@
     "flow_title": "Samsung Frame Art Director",
     "step": {
       "user": {
+        "title": "Frame Curator",
+        "description": "Add the library first (one per Home Assistant), then one frame per TV.",
+        "menu_options": {
+          "library": "Add the library",
+          "frame": "Add a frame (TV)"
+        }
+      },
+      "library_role": {
+        "title": "Library role",
+        "description": "The primary holds the art and serves it. A client reads a primary's library over the internet.",
+        "menu_options": {
+          "library_primary": "Primary (this Home Assistant holds the library)",
+          "library_client": "Client (read another Home Assistant's library)"
+        }
+      },
+      "library_primary": {
+        "title": "Library primary",
+        "description": "Where the library and inbox live, and the optional AI tagging provider.",
+        "data": {
+          "library_dir": "Library folder",
+          "inbox_dir": "Inbox folder",
+          "ai_provider": "Provider",
+          "gemini_api_key": "Gemini API key",
+          "gemini_model": "Gemini model",
+          "openai_api_key": "OpenAI API key",
+          "openai_model": "OpenAI model",
+          "anthropic_api_key": "Anthropic API key",
+          "anthropic_model": "Anthropic model"
+        }
+      },
+      "library_client": {
+        "title": "Library client",
+        "description": "Connect to a library primary with the client key it gave you.",
+        "data": {
+          "source_url": "Primary URL",
+          "source_key": "Client key"
+        },
+        "data_description": {
+          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_key": "The key created in the primary's library options (Add a client key)."
+        }
+      },
+      "frame": {
         "title": "Mit deinem Samsung Frame TV verbinden",
         "description": "Gib die IP-Adresse deines TVs ein. Bei der ersten Verbindung erscheint auf dem TV eine Aufforderung zur Autorisierung.",
         "data": {
@@ -67,7 +110,9 @@
       "not_supported": "Dieses Samsung-Gerät wird derzeit nicht unterstützt.",
       "ip_control_rejected": "Der TV hat die IP-Control-Kopplung abgelehnt. Öffne erneut Neu konfigurieren → IP Control und bestätige die Anfrage auf dem TV.",
       "ip_control_unavailable": "IP Control ist im aktuellen Zustand des TVs nicht verfügbar. Aktiviere IP Remote, verlasse den Art Mode und versuche es erneut.",
-      "ip_control_pairing_failed": "Der TV hat eine unerwartete IP-Control-Antwort gesendet. Es wurde kein Token gespeichert."
+      "ip_control_pairing_failed": "Der TV hat eine unerwartete IP-Control-Antwort gesendet. Es wurde kein Token gespeichert.",
+      "invalid_auth": "The primary refused this client key.",
+      "invalid_url": "Enter an http:// or https:// address without a user name or password."
     },
     "abort": {
       "already_in_progress": "Eine Konfiguration läuft bereits.",
@@ -76,7 +121,9 @@
       "reconfigure_successful": "Die TV-Adresse wurde erfolgreich aktualisiert.",
       "cannot_connect": "Verbindung zum TV nicht möglich. Prüfe, ob er eingeschaltet und im Netzwerk erreichbar ist.",
       "wrong_device": "Diese Adresse gehört zu einem anderen TV als dem bereits eingerichteten Gerät.",
-      "ip_control_pairing_successful": "IP Control wurde erfolgreich mit diesem TV gekoppelt."
+      "ip_control_pairing_successful": "IP Control wurde erfolgreich mit diesem TV gekoppelt.",
+      "library_required": "Add the library first, then add frames.",
+      "use_library_options": "The library is changed in its options (Configure)."
     }
   },
   "options": {
@@ -85,54 +132,13 @@
         "title": "Optionen für Samsung Frame Art Director",
         "description": "Alle Einstellungen sind optional und vorkonfiguriert. Füge nur dann einen KI-Schlüssel hinzu, wenn du automatische Tags verwenden möchtest. Diashow, Passepartout und Favoriten werden über eigene Entitäten gesteuert.",
         "sections": {
-          "ai_tagging": {
-            "name": "KI-Bildanalyse",
-            "description": "Optionale Cloud-Analyse. Posteingang verarbeiten und Bibliothek synchronisieren senden jedes Bild an den ausgewählten Anbieter, um Tags zu erzeugen. Dabei können Kosten beim Anbieter entstehen.",
+          "image": {
+            "name": "Image",
+            "description": "How images are fitted to the screen.",
             "data": {
-              "ai_provider": "Anbieter",
-              "gemini_api_key": "Gemini-API-Schlüssel",
-              "gemini_model": "Gemini-Modell",
-              "openai_api_key": "OpenAI-API-Schlüssel",
-              "openai_model": "OpenAI-Modell",
-              "anthropic_api_key": "Anthropic-API-Schlüssel",
-              "anthropic_model": "Anthropic-Modell"
-            },
-            "data_description": {
-              "ai_provider": "Das vollständige Bild wird zur Analyse von Home Assistant an diesen Anbieter gesendet.",
-              "gemini_api_key": "Für Gemini erforderlich. Du erhältst einen Schlüssel in Google AI Studio.",
-              "gemini_model": "Standard ist gemini-2.5-flash. Ein anderes Modell muss Bildeingaben unterstützen.",
-              "openai_api_key": "Für die Bildanalyse mit OpenAI erforderlich. Home Assistant sendet die Anfrage direkt über seinen HTTP-Client.",
-              "openai_model": "Standard ist gpt-4o. Ein anderes Modell muss Bildeingaben unterstützen.",
-              "anthropic_api_key": "Für die Bildanalyse mit Anthropic erforderlich. Home Assistant sendet die Anfrage direkt über seinen HTTP-Client.",
-              "anthropic_model": "Standard ist claude-haiku-4-5-20251001. Ein anderes Modell muss Bildeingaben unterstützen."
-            }
-          },
-          "cleanup": {
-            "name": "Speicherbereinigung",
-            "description": "Steuert, wie der begrenzte interne Speicher des TVs bereinigt wird.",
-            "data": {
-              "cleanup_max_items": "Maximale Anzahl auf dem TV",
-              "cleanup_max_age_days": "Maximales Alter",
-              "cleanup_preserve_current": "Aktuelles Bild behalten",
-              "cleanup_dry_run": "Testlauf, nur protokollieren"
-            },
-            "data_description": {
-              "cleanup_max_items": "Maximale Anzahl von Bildern auf dem TV. Die ältesten werden zuerst gelöscht.",
-              "cleanup_max_age_days": "Löscht Bilder, die älter als diese Anzahl Tage sind. 0 deaktiviert die Altersgrenze.",
-              "cleanup_dry_run": "Zeigt die geplante Bereinigung in den Protokollen, ohne Bilder zu löschen."
-            }
-          },
-          "folders": {
-            "name": "Ordner und Bildanpassung",
-            "description": "Legt fest, wo Bilder gespeichert sind und wie sie an den Bildschirm angepasst werden.",
-            "data": {
-              "inbox_dir": "Posteingangsordner",
-              "library_dir": "Bibliotheksordner",
               "resize_mode": "Bildanpassung"
             },
             "data_description": {
-              "inbox_dir": "Ordner, der beim Ausführen von Posteingang verarbeiten gescannt wird. Er wird nicht dauerhaft überwacht.",
-              "library_dir": "Dauerhafter Ordner für verarbeitete Bilder, die für Rotation und Galerie verwendet werden.",
               "resize_mode": "Zuschneiden füllt den Bildschirm und kann Ränder entfernen. Einpassen zeigt das gesamte Bild mit schwarzen Balken und eignet sich für Hochformatbilder."
             }
           },
@@ -162,7 +168,93 @@
             }
           }
         }
+      },
+      "library": {
+        "title": "Library options",
+        "menu_options": {
+          "ai": "AI tagging",
+          "folders": "Library and inbox folders",
+          "client_keys_add": "Add a client key",
+          "client_keys_revoke": "Revoke client keys",
+          "recreate_internal_key": "Recreate the internal key",
+          "source": "Primary URL and key",
+          "cache": "Cache and sync"
+        }
+      },
+      "ai": {
+        "title": "AI tagging",
+        "description": "Choose Without AI for local import with no cloud requests. Cloud providers receive the full image and may charge for usage.",
+        "data": {
+          "ai_provider": "Provider",
+          "gemini_api_key": "Gemini API key",
+          "gemini_model": "Gemini model",
+          "openai_api_key": "OpenAI API key",
+          "openai_model": "OpenAI model",
+          "anthropic_api_key": "Anthropic API key",
+          "anthropic_model": "Anthropic model"
+        }
+      },
+      "folders": {
+        "title": "Folders",
+        "data": {
+          "library_dir": "Library folder",
+          "inbox_dir": "Inbox folder"
+        }
+      },
+      "client_keys_add": {
+        "title": "Add a client key",
+        "description": "Name the household that will use this key. The key is shown once, on the next page.",
+        "data": {
+          "name": "Name"
+        }
+      },
+      "client_keys_created": {
+        "title": "Client key for {name}",
+        "description": "Copy this key now; it is not shown again and is not stored here.\n\n`{secret}`\n\nEnter it, with this primary's public URL, when adding the library on the client."
+      },
+      "client_keys_revoke": {
+        "title": "Revoke client keys",
+        "description": "A revoked key is refused from its very next request.",
+        "data": {
+          "keys": "Keys to revoke"
+        }
+      },
+      "recreate_internal_key": {
+        "title": "Recreate the internal key",
+        "description": "This Home Assistant reads its own library with a hidden internal key. Submit to replace it; the library reloads."
+      },
+      "source": {
+        "title": "Primary URL and key",
+        "data": {
+          "source_url": "Primary URL",
+          "source_key": "Client key"
+        },
+        "data_description": {
+          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_key": "The key created in the primary's library options (Add a client key)."
+        }
+      },
+      "cache": {
+        "title": "Cache and sync",
+        "data": {
+          "cache_cap_gb": "Cache safety cap",
+          "sync_interval_min": "Sync interval"
+        },
+        "data_description": {
+          "cache_cap_gb": "Upper limit for the frame cache. Normal use stays far below it.",
+          "sync_interval_min": "How often to check the primary for changes."
+        }
       }
+    },
+    "error": {
+      "invalid_auth": "The primary refused this client key.",
+      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "cannot_connect": "Cannot reach the primary. Check the URL and that it is online.",
+      "name_required": "Enter a name.",
+      "name_in_use": "A key with this name already exists."
+    },
+    "abort": {
+      "no_client_keys": "There are no client keys to revoke."
     }
   }
 }

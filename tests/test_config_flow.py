@@ -36,7 +36,28 @@ def test_flow_title_does_not_require_runtime_placeholders(path):
     assert "{" not in strings["config"]["step"]["reconfigure"]["title"]
 
 
+def _add_library(hass) -> None:
+    MockConfigEntry(
+        domain=DOMAIN,
+        version=4,
+        unique_id="library",
+        data={"kind": "library", "role": "primary"},
+    ).add_to_hass(hass)
+
+
+async def _start_frame_flow(hass):
+    """Open the add flow and take the frame branch of the menu."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] == FlowResultType.MENU
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "frame"}
+    )
+
+
 async def test_user_flow_success(hass):
+    _add_library(hass)
     with patch(
         f"{_CF}.async_probe_device_info",
         AsyncMock(return_value=(8002, {"device": {"duid": "DUID1", "name": "Frame", "modelName": "QN65LS03D"}})),
@@ -50,10 +71,9 @@ async def test_user_flow_success(hass):
         f"{_CF}.async_pair_ip_control",
         AsyncMock(),
     ) as ip_control_pair:
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": config_entries.SOURCE_USER}
-        )
+        result = await _start_frame_flow(hass)
         assert result["type"] == FlowResultType.FORM
+        assert result["step_id"] == "frame"
 
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "1.2.3.4", "name": "Frame"}
@@ -65,14 +85,15 @@ async def test_user_flow_success(hass):
         assert result["type"] == FlowResultType.CREATE_ENTRY
         assert result["data"]["host"] == "1.2.3.4"
         assert result["data"]["token"] == "TOK"
+        assert result["data"]["kind"] == "frame"
+        assert result["result"].version == 4
         ip_control_pair.assert_not_awaited()
 
 
 async def test_user_flow_cannot_connect(hass):
+    _add_library(hass)
     with patch(f"{_CF}.async_probe_device_info", AsyncMock(return_value=(None, None))):
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": config_entries.SOURCE_USER}
-        )
+        result = await _start_frame_flow(hass)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "1.2.3.4", "name": "Frame"}
         )
@@ -120,6 +141,7 @@ async def test_reconfigure_rejects_different_device(hass):
 async def test_ip_control_pairing_preserves_entry_data_and_replaces_stale_token(hass):
     entry = MockConfigEntry(
         domain=DOMAIN,
+        version=4,
         unique_id="DUID1",
         data={
             "host": "1.2.3.4",
@@ -133,6 +155,7 @@ async def test_ip_control_pairing_preserves_entry_data_and_replaces_stale_token(
     entry.add_to_hass(hass)
     other_entry = MockConfigEntry(
         domain=DOMAIN,
+        version=4,
         unique_id="DUID2",
         data={
             "host": "5.6.7.8",

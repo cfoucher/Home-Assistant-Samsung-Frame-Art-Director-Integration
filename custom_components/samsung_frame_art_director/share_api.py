@@ -27,7 +27,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
 from .library_db import changes_since, current_epoch, library_schema, max_revision
-from .share_auth import ClientKey, verify
+from .share_auth import ClientKey, LastSeen, verify
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ class ShareContext:
     library_dir: str
     thumbs_dir: str
     keys: list[ClientKey]
+    last_seen: LastSeen | None = None
 
 
 def get_share_context(hass: HomeAssistant) -> ShareContext | None:
@@ -100,8 +101,11 @@ class _ShareView(HomeAssistantView):
         if context is None:
             return None, _not_found()
         # The header value is never logged.
-        if verify(request.headers.get(hdrs.AUTHORIZATION), context.keys) is None:
+        key = verify(request.headers.get(hdrs.AUTHORIZATION), context.keys)
+        if key is None:
             return None, _unauthorized()
+        if context.last_seen is not None:
+            context.last_seen.touch(key.key_id)
         return context, None
 
 
