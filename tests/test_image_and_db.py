@@ -4,7 +4,6 @@ import io
 import sqlite3
 import sys
 import threading
-import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -327,9 +326,13 @@ async def test_upload_image_returns_tv_content_id(hass):
     assert all(art.closed for art in art_clients)
 
 
-async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
+async def test_upload_selection_timeout_does_not_duplicate_upload(hass, caplog):
     """A post-upload selection timeout must not upload the image again."""
     upload_calls = 0
+    select_calls = 0
+    # Selection blocks until its (shortened) timeout has fired, so the
+    # timeout is certain and no other TV call shares the short budget.
+    release_select = threading.Event()
 
     class FakeArt:
         def supported(self):
@@ -344,8 +347,10 @@ async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
             return f"MY-CONTENT-{upload_calls}"
 
         def select_image(self, _content_id, *, show=True):
+            nonlocal select_calls
             assert show is True
-            time.sleep(0.2)
+            select_calls += 1
+            assert release_select.wait(5), "selection was never timed out"
 
         def change_matte(self, *_args, **_kwargs):
             return True
@@ -366,8 +371,21 @@ async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
     client = SamsungFrameClient(hass, "1.2.3.4")
     real_wait_for = asyncio.wait_for
 
+    # The post-upload selection is the only TV call with a 30 s budget
+    # (upload: 120 s, priming and diagnostics: 15 s); only it is shortened.
+    selection_budget = 30
+    shortened = 0
+
     async def short_wait_for(awaitable, timeout):
-        return await real_wait_for(awaitable, timeout=0.05)
+        nonlocal shortened
+        if timeout != selection_budget:
+            return await real_wait_for(awaitable, timeout=timeout)
+        shortened += 1
+        try:
+            return await real_wait_for(awaitable, timeout=0.05)
+        except TimeoutError:
+            release_select.set()
+            raise
 
     with (
         patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}),
@@ -380,6 +398,9 @@ async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
 
     assert content_id == "MY-CONTENT-1"
     assert upload_calls == 1
+    assert shortened == 1
+    assert select_calls == 1
+    assert "Upload selection timed out" in caplog.text
 
 
 @pytest.mark.parametrize("matte", ["none", "shadowbox_polar"])
