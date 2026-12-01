@@ -32,8 +32,32 @@ _CF = "custom_components.samsung_frame_art_director.config_flow"
 )
 def test_flow_title_does_not_require_runtime_placeholders(path):
     strings = json.loads(path.read_text(encoding="utf-8"))
-    assert strings["config"]["flow_title"] == "Samsung Frame Art Director"
+    assert strings["config"]["flow_title"] == "Frame Curator"
     assert "{" not in strings["config"]["step"]["reconfigure"]["title"]
+
+
+_ALL_STRINGS = [
+    Path("custom_components/samsung_frame_art_director/strings.json"),
+    Path("custom_components/samsung_frame_art_director/translations/en.json"),
+    Path("custom_components/samsung_frame_art_director/translations/de.json"),
+]
+
+
+@pytest.mark.parametrize("path", _ALL_STRINGS)
+def test_strings_use_the_product_name_and_a_source_error(path):
+    strings = json.loads(path.read_text(encoding="utf-8"))
+    assert strings["config"]["flow_title"] == "Frame Curator"
+    assert "Frame Curator" in strings["config"]["step"]["discovery_confirm"]["description"]
+    assert "Art Director" not in path.read_text(encoding="utf-8")
+    # The library client step reports an unreachable primary, not a TV.
+    assert "primary" in strings["config"]["error"]["cannot_reach_source"]
+    assert "primary" in strings["options"]["error"]["cannot_reach_source"]
+    assert "cannot_connect" not in strings["options"]["error"]
+
+
+def test_de_frame_options_do_not_mention_the_ai_key():
+    strings = json.loads(_ALL_STRINGS[2].read_text(encoding="utf-8"))
+    assert "KI-Schlüssel" not in strings["options"]["step"]["init"]["description"]
 
 
 def _add_library(hass) -> None:

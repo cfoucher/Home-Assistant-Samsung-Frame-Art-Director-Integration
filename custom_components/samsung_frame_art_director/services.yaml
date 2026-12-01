@@ -231,8 +231,8 @@ upload_art:
     path:
       name: Path
       description: >-
-        Path, trusted library ID, or URL to the image. Gallery items use an opaque
-        local-... ID. Use absolute /media paths (e.g.
+        Path, opaque local-... library ID, or URL to the image. The upload is a
+        one-off: the next fill removes it from the TV once it is no longer shown. Use absolute /media paths (e.g.
         /media/frame/library/example.jpg); you may also pass just a filename and it
         will assume /media/frame/library/<filename>. An http(s):// URL is also
         accepted and fetched directly (handy when the image is rendered on another
@@ -267,21 +267,21 @@ art_diagnostics:
 
 process_inbox:
   name: "Process Inbox"
-  description: "Validates inbox images and moves them to the library. Select Without AI for local import without tags, or Gemini, OpenAI, or Anthropic for cloud tagging."
+  description: "Primary only. Validates inbox images and moves them to the library. Select Without AI for local import without tags, or Gemini, OpenAI, or Anthropic for cloud tagging."
   target:
     entity:
       domain: media_player
 
 tag_untagged:
   name: "Tag Untagged Library Images"
-  description: "Sends registered images without tags to the selected AI provider. Configure its API key and an image-capable model first. Existing tags and favorites are preserved; files are not moved. Provider charges may apply."
+  description: "Primary only. Sends registered images without tags to the selected AI provider. Configure its API key and an image-capable model first. Existing tags and favorites are preserved; files are not moved. Provider charges may apply."
   target:
     entity:
       domain: media_player
 
 sync_library:
   name: "Sync Library"
-  description: "Registers untracked library images. Without AI imports locally without tags; a selected cloud provider adds tags. Existing images are not reclassified. Use Tag Untagged Library Images to tag them later."
+  description: "Primary only. Registers untracked library images. Without AI imports locally without tags; a selected cloud provider adds tags. Existing images are not reclassified. Use Tag Untagged Library Images to tag them later."
   target:
     entity:
       domain: media_player
@@ -329,7 +329,7 @@ export_now:
 
 purge_database:
   name: "Purge Database"
-  description: "Wipes the local SQLite database (art history, AI tags, and favorites). Does NOT delete image files from the library folder. Run Sync Library afterwards to re-register existing images."
+  description: "Primary only. Wipes the library table (tags and descriptions) and the selected Frame's upload records. Does NOT delete image files from the library folder. The empty library reaches every box until Sync Library re-registers the images; restoring from the export keeps the tags."
   target:
     entity:
       domain: media_player
@@ -343,7 +343,7 @@ delete_art:
   fields:
     content_id:
       name: Content ID
-      description: "The opaque local ID exposed by the art library sensor (local-…)."
+      description: "The opaque local artwork ID (local-…)."
       required: true
       selector:
         text:

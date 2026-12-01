@@ -1,6 +1,6 @@
 {
   "config": {
-    "flow_title": "Samsung Frame Art Director",
+    "flow_title": "Frame Curator",
     "step": {
       "user": {
         "title": "Frame Curator",
@@ -79,7 +79,7 @@
       },
       "discovery_confirm": {
         "title": "{device} einrichten",
-        "description": "Ein Samsung TV ({device}) wurde in deinem Netzwerk gefunden. Möchtest du ihn mit Samsung Frame Art Director einrichten? Im nächsten Schritt musst du die Verbindungsanfrage auf dem TV bestätigen."
+        "description": "Ein Samsung TV ({device}) wurde in deinem Netzwerk gefunden. Möchtest du ihn mit Frame Curator einrichten? Im nächsten Schritt musst du die Verbindungsanfrage auf dem TV bestätigen."
       },
       "reconfigure": {
         "title": "Samsung Frame neu konfigurieren",
@@ -112,7 +112,8 @@
       "ip_control_unavailable": "IP Control ist im aktuellen Zustand des TVs nicht verfügbar. Aktiviere IP Remote, verlasse den Art Mode und versuche es erneut.",
       "ip_control_pairing_failed": "Der TV hat eine unerwartete IP-Control-Antwort gesendet. Es wurde kein Token gespeichert.",
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password."
+      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online."
     },
     "abort": {
       "already_in_progress": "Eine Konfiguration läuft bereits.",
@@ -129,8 +130,8 @@
   "options": {
     "step": {
       "init": {
-        "title": "Optionen für Samsung Frame Art Director",
-        "description": "Alle Einstellungen sind optional und vorkonfiguriert. Füge nur dann einen KI-Schlüssel hinzu, wenn du automatische Tags verwenden möchtest. Diashow, Passepartout und Favoriten werden über eigene Entitäten gesteuert.",
+        "title": "Frame-Optionen",
+        "description": "Alle Einstellungen sind optional und vorkonfiguriert. KI-Tagging und die Bibliotheksordner stehen in den Optionen des Bibliothekseintrags. Diashow, Passepartout und Favoriten werden über eigene Entitäten gesteuert.",
         "sections": {
           "image": {
             "name": "Image",
@@ -249,7 +250,7 @@
     "error": {
       "invalid_auth": "The primary refused this client key.",
       "invalid_url": "Enter an http:// or https:// address without a user name or password.",
-      "cannot_connect": "Cannot reach the primary. Check the URL and that it is online.",
+      "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online.",
       "name_required": "Enter a name.",
       "name_in_use": "A key with this name already exists."
     },

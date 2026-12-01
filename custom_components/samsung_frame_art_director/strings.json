@@ -1,6 +1,6 @@
 {
   "config": {
-    "flow_title": "Samsung Frame Art Director",
+    "flow_title": "Frame Curator",
     "step": {
       "user": {
         "title": "Frame Curator",
@@ -65,7 +65,7 @@
       },
       "discovery_confirm": {
         "title": "Set up {device}",
-        "description": "A Samsung TV ({device}) was found on your network. Set it up with Samsung Frame Art Director? You'll be asked to accept an authorization prompt on the TV next."
+        "description": "A Samsung TV ({device}) was found on your network. Set it up with Frame Curator? You'll be asked to accept an authorization prompt on the TV next."
       },
       "reconfigure": {
         "title": "Reconfigure Samsung Frame",
@@ -107,7 +107,8 @@
       "ip_control_pairing_failed": "The TV returned an unexpected IP Control response. No token was saved.",
       "ip_control_cannot_connect": "Cannot reach Samsung IP Control on ports 1516 or 1515. Enable IP Remote on the TV, keep normal TV viewing active, and check access from Home Assistant to these ports. Art/remote control can still work on ports 8001/8002. Existing credentials have not been changed.",
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password."
+      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online."
     },
     "abort": {
       "already_in_progress": "A configuration flow is already in progress.",
@@ -124,7 +125,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "Art Director Options",
+        "title": "Frame options",
         "description": "Everything here is optional and preconfigured. AI tagging and the library folders are in the library entry's options. Slideshow, matte and favorites are controlled by their own entities.",
         "sections": {
           "image": {
@@ -244,7 +245,7 @@
     "error": {
       "invalid_auth": "The primary refused this client key.",
       "invalid_url": "Enter an http:// or https:// address without a user name or password.",
-      "cannot_connect": "Cannot reach the primary. Check the URL and that it is online.",
+      "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online.",
       "name_required": "Enter a name.",
       "name_in_use": "A key with this name already exists."
     },

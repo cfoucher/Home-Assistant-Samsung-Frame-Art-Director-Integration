@@ -9,6 +9,32 @@ Branch model: `main` is the default branch and carries all work. Releases are
 tagged from `main`. The `manifest.json` version must match the tag exactly
 (tag `vX.Y.Z` for version `X.Y.Z`).
 
+Version scheme: semantic versioning from `2.0.0` onwards (`MAJOR.MINOR.PATCH`).
+The four-part upstream-derived numbers (`1.11.7.2` and earlier) ended with 1.x.
+Bump MAJOR for a change that needs a migration or removes an action, entity or
+option; MINOR for a new feature; PATCH for a fix. `hacs.json` `homeassistant`
+holds the minimum Home Assistant version (`2026.11.0` for 2.x).
+
+## 2.0.0: primary/client libraries and per-frame playlists
+
+Release notes must list what 2.0.0 removed: the `rotate_art_now`,
+`rotate_favorites` and `cleanup_storage` actions; the `slideshow_filter` text,
+slideshow source select and `gallery_favorites_only` switch; the
+`favorites_filter_enabled`, `slideshow_source_type` and `cleanup_*` options.
+Point to the README section "Migrating from 1.x" (backup first; rollback is a
+restore of the partial backup including `.storage`, then reinstalling
+`1.11.7.2`).
+
+After installing 2.0.0 on the primary, also verify:
+
+- the library entry exists with role primary, and Library Sync reads `ok`;
+- each frame's playlist sensor shows the migrated length and no
+  `migration_incomplete` repair is open; act on any `rule_differs` repair;
+- the card resource is `/samsung_frame_art_director/frame-art-browser.js?v=2.0.0`
+  and no `/local/frameart/` resource remains;
+- a client (if any) syncs through the reverse proxy, and other paths on the
+  proxy host return 404.
+
 ## Steps
 
 1. Bump `version` in

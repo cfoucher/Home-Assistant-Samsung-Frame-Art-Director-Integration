@@ -149,7 +149,7 @@ async def _async_validate_source(hass, raw_url: str, key: str) -> tuple[str | No
     except SourceError as err:
         if err.status in (401, 403):
             return None, "invalid_auth"
-        return None, RESULT_CANNOT_CONNECT
+        return None, "cannot_reach_source"
     return url, None
 
 

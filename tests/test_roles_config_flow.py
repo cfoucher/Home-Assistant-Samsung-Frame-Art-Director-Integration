@@ -162,7 +162,7 @@ async def test_client_validates_source(hass, aioclient_mock):
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_SOURCE_URL: url, CONF_SOURCE_KEY: "KEY"}
     )
-    assert result["errors"] == {"base": "cannot_connect"}
+    assert result["errors"] == {"base": "cannot_reach_source"}
 
     aioclient_mock.clear_requests()
     aioclient_mock.get(
