@@ -41,13 +41,16 @@ from .const import (
     DEFAULT_LIBRARY_DIR,
     DOMAIN,
 )
-from .file_access import UnsafeLocalPathError, ensure_allowed_local_path
+from .file_access import (
+    UnsafeLocalPathError,
+    ensure_allowed_local_path,
+    library_unreadable_reason,
+)
 from .roles import library_entry
 from .thumbs import async_index_new_file
 
 _LOGGER = logging.getLogger(__name__)
 
-_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 ISSUE_LIBRARY_UNREADABLE = "library_unreadable"
 ISSUE_BULK_DELETE_BLOCKED = "bulk_delete_blocked"
 
@@ -330,29 +333,8 @@ class ContentCurator:
             return await self._async_sync_library_locked(confirm_bulk_delete)
 
     def _library_readable(self) -> str | None:
-        """Blocking: return why the library directory cannot be trusted, or None.
-
-        Deletions propagate to every box, so a missing mount must never look
-        like a library whose files were all removed.
-        """
-        try:
-            library_dir = ensure_allowed_local_path(self.hass, self._library_dir)
-        except UnsafeLocalPathError as err:
-            return str(err)
-        if not library_dir.exists():
-            return "the folder does not exist"
-        if not library_dir.is_dir():
-            return "the path is not a folder"
-        try:
-            with os.scandir(library_dir) as entries:
-                has_image = any(
-                    Path(entry.name).suffix.lower() in _IMAGE_SUFFIXES for entry in entries
-                )
-        except OSError as err:
-            return f"the folder cannot be read: {err.strerror or err}"
-        if not has_image:
-            return "the folder holds no images"
-        return None
+        """Blocking: return why the library directory cannot be trusted, or None."""
+        return library_unreadable_reason(self.hass, self._library_dir)
 
     def _issue(self, issue_id: str, placeholders: dict[str, str] | None) -> None:
         """Raise (placeholders given) or clear a repair issue."""

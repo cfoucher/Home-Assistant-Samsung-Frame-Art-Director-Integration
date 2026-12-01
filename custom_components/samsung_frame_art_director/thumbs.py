@@ -23,6 +23,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
+from .file_access import library_unreadable_reason
 from .library_db import library_schema
 from .roles import LIBRARY_RUNTIME_KEY
 
@@ -35,6 +36,11 @@ THUMB_QUALITY = 80
 THUMB_VERSION = 1
 
 BACKFILL_CONCURRENCY = 2
+# Process-wide cap on concurrent full-image decodes (view + backfill).
+RENDER_CONCURRENCY = 2
+_RENDER_SLOTS = threading.BoundedSemaphore(RENDER_CONCURRENCY)
+# The backfill gives up after this many OSErrors in a row (mount gone).
+MAX_CONSECUTIVE_OS_ERRORS = 10
 _PROGRESS_EVERY = 100
 _CHUNK = 1024 * 1024
 
@@ -67,7 +73,12 @@ def render_thumb(
         f"{Path(dest).name}.{os.getpid()}.{threading.get_ident()}.part"
     )
     try:
-        with Image.open(src) as opened:
+        # Decodes are memory- and CPU-heavy and run in HA's shared executor:
+        # the share view and the backfill together hold at most two slots.
+        with _RENDER_SLOTS, Image.open(src) as opened:
+            # JPEG: let the decoder scale down (1/2..1/8) instead of decoding
+            # the full resolution; other formats ignore this.
+            opened.draft("RGB", (edge, edge))
             image = ImageOps.exif_transpose(opened)
             image = image.convert("RGB")
             image.thumbnail((edge, edge), Image.LANCZOS)
@@ -191,7 +202,9 @@ def _pending_rows(db_path: str, thumbs_dir: str) -> list[tuple[str, str | None]]
     try:
         # One listing instead of a stat per row over the network mount.
         have = set(os.listdir(thumbs_dir))
-    except OSError:
+    except FileNotFoundError:
+        # First run: nothing rendered yet. Any other OSError means the mount
+        # is unreadable and propagates to the caller.
         have = set()
     return [(name, sha) for name, sha in rows if sha is None or name not in have]
 
@@ -199,16 +212,29 @@ def _pending_rows(db_path: str, thumbs_dir: str) -> list[tuple[str, str | None]]
 async def async_backfill(hass: HomeAssistant, primary: Any) -> None:
     """One pass over rows without a hash or thumbnail.
 
-    At most ``BACKFILL_CONCURRENCY`` executor jobs run at once. A failing row
-    is logged and skipped; cancelling stops the pass at once (jobs already in
-    the executor finish on their own).
+    Nothing is attempted when the library folder (or the thumbnails folder)
+    cannot be read, so a mount outage at startup costs one warning. At most
+    ``BACKFILL_CONCURRENCY`` executor jobs run at once. A failing row is
+    logged and skipped, but ``MAX_CONSECUTIVE_OS_ERRORS`` OSErrors in a row
+    end the pass. Cancelling stops the pass at once (jobs already in the
+    executor finish on their own).
     """
+    unreadable = await hass.async_add_executor_job(
+        library_unreadable_reason, hass, primary.library_dir
+    )
+    if unreadable is not None:
+        _LOGGER.warning(
+            "Thumbnail backfill: skipped; library folder %s is unusable: %s",
+            primary.library_dir,
+            unreadable,
+        )
+        return
     try:
         pending = await hass.async_add_executor_job(
             _pending_rows, primary.db_path, primary.thumbs_dir
         )
     except (OSError, sqlite3.Error) as err:
-        _LOGGER.warning("Thumbnail backfill: cannot read the library: %s", err)
+        _LOGGER.warning("Thumbnail backfill: skipped; cannot read the library: %s", err)
         return
     total = len(pending)
     if not total:
@@ -218,9 +244,11 @@ async def async_backfill(hass: HomeAssistant, primary: Any) -> None:
     semaphore = asyncio.Semaphore(BACKFILL_CONCURRENCY)
     done = 0
     failed = 0
+    consecutive_os_errors = 0
+    stopped = False
 
     async def _one(name: str, sha256: str | None) -> None:
-        nonlocal done, failed
+        nonlocal done, failed, consecutive_os_errors, stopped
         try:
             await hass.async_add_executor_job(
                 index_file,
@@ -230,9 +258,22 @@ async def async_backfill(hass: HomeAssistant, primary: Any) -> None:
                 name,
                 sha256,
             )
+        except OSError as err:
+            failed += 1
+            consecutive_os_errors += 1
+            _LOGGER.warning("Thumbnail backfill: %s failed: %s", name, err)
+            if consecutive_os_errors >= MAX_CONSECUTIVE_OS_ERRORS and not stopped:
+                stopped = True
+                _LOGGER.warning(
+                    "Thumbnail backfill: stopping after %d file errors in a row; "
+                    "the library mount may be gone. It resumes on the next start",
+                    consecutive_os_errors,
+                )
         except Exception as err:  # noqa: BLE001 - one bad row must not stop the pass
             failed += 1
             _LOGGER.warning("Thumbnail backfill: %s failed: %s", name, err)
+        else:
+            consecutive_os_errors = 0
         finally:
             semaphore.release()
         done += 1
@@ -243,6 +284,9 @@ async def async_backfill(hass: HomeAssistant, primary: Any) -> None:
     try:
         for name, sha256 in pending:
             await semaphore.acquire()
+            if stopped:
+                semaphore.release()
+                break
             task = asyncio.create_task(_one(name, sha256))
             tasks.add(task)
             task.add_done_callback(tasks.discard)
@@ -252,6 +296,8 @@ async def async_backfill(hass: HomeAssistant, primary: Any) -> None:
         for task in list(tasks):
             task.cancel()
         raise
+    if stopped:
+        return
     _LOGGER.info(
         "Thumbnail backfill: finished, %d done, %d failed", total - failed, failed
     )

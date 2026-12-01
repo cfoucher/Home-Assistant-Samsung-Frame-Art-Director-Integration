@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
+import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -38,6 +41,13 @@ def _jpeg(path, size=(1000, 600), color=(200, 30, 30), exif=None):
 
 def _digest(path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture(autouse=True)
+def _library_under_config(request, tmp_path):
+    """Library folders in tmp_path count as allowed local paths."""
+    if "hass" in request.fixturenames:
+        request.getfixturevalue("hass").config.config_dir = str(tmp_path)
 
 
 def _primary(tmp_path, names=("a.jpg", "b.jpg", "c.jpg")):
@@ -216,6 +226,151 @@ async def test_backfill_stops_on_cancel(hass, tmp_path):
         release.set()
     # Only the jobs already running were started.
     assert len(calls) <= 2
+
+
+def _backfill_warnings(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == thumbs.__name__ and record.levelno == logging.WARNING
+    ]
+
+
+async def test_backfill_skips_when_library_unreadable(hass, tmp_path, caplog):
+    primary = _primary(tmp_path)
+    shutil.rmtree(tmp_path / "library")
+    with patch.object(thumbs, "index_file") as index:
+        await async_backfill(hass, primary)
+    index.assert_not_called()
+    warnings = _backfill_warnings(caplog)
+    assert len(warnings) == 1
+    assert "unusable" in warnings[0]
+    assert set(_hashes(primary).values()) == {None}
+
+
+async def test_backfill_stops_after_consecutive_oserrors(hass, tmp_path, caplog):
+    names = tuple(f"{i:02}.jpg" for i in range(30))
+    primary = _primary(tmp_path, names)
+    calls: list[str] = []
+
+    def dead_mount(path):
+        calls.append(path.name)
+        raise OSError(112, "Host is down")
+
+    with patch.object(thumbs, "file_sha256", side_effect=dead_mount):
+        await async_backfill(hass, primary)
+    # Ten failures end the pass; at most one more job was already running.
+    assert 10 <= len(calls) <= 10 + thumbs.BACKFILL_CONCURRENCY - 1
+    stops = [msg for msg in _backfill_warnings(caplog) if "stopping" in msg]
+    assert len(stops) == 1
+
+
+async def test_backfill_success_resets_oserror_streak(hass, tmp_path):
+    names = tuple(f"{i:02}.jpg" for i in range(24))
+    primary = _primary(tmp_path, names)
+    real = thumbs.file_sha256
+    calls: list[str] = []
+
+    def every_other(path):
+        calls.append(path.name)
+        if int(path.stem) % 2:
+            raise OSError("flaky")
+        return real(path)
+
+    with patch.object(thumbs, "file_sha256", side_effect=every_other):
+        await async_backfill(hass, primary)
+    assert len(calls) == 24
+
+
+async def test_thumbs_listdir_permission_error_stops_backfill(
+    hass, tmp_path, caplog
+):
+    primary = _primary(tmp_path)
+    real_listdir = os.listdir
+
+    def guarded(path="."):
+        if os.fspath(path) == primary.thumbs_dir:
+            raise PermissionError(13, "Permission denied")
+        return real_listdir(path)
+
+    with (
+        patch.object(thumbs.os, "listdir", side_effect=guarded),
+        patch.object(thumbs, "index_file") as index,
+    ):
+        await async_backfill(hass, primary)
+    index.assert_not_called()
+    warnings = _backfill_warnings(caplog)
+    assert len(warnings) == 1
+    assert "Permission denied" in warnings[0]
+
+
+async def test_backfill_missing_thumbs_dir_is_first_run(hass, tmp_path):
+    primary = _primary(tmp_path)
+    assert not os.path.exists(primary.thumbs_dir)
+    await async_backfill(hass, primary)
+    assert len(os.listdir(primary.thumbs_dir)) == 3
+
+
+def test_render_uses_draft_for_jpeg(tmp_path):
+    from PIL import JpegImagePlugin
+
+    src = _jpeg(tmp_path / "big.jpg", (3000, 2000))
+    original = JpegImagePlugin.JpegImageFile.draft
+    with patch.object(
+        JpegImagePlugin.JpegImageFile, "draft", autospec=True, side_effect=original
+    ) as draft:
+        assert render_thumb(src, tmp_path / "t.jpg")
+    draft.assert_called_once()
+    _self, mode, size = draft.call_args.args
+    assert (mode, size) == ("RGB", (420, 420))
+    with Image.open(tmp_path / "t.jpg") as image:
+        assert image.size == (420, 280)
+
+
+def test_render_concurrency_capped(tmp_path):
+    from PIL import ImageOps
+
+    src = _jpeg(tmp_path / "a.jpg", (600, 400))
+    real = ImageOps.exif_transpose
+    lock = threading.Lock()
+    inside = {"now": 0, "peak": 0}
+    two_in = threading.Event()
+    release = threading.Event()
+
+    def held(image, *args, **kwargs):
+        with lock:
+            inside["now"] += 1
+            inside["peak"] = max(inside["peak"], inside["now"])
+            if inside["now"] == 2:
+                two_in.set()
+        release.wait(5)
+        with lock:
+            inside["now"] -= 1
+        return real(image, *args, **kwargs)
+
+    results: list[bool] = []
+    with patch.object(ImageOps, "exif_transpose", side_effect=held):
+        threads = [
+            threading.Thread(
+                target=lambda i=i: results.append(
+                    render_thumb(src, tmp_path / f"t{i}.jpg")
+                )
+            )
+            for i in range(3)
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            assert two_in.wait(5)
+            time.sleep(0.2)
+            # The third render waits for a slot instead of decoding.
+            assert inside["now"] == 2
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(5)
+    assert results == [True, True, True]
+    assert inside["peak"] == 2
 
 
 async def test_curator_import_stores_hash_and_thumb(hass, tmp_path):
