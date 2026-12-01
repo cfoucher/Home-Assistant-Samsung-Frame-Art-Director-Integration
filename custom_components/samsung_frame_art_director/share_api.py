@@ -28,6 +28,7 @@ from homeassistant.core import HomeAssistant
 from .const import DOMAIN
 from .library_db import changes_since, current_epoch, library_schema, max_revision
 from .share_auth import ClientKey, LastSeen, verify
+from .thumbs import ensure_thumb, file_sha256, store_sha256, thumb_etag
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -153,9 +154,12 @@ class ShareLibraryView(_ShareView):
 
 
 class _FixedETagFileResponse(web.FileResponse):
-    """A FileResponse whose ETag is a known content hash, not mtime-size."""
+    """A FileResponse whose ETag is a known content hash, not mtime-size.
 
-    def __init__(self, path: Path, etag: str) -> None:
+    With ``etag=None`` the response carries no ETag at all.
+    """
+
+    def __init__(self, path: Path, etag: str | None) -> None:
         super().__init__(path)
         self._fixed_etag = etag
 
@@ -168,11 +172,34 @@ class _FixedETagFileResponse(web.FileResponse):
         web.FileResponse.etag.fset(self, self._fixed_etag)
 
 
+def _file_under(base_dir: str, name: str) -> Path | None:
+    """Blocking: ``base_dir/name`` if it is an existing file directly inside."""
+    base = Path(base_dir).resolve()
+    try:
+        path = (base / name).resolve()
+    except (OSError, ValueError):
+        return None
+    if path.parent != base or not path.is_file():
+        return None
+    return path
+
+
 class _ShareFileView(_ShareView):
     """Serve a library file by its validated name."""
 
-    def _base_dir(self, context: ShareContext) -> str:
+    def _file(self, context: ShareContext, name: str) -> Path | None:
+        """Blocking: the file to serve, or None."""
         raise NotImplementedError
+
+    def _hash(
+        self, context: ShareContext, name: str, path: Path, sha256: str | None
+    ) -> str | None:
+        """Blocking: the image's sha256 as far as this view needs it."""
+        return sha256
+
+    def _etag(self, sha256: str | None) -> str | None:
+        """The unquoted ETag for a file whose image hash is ``sha256``."""
+        return sha256
 
     async def get(self, request: web.Request, name: str) -> web.StreamResponse:
         context, denied = self._authorize(request)
@@ -186,8 +213,6 @@ class _ShareFileView(_ShareView):
         ):
             return _not_found()
 
-        base_dir = self._base_dir(context)
-
         def _locate() -> tuple[Path, str | None] | None:
             with closing(_connect_ro(context.db_path)) as conn:
                 schema = '"' + library_schema(conn).replace('"', '""') + '"'
@@ -197,14 +222,10 @@ class _ShareFileView(_ShareView):
                 ).fetchone()
             if row is None:
                 return None
-            base = Path(base_dir).resolve()
-            try:
-                path = (base / name).resolve()
-            except (OSError, ValueError):
+            path = self._file(context, name)
+            if path is None:
                 return None
-            if path.parent != base or not path.is_file():
-                return None
-            return path, row[0]
+            return path, self._hash(context, name, path, row[0])
 
         try:
             found = await self.hass.async_add_executor_job(_locate)
@@ -215,31 +236,64 @@ class _ShareFileView(_ShareView):
             return _not_found()
 
         path, sha256 = found
-        if not sha256:
-            return web.FileResponse(path)
-        etag = f'"{sha256}"'
+        etag_value = self._etag(sha256) if sha256 else None
+        if etag_value is None:
+            return _FixedETagFileResponse(path, None)
+        etag = f'"{etag_value}"'
         if _etag_matches(request.headers.get(hdrs.IF_NONE_MATCH), etag):
             return web.Response(
                 status=HTTPStatus.NOT_MODIFIED, headers={hdrs.ETAG: etag}
             )
-        return _FixedETagFileResponse(path, sha256)
+        return _FixedETagFileResponse(path, etag_value)
 
 
 class ShareImageView(_ShareFileView):
-    """The full JPG."""
+    """The full JPG. Its ETag is the image's sha256."""
 
     url = f"{URL_PREFIX}/image/{{name}}"
     name = "api:samsung_frame_art_director:share:image"
 
-    def _base_dir(self, context: ShareContext) -> str:
-        return context.library_dir
+    def _file(self, context: ShareContext, name: str) -> Path | None:
+        return _file_under(context.library_dir, name)
+
+    def _hash(
+        self, context: ShareContext, name: str, path: Path, sha256: str | None
+    ) -> str | None:
+        """Compute and store a hash the backfill has not reached yet."""
+        if sha256:
+            return sha256
+        try:
+            sha256 = file_sha256(path)
+        except OSError as err:
+            _LOGGER.debug("Share API: cannot hash %s: %s", name, err)
+            return None
+        try:
+            store_sha256(context.db_path, name, sha256)
+        except sqlite3.Error as err:
+            _LOGGER.warning("Share API: cannot store the hash of %s: %s", name, err)
+        return sha256
 
 
 class ShareThumbView(_ShareFileView):
-    """The thumbnail. A missing thumbnail is 404 until on-demand rendering."""
+    """The thumbnail, rendered on first request when missing.
+
+    Its ETag is the image's sha256 plus the render version, so it never
+    equals the image's ETag and changes when the render settings do.
+    """
 
     url = f"{URL_PREFIX}/thumb/{{name}}"
     name = "api:samsung_frame_art_director:share:thumb"
 
-    def _base_dir(self, context: ShareContext) -> str:
-        return context.thumbs_dir
+    def _file(self, context: ShareContext, name: str) -> Path | None:
+        path = _file_under(context.thumbs_dir, name)
+        if path is not None:
+            return path
+        # Render only from a source that is really inside the library.
+        if _file_under(context.library_dir, name) is None:
+            return None
+        if ensure_thumb(Path(context.library_dir), Path(context.thumbs_dir), name) is None:
+            return None
+        return _file_under(context.thumbs_dir, name)
+
+    def _etag(self, sha256: str | None) -> str | None:
+        return thumb_etag(sha256) if sha256 else None

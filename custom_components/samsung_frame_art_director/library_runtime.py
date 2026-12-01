@@ -55,6 +55,7 @@ from .share_api import SHARE_CONTEXT_KEY, ShareContext
 from .share_auth import ClientKey, LastSeen, keys_from_options
 from .share_client import ShareClient
 from .sync import FrameSyncView, LibrarySync, RevisionWatcher
+from .thumbs import async_backfill
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -255,6 +256,12 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             runtime.unsubs.append(primary.watcher.async_start())
             if primary.exporter is not None:
                 runtime.unsubs.append(primary.exporter.async_start())
+            # One pass for rows without a hash or thumbnail; unload cancels it.
+            backfill = hass.async_create_background_task(
+                async_backfill(hass, primary),
+                f"{DOMAIN} thumbnail backfill",
+            )
+            runtime.unsubs.append(backfill.cancel)
 
     runtime.unsubs.append(async_at_started(hass, _start))
     entry.async_on_unload(entry.add_update_listener(_async_library_updated))

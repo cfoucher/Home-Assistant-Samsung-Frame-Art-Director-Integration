@@ -207,6 +207,70 @@ async def test_thumb_served_and_missing_thumb_404(primary_setup, hass_client_no_
     assert (await get(client, "thumb/b.JPEG", KEY)).status == 404
 
 
+def _real_jpeg(path, size=(900, 600)):
+    from PIL import Image
+
+    Image.new("RGB", size, (10, 120, 200)).save(path, "JPEG")
+    return path.read_bytes()
+
+
+def _sha_of(context, name):
+    with closing(sqlite3.connect(context.db_path)) as conn:
+        return conn.execute(
+            "SELECT sha256 FROM local_art WHERE name = ?", (name,)
+        ).fetchone()[0]
+
+
+async def test_thumb_etag_is_versioned_not_image_etag(
+    primary_setup, hass_client_no_auth
+):
+    client = await hass_client_no_auth()
+    resp = await get(client, "thumb/a.jpg", KEY)
+    assert resp.status == 200
+    etag = f'"{A_SHA}-t1"'
+    assert resp.headers["ETag"] == etag
+    assert resp.headers["ETag"] != f'"{A_SHA}"'
+    again = await get(client, "thumb/a.jpg", KEY, {"If-None-Match": etag})
+    assert again.status == 304
+    stale = await get(client, "thumb/a.jpg", KEY, {"If-None-Match": f'"{A_SHA}"'})
+    assert stale.status == 200
+
+
+async def test_missing_thumb_rendered_on_request(
+    primary_setup, hass_client_no_auth, tmp_path
+):
+    import io
+
+    from PIL import Image
+
+    image_bytes = _real_jpeg(tmp_path / "library" / "b.JPEG")
+    client = await hass_client_no_auth()
+    resp = await get(client, "thumb/b.JPEG", KEY)
+    assert resp.status == 200
+    body = await resp.read()
+    with Image.open(io.BytesIO(body)) as thumb:
+        assert thumb.size == (420, 280)
+    assert (tmp_path / "thumbs" / "b.JPEG").read_bytes() == body
+    # sha256 is still unknown for b.JPEG: no ETag rather than a guessed one.
+    assert "ETag" not in resp.headers
+    assert image_bytes
+
+
+async def test_image_without_sha_computes_and_stores_it(
+    primary_setup, hass_client_no_auth
+):
+    import hashlib
+
+    assert _sha_of(primary_setup, "b.JPEG") is None
+    client = await hass_client_no_auth()
+    resp = await get(client, "image/b.JPEG", KEY)
+    assert resp.status == 200
+    digest = hashlib.sha256(B_BYTES).hexdigest()
+    assert resp.headers["ETag"] == f'"{digest}"'
+    assert await resp.read() == B_BYTES
+    assert _sha_of(primary_setup, "b.JPEG") == digest
+
+
 async def test_traversal_and_unknown_names_404(primary_setup, hass_client_no_auth):
     client = await hass_client_no_auth()
     # Home Assistant's security filter answers encoded traversal with 400

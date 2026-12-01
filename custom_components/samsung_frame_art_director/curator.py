@@ -43,6 +43,7 @@ from .const import (
 )
 from .file_access import UnsafeLocalPathError, ensure_allowed_local_path
 from .roles import library_entry
+from .thumbs import async_index_new_file
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -307,6 +308,7 @@ class ContentCurator:
                     file_size=image.file_size,
                 )
                 processed_count += 1
+                await async_index_new_file(self.hass, dest_path)
 
             except Exception as e:
                 _LOGGER.error(
@@ -538,6 +540,7 @@ class ContentCurator:
                     )
                     added_count += 1
                     _LOGGER.info("Sync Library: Added '%s' -> Tags: %s", os.path.basename(path), tags)
+                    await async_index_new_file(self.hass, str(path))
                 except Exception as e:
                     skipped_count += 1
                     _LOGGER.error("Sync Library: Failed to process '%s': %s", os.path.basename(path), e)

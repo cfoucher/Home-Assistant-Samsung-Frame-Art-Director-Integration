@@ -209,6 +209,39 @@ async def test_primary_without_frames_creates_db_and_serves(
     await hass.async_block_till_done()
 
 
+async def test_primary_starts_backfill_and_unload_cancels_it(
+    http, hass, tmp_path, cache_root, aioclient_mock
+):
+    import asyncio
+
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    entry, _, _ = _primary(tmp_path)
+    entry.add_to_hass(hass)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    seen = []
+
+    async def fake_backfill(_hass, primary):
+        seen.append(primary)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with patch(
+        "custom_components.samsung_frame_art_director.library_runtime.async_backfill",
+        fake_backfill,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await asyncio.wait_for(started.wait(), 5)
+    assert seen == [entry.runtime_data.primary]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await asyncio.wait_for(cancelled.wait(), 5)
+
+
 async def test_key_change_updates_share_context_without_reload(
     http, hass, tmp_path, cache_root, aioclient_mock
 ):
