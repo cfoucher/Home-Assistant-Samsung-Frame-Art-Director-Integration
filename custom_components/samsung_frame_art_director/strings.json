@@ -251,5 +251,19 @@
     "abort": {
       "no_client_keys": "There are no client keys to revoke."
     }
+  },
+  "issues": {
+    "library_unreadable": {
+      "title": "Library sync skipped: library folder unusable",
+      "description": "Sync Library did nothing because the library folder {path} is unusable: {reason}. A missing mount must not look like deleted art, so no entries were removed. Check that the folder is mounted and holds the images, then run Sync Library again."
+    },
+    "bulk_delete_blocked": {
+      "title": "Library sync kept entries without files",
+      "description": "Sync Library found {count} of {total} library entries without a file and deleted none of them, because that is more than 20 entries or 5% of the library. Deletions reach every box. If the files really are gone, run Sync Library with confirm_bulk_delete enabled."
+    },
+    "export_failed": {
+      "title": "Library export failed",
+      "description": "The library export to {path} failed: {error}. The library database is unaffected. Check that the folder is mounted and writable."
+    }
   }
 }

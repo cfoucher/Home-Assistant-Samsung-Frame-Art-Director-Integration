@@ -146,6 +146,16 @@ async def test_primary_setup_and_unload(http, hass, tmp_path, cache_root, aiocli
     assert os.path.normpath(primary.export_dir) == str(tmp_path / "FrameArt" / ".export")
     assert [key.key_id for key in primary.keys] == [internal.key_id]
     assert primary.watcher is not None
+    assert primary.exporter is not None
+
+    # One library change reaches both the loopback sync and the export.
+    with (
+        patch.object(runtime.sync, "request_run") as request_run,
+        patch.object(primary.exporter, "async_request") as export_request,
+    ):
+        primary.watcher._on_change()
+    request_run.assert_called_once_with()
+    export_request.assert_called_once_with()
 
     context = get_share_context(hass)
     assert isinstance(context, ShareContext)

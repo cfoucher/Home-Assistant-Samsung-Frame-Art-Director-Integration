@@ -256,5 +256,19 @@
     "abort": {
       "no_client_keys": "There are no client keys to revoke."
     }
+  },
+  "issues": {
+    "library_unreadable": {
+      "title": "Bibliotheks-Sync übersprungen: Bibliotheksordner unbrauchbar",
+      "description": "Sync Library hat nichts getan, weil der Bibliotheksordner {path} unbrauchbar ist: {reason}. Ein fehlendes Laufwerk darf nicht wie gelöschte Bilder aussehen, daher wurden keine Einträge entfernt. Prüfe, ob der Ordner eingebunden ist und die Bilder enthält, und führe Sync Library erneut aus."
+    },
+    "bulk_delete_blocked": {
+      "title": "Bibliotheks-Sync hat Einträge ohne Datei behalten",
+      "description": "Sync Library hat {count} von {total} Bibliothekseinträgen ohne Datei gefunden und keinen davon gelöscht, weil das mehr als 20 Einträge oder 5 % der Bibliothek sind. Löschungen erreichen jedes Gerät. Wenn die Dateien wirklich fehlen, führe Sync Library mit aktiviertem confirm_bulk_delete aus."
+    },
+    "export_failed": {
+      "title": "Bibliotheksexport fehlgeschlagen",
+      "description": "Der Bibliotheksexport nach {path} ist fehlgeschlagen: {error}. Die Bibliotheksdatenbank ist nicht betroffen. Prüfe, ob der Ordner eingebunden und beschreibbar ist."
+    }
   }
 }

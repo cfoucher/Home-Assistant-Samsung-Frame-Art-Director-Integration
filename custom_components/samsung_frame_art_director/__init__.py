@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sqlite3
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
@@ -49,6 +50,7 @@ from .const import (
 from .database import async_prepare_entry_database
 from .file_access import (
     UnsafeLocalPathError,
+    ensure_allowed_local_path,
     is_local_media_identifier,
     resolve_upload_source,
 )
@@ -708,7 +710,9 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                 from .curator import ContentCurator
 
                 curator = ContentCurator(hass, target.entry, client)
-                result = await curator.async_sync_library()
+                result = await curator.async_sync_library(
+                    confirm_bulk_delete=bool(call.data.get("confirm_bulk_delete", False))
+                )
 
                 if result.get("error"):
                     persistent_notification.async_create(
@@ -741,6 +745,61 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, "sync_library", async_service_handler)
     hass.services.async_register(DOMAIN, "tag_untagged", async_service_handler)
     hass.services.async_register(DOMAIN, "purge_database", async_service_handler)
+
+    async def async_library_restore(call: ServiceCall):
+        """Rebuild the library from an export; replace the live DB only when asked."""
+        from pathlib import Path
+
+        from .const import DB_DIR
+        from .export import RESTORE_CHECK_FILE, restore_export
+        from .replica import REPLICA_FILE
+
+        library = roles.library_entry(hass)
+        runtime = roles.library_runtime(hass)
+        primary = getattr(runtime, "primary", None)
+        if (
+            library is not None and library.data.get(CONF_ROLE) == ROLE_CLIENT
+        ) or primary is None:
+            raise ServiceValidationError("Only available on the library primary")
+        source = call.data.get("source") or str(Path(primary.export_dir) / "library.json")
+        target = call.data.get("target") or hass.config.path(DB_DIR, RESTORE_CHECK_FILE)
+        try:
+            source_path = ensure_allowed_local_path(hass, source)
+            target_path = ensure_allowed_local_path(hass, target)
+        except UnsafeLocalPathError as err:
+            raise ServiceValidationError(str(err)) from err
+        live = Path(primary.db_path).resolve()
+        replica = Path(hass.config.path(DB_DIR, REPLICA_FILE)).resolve()
+        if target_path in (live, replica):
+            raise ServiceValidationError("The restore target must not be a live database")
+        replace_live = bool(call.data.get("replace_live", False))
+        try:
+            return await hass.async_add_executor_job(
+                restore_export,
+                source_path,
+                target_path,
+                primary.library_dir,
+                live if replace_live else None,
+            )
+        except ValueError as err:
+            # ExportFormatError and json.JSONDecodeError.
+            raise ServiceValidationError(f"Cannot restore from {source}: {err}") from err
+        except (OSError, sqlite3.Error) as err:
+            raise ServiceValidationError(f"Restore failed: {err}") from err
+
+    hass.services.async_register(
+        DOMAIN,
+        "library_restore",
+        async_library_restore,
+        schema=vol.Schema(
+            {
+                vol.Optional("source"): cv.string,
+                vol.Optional("target"): cv.string,
+                vol.Optional("replace_live", default=False): cv.boolean,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
 
     # New Favorites Services
     async def async_fav_handler(call: ServiceCall) -> None:

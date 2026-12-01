@@ -1,0 +1,139 @@
+"""sync_library's stale-row pass refuses to act on an unreadable mount or a mass delete."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from homeassistant.helpers import issue_registry as ir
+
+from custom_components.samsung_frame_art_director import async_setup
+from custom_components.samsung_frame_art_director.const import DOMAIN
+from custom_components.samsung_frame_art_director.curator import ContentCurator
+
+
+def _setup(hass, tmp_path, *, rows: int = 0, missing: int = 0, make_dir: bool = True):
+    """A library of ``rows`` tracked files, ``missing`` of which are gone."""
+    config = tmp_path / "config"
+    config.mkdir()
+    hass.config.config_dir = str(config)
+    library = config / "FrameArt" / "library"
+    if make_dir:
+        library.mkdir(parents=True)
+    paths = []
+    for i in range(rows):
+        path = library / f"img{i:03d}.jpg"
+        if make_dir and i >= missing:
+            path.write_bytes(b"x")
+        paths.append(str(path))
+    entry = SimpleNamespace(options={"inbox_dir": str(config / "inbox"), "library_dir": str(library)})
+    api = SimpleNamespace(
+        async_remove_duplicate_local_art=AsyncMock(return_value=0),
+        async_get_local_art_paths=AsyncMock(return_value=paths),
+        async_remove_local_art_by_path=AsyncMock(return_value=True),
+        async_add_local_art=AsyncMock(),
+    )
+    curator = ContentCurator(hass, entry, api)
+    analyzer = SimpleNamespace(analyze_image=AsyncMock(return_value={"tags": []}))
+    curator._build_analyzer = lambda: (analyzer, "key", None)
+    return curator, api, library
+
+
+def _issue(hass, issue_id):
+    return ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "file", "no_images"])
+async def test_guard_skips_unreadable_dir(hass, tmp_path, state):
+    curator, api, library = _setup(hass, tmp_path, rows=5, make_dir=False)
+    if state == "empty":
+        library.mkdir(parents=True)
+    elif state == "file":
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"not a directory")
+    elif state == "no_images":
+        library.mkdir(parents=True)
+        (library / "notes.txt").write_text("x")
+
+    result = await curator.async_sync_library()
+
+    assert result["stale_removed"] == 0
+    assert result["error"]
+    api.async_remove_local_art_by_path.assert_not_awaited()
+    api.async_remove_duplicate_local_art.assert_not_awaited()
+    issue = _issue(hass, "library_unreadable")
+    assert issue is not None
+    assert issue.severity == ir.IssueSeverity.WARNING
+    assert not issue.is_fixable
+    assert issue.translation_placeholders["path"] == str(library)
+
+    # The next run that can read the library clears the issue.
+    if library.is_file():
+        library.unlink()
+    library.mkdir(parents=True, exist_ok=True)
+    for i in range(5):
+        (library / f"img{i:03d}.jpg").write_bytes(b"x")
+    result = await curator.async_sync_library()
+    assert "error" not in result
+    assert _issue(hass, "library_unreadable") is None
+
+
+@pytest.mark.parametrize(("rows", "missing"), [(100, 21), (40, 3)])
+async def test_guard_blocks_bulk_delete(hass, tmp_path, rows, missing):
+    curator, api, _library = _setup(hass, tmp_path, rows=rows, missing=missing)
+
+    result = await curator.async_sync_library()
+
+    api.async_remove_local_art_by_path.assert_not_awaited()
+    assert result["stale_removed"] == 0
+    assert result["stale_blocked"] == missing
+    issue = _issue(hass, "bulk_delete_blocked")
+    assert issue is not None
+    assert issue.severity == ir.IssueSeverity.WARNING
+    assert not issue.is_fixable
+    assert issue.translation_placeholders["count"] == str(missing)
+    assert issue.translation_placeholders["total"] == str(rows)
+
+
+async def test_guard_allows_with_confirm(hass, tmp_path):
+    curator, api, _library = _setup(hass, tmp_path, rows=100, missing=21)
+    await curator.async_sync_library()
+    assert _issue(hass, "bulk_delete_blocked") is not None
+
+    result = await curator.async_sync_library(confirm_bulk_delete=True)
+
+    assert result["stale_removed"] == 21
+    assert "stale_blocked" not in result
+    assert api.async_remove_local_art_by_path.await_count == 21
+    assert _issue(hass, "bulk_delete_blocked") is None
+
+
+async def test_guard_allows_small_delete(hass, tmp_path):
+    curator, api, _library = _setup(hass, tmp_path, rows=100, missing=3)
+
+    result = await curator.async_sync_library()
+
+    assert result["stale_removed"] == 3
+    removed = sorted(call.args[0] for call in api.async_remove_local_art_by_path.await_args_list)
+    assert [Path(p).name for p in removed] == ["img000.jpg", "img001.jpg", "img002.jpg"]
+    assert _issue(hass, "bulk_delete_blocked") is None
+
+
+async def test_sync_library_action_passes_confirm(hass):
+    hass.http = MagicMock()
+    assert await async_setup(hass, {})
+    target = SimpleNamespace(entry=object(), runtime=SimpleNamespace(client=object()))
+    result = {"added": 0, "stale_removed": 21, "duplicates_removed": 0}
+    with (
+        patch("custom_components.samsung_frame_art_director.async_resolve_action_targets",
+              new_callable=AsyncMock, return_value=[target]),
+        patch("custom_components.samsung_frame_art_director.curator.ContentCurator") as curator,
+        patch("homeassistant.components.persistent_notification.async_create"),
+    ):
+        curator.return_value.async_sync_library = AsyncMock(return_value=result)
+        await hass.services.async_call(
+            DOMAIN, "sync_library", {"confirm_bulk_delete": True}, blocking=True
+        )
+        curator.return_value.async_sync_library.assert_awaited_once_with(confirm_bulk_delete=True)

@@ -229,6 +229,36 @@ sync_library:
   target:
     entity:
       domain: media_player
+  fields:
+    confirm_bulk_delete:
+      name: "Confirm bulk delete"
+      description: "Remove stale entries even when more than 20 rows or 5% of the library have no file. Without this, such a run deletes nothing and raises a repair issue."
+      default: false
+      selector:
+        boolean:
+
+library_restore:
+  name: "Restore Library From Export"
+  description: "Primary only. Rebuilds the library table from a JSON export into a check database and reports the row counts and a sample diff. Replaces the live library only when asked; the live database is first copied to art_library.db.pre-restore and every client then resyncs fully."
+  fields:
+    source:
+      name: "Source"
+      description: "Export file to restore. Defaults to library.json in the export folder."
+      example: "/media/FrameArt/.export/library-20261201.json"
+      selector:
+        text:
+    target:
+      name: "Target"
+      description: "Database to rebuild for checking. Defaults to samsung_frame_director/restore-check.db in the config folder. Must not be the live database."
+      example: "/config/samsung_frame_director/restore-check.db"
+      selector:
+        text:
+    replace_live:
+      name: "Replace live library"
+      description: "Also replace the live library with the export."
+      default: false
+      selector:
+        boolean:
 
 purge_database:
   name: "Purge Database"

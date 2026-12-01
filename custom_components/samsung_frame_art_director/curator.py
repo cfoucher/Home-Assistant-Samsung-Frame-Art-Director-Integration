@@ -16,6 +16,7 @@ from io import BytesIO
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
+from homeassistant.helpers import issue_registry as ir
 from PIL import Image
 
 from .ai import (
@@ -36,11 +37,20 @@ from .const import (
     CONF_LIBRARY_DIR,
     DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
+    DOMAIN,
 )
 from .file_access import UnsafeLocalPathError, ensure_allowed_local_path
 from .roles import library_entry
 
 _LOGGER = logging.getLogger(__name__)
+
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+# sync_library deletes nothing past these without confirm_bulk_delete: a
+# mount outage must not wipe the library on every box.
+BULK_DELETE_MAX_ROWS = 20
+BULK_DELETE_MAX_FRACTION = 0.05
+ISSUE_LIBRARY_UNREADABLE = "library_unreadable"
+ISSUE_BULK_DELETE_BLOCKED = "bulk_delete_blocked"
 
 MAX_AI_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 MAX_AI_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
@@ -314,14 +324,72 @@ class ContentCurator:
             summary["error"] = batch_error
         return summary
 
-    async def async_sync_library(self):
+    async def async_sync_library(self, confirm_bulk_delete: bool = False):
         """Serialize a full library reconciliation."""
         async with _curator_lock(self.hass):
-            return await self._async_sync_library_locked()
+            return await self._async_sync_library_locked(confirm_bulk_delete)
 
-    async def _async_sync_library_locked(self):
+    def _library_readable(self) -> str | None:
+        """Blocking: return why the library directory cannot be trusted, or None.
+
+        Deletions propagate to every box, so a missing mount must never look
+        like a library whose files were all removed.
+        """
+        try:
+            library_dir = ensure_allowed_local_path(self.hass, self._library_dir)
+        except UnsafeLocalPathError as err:
+            return str(err)
+        if not library_dir.exists():
+            return "the folder does not exist"
+        if not library_dir.is_dir():
+            return "the path is not a folder"
+        try:
+            with os.scandir(library_dir) as entries:
+                has_image = any(
+                    Path(entry.name).suffix.lower() in _IMAGE_SUFFIXES for entry in entries
+                )
+        except OSError as err:
+            return f"the folder cannot be read: {err.strerror or err}"
+        if not has_image:
+            return "the folder holds no images"
+        return None
+
+    def _issue(self, issue_id: str, placeholders: dict[str, str] | None) -> None:
+        """Raise (placeholders given) or clear a repair issue."""
+        if placeholders is None:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=issue_id,
+            translation_placeholders=placeholders,
+        )
+
+    async def _async_sync_library_locked(self, confirm_bulk_delete: bool = False):
         """Full bidirectional sync: remove stale entries, deduplicate, and add untracked files."""
         _LOGGER.info("Sync Library: Starting full sync...")
+
+        # ── Guard: never act on a library folder we cannot see ─────────
+        unreadable = await self.hass.async_add_executor_job(self._library_readable)
+        if unreadable is not None:
+            _LOGGER.error(
+                "Sync Library: Skipped; library folder %s is unusable: %s",
+                self._library_dir,
+                unreadable,
+            )
+            self._issue(ISSUE_LIBRARY_UNREADABLE, {"path": str(self._library_dir), "reason": unreadable})
+            return {
+                "added": 0,
+                "skipped": 0,
+                "stale_removed": 0,
+                "duplicates_removed": 0,
+                "error": f"Library folder {self._library_dir} is unusable ({unreadable}); nothing was changed.",
+            }
+        self._issue(ISSUE_LIBRARY_UNREADABLE, None)
 
         # ── Phase 1: Remove duplicates ──────────────────────────────────
         dupes_removed = await self.api.async_remove_duplicate_local_art()
@@ -346,6 +414,23 @@ class ContentCurator:
             return stale
 
         stale_paths = await self.hass.async_add_executor_job(_check_stale)
+        stale_blocked = 0
+        total = len(db_paths)
+        if stale_paths and not confirm_bulk_delete and (
+            len(stale_paths) > BULK_DELETE_MAX_ROWS
+            or len(stale_paths) > total * BULK_DELETE_MAX_FRACTION
+        ):
+            stale_blocked = len(stale_paths)
+            _LOGGER.warning(
+                "Sync Library: %d of %d entries have no file; refusing to delete that many "
+                "without confirm_bulk_delete",
+                stale_blocked,
+                total,
+            )
+            self._issue(ISSUE_BULK_DELETE_BLOCKED, {"count": str(stale_blocked), "total": str(total)})
+            stale_paths = []
+        else:
+            self._issue(ISSUE_BULK_DELETE_BLOCKED, None)
 
         for path in stale_paths:
             removed = await self.api.async_remove_local_art_by_path(path)
@@ -468,8 +553,17 @@ class ContentCurator:
             "stale_removed": stale_count,
             "duplicates_removed": dupes_removed,
         }
+        warnings = []
+        if stale_blocked:
+            summary["stale_blocked"] = stale_blocked
+            warnings.append(
+                f"{stale_blocked} entries without a file were kept; "
+                "run again with confirm_bulk_delete to remove them."
+            )
         if analyzer_err and missing_files:
-            summary["warning"] = analyzer_err
+            warnings.append(analyzer_err)
+        if warnings:
+            summary["warning"] = " ".join(warnings)
         if batch_error:
             summary["error"] = batch_error
         return summary

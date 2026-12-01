@@ -47,6 +47,7 @@ from .const import (
     ROLE_PRIMARY,
 )
 from .database import sqlite_connection
+from .export import ExportScheduler
 from .library_db import prepare_library_database
 from .replica import REPLICA_FILE, ensure_replica_schema
 from .roles import LIBRARY_RUNTIME_KEY, frame_entries
@@ -72,6 +73,7 @@ class PrimaryState:
     export_dir: str
     keys: list[ClientKey]
     watcher: RevisionWatcher
+    exporter: ExportScheduler | None = None
 
 
 @dataclass
@@ -202,6 +204,14 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await hass.async_add_executor_job(prepare_library_database, db_path)
         except sqlite3.Error as err:
             raise ConfigEntryNotReady(f"Library database initialization failed: {err}") from err
+        exporter_ref: list[ExportScheduler] = []
+
+        def _on_library_change() -> None:
+            # One change signal, two consumers: the loopback sync and the export.
+            sync.request_run()
+            for exporter in exporter_ref:
+                exporter.async_request()
+
         primary = PrimaryState(
             db_path=db_path,
             library_dir=library_dir,
@@ -209,8 +219,10 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             thumbs_dir=thumbs_dir,
             export_dir=export_dir,
             keys=keys_from_options(options),
-            watcher=RevisionWatcher(hass, db_path, sync.request_run),
+            watcher=RevisionWatcher(hass, db_path, _on_library_change),
         )
+        primary.exporter = ExportScheduler(hass, primary)
+        exporter_ref.append(primary.exporter)
         last_seen = LastSeen(hass)
         await last_seen.async_load()
 
@@ -241,6 +253,8 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime.unsubs.append(sync.async_start(interval))
         if primary is not None:
             runtime.unsubs.append(primary.watcher.async_start())
+            if primary.exporter is not None:
+                runtime.unsubs.append(primary.exporter.async_start())
 
     runtime.unsubs.append(async_at_started(hass, _start))
     entry.async_on_unload(entry.add_update_listener(_async_library_updated))
