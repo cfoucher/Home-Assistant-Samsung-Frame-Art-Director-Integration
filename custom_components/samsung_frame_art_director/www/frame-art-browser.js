@@ -50,6 +50,20 @@ const LEGACY_CONFIG_KEYS = [
 ];
 
 const EMPTY_STATES = ["", "unknown", "unavailable", "none"];
+// A failed load (config error or index error) retries on later hass updates
+// after these delays; the last one repeats.
+const RETRY_DELAYS = [2000, 5000, 15000, 30000, 60000];
+// ⚙ panel controls: unique-ID suffix, label and kind, in display order.
+const SETTINGS = [
+  ["slideshow_enabled", "Slideshow", "switch"],
+  ["interval_preset", "Interval", "select"],
+  ["slideshow_interval", "Interval (minutes)", "number"],
+  ["matte_style", "Matte style", "select"],
+  ["matte_color", "Matte colour", "select"],
+  ["art_brightness", "Brightness", "number"],
+  ["tv_window", "TV window", "number"],
+  ["ha_window", "HA window", "number"],
+];
 const FAV_WORDS = ["favorites", "favourites", "favorite", "favourite", "faves"];
 
 class FrameArtBrowser extends HTMLElement {
@@ -74,7 +88,8 @@ class FrameArtBrowser extends HTMLElement {
     this._builder = false;
     this._groups = [{ inc: new Set(), exc: new Set(), fav: false, favExc: false }];
     this._group = 0;
-    this._retriedLoad = false;
+    this._retryStep = 0;
+    this._retryAt = 0;
     this._builderLoaded = false;
     this._lightbox = null;
     this._scroll = { view: 0, builder: 0, light: 0 };
@@ -94,6 +109,8 @@ class FrameArtBrowser extends HTMLElement {
     this._lastRule = null;
     this._lastWrittenRule = null;
     this._watched = {};       // watched entity key -> last state signature
+    this._settingsSig = null; // ⚙ panel state signature at the last render
+    this._drag = null;        // { name } while a playlist tile is dragged
   }
 
   static getStubConfig() {
@@ -107,7 +124,8 @@ class FrameArtBrowser extends HTMLElement {
     if (next.frame !== this._config.frame) this._resetFrame();
     this._config = next;
     this._configError = null;
-    this._retriedLoad = false;
+    this._retryStep = 0;
+    this._retryAt = 0;
     this._load();
   }
 
@@ -133,9 +151,11 @@ class FrameArtBrowser extends HTMLElement {
     if (first) this._load();
     this._followRule(hass);
     this._watchFreshness(hass);
-    if (!this._index && !this._loading && (this._error || this._configError) && !this._retriedLoad) {
-      this._retriedLoad = true;
-      this._frames = null;
+    this._followSettings();
+    // After an HA restart the frame may load after the card: keep retrying,
+    // backing off (RETRY_DELAYS) between attempts.
+    if (!first && !this._loading && (this._error || this._configError)
+        && Date.now() >= this._retryAt) {
       this._load();
     }
   }
@@ -188,7 +208,8 @@ class FrameArtBrowser extends HTMLElement {
     const signatures = {
       playlist: (s) => {
         const a = s.attributes || {};
-        return [s.state, a.cursor, a.current, a.rule].join("|");
+        // The counts move the playlist view's "on TV" and "cached" badges.
+        return [s.state, a.cursor, a.current, a.rule, a.on_tv_count, a.cached_count].join("|");
       },
       library_sync: (s) => {
         const a = s.attributes || {};
@@ -300,6 +321,14 @@ class FrameArtBrowser extends HTMLElement {
       } while (this._loadAgain && !this._detached);
     } finally {
       this._loading = false;
+      if (this._error || this._configError) {
+        const step = Math.min(this._retryStep, RETRY_DELAYS.length - 1);
+        this._retryAt = Date.now() + RETRY_DELAYS[step];
+        this._retryStep += 1;
+      } else {
+        this._retryStep = 0;
+        this._retryAt = 0;
+      }
       this._render();
     }
   }
@@ -324,6 +353,14 @@ class FrameArtBrowser extends HTMLElement {
       this._setIndex(data);
     } catch (err) {
       this._error = this._errorText(err);
+      // The pinned frame's entry is gone (removed, or re-added under a new
+      // entry): resolve the frame and its entities again on the next load.
+      if (err && err.code === "not_found") {
+        this._frame = null;
+        this._frames = null;
+        this._entitiesFor = null;
+        this._entities = {};
+      }
     }
   }
 
@@ -492,17 +529,57 @@ class FrameArtBrowser extends HTMLElement {
     );
   }
 
-  _toggleFav(item) {
-    this._call("toggle_favorite", { name: item.id }).catch((err) => {
-      this._flasher(`Favorite failed: ${this._errorText(err)}`, 4000);
-    });
-    item.fav = !item.fav;
+  _setFav(item, fav) {
+    item.fav = fav;
     if (this._index && this._index.frame) {
       const favorites = this._index.frame.favorites.filter((name) => name !== item.id);
-      if (item.fav) favorites.push(item.id);
+      if (fav) favorites.push(item.id);
       this._index.frame.favorites = favorites;
     }
-    this._flasher(item.fav ? "Added to favorites" : "Removed from favorites");
+  }
+
+  // Optimistic: the heart flips at once and flips back if the call fails.
+  _toggleFav(item) {
+    const wanted = !item.fav;
+    this._setFav(item, wanted);
+    this._call("toggle_favorite", { name: item.id }).catch((err) => {
+      if (item.fav === wanted) this._setFav(item, !wanted);
+      this._flasher(`Favorite failed: ${this._errorText(err)}`, 4000);
+    });
+    this._flasher(wanted ? "Added to favorites" : "Removed from favorites");
+  }
+
+  _inPlaylist(name) {
+    return this._playlist().includes(name);
+  }
+
+  // The playlist sensor does not change on a pure reorder, so a successful
+  // call refreshes the index itself; a failed one reloads the true order.
+  _playlistAction(service, data, label) {
+    return this._call(service, data).then(
+      () => this._scheduleRefresh(),
+      (err) => {
+        this._flasher(`${label} failed: ${this._errorText(err)}`, 4000);
+        this._load();
+      },
+    );
+  }
+
+  // Moves `name` to absolute position `index` of the full playlist, like
+  // playlist.py `move`: removed, then inserted; the cursor stays on the
+  // current item. The local order follows at once; a failure reloads.
+  _movePlaylist(name, index) {
+    const playlist = this._playlist();
+    const from = playlist.indexOf(name);
+    if (from === -1 || !Number.isInteger(index) || index < 0 || index >= playlist.length) return;
+    if (from === index) return;
+    const frame = this._index.frame;
+    const head = Number.isInteger(frame.cursor) ? playlist[frame.cursor] : undefined;
+    playlist.splice(from, 1);
+    playlist.splice(index, 0, name);
+    if (head !== undefined) frame.cursor = playlist.indexOf(head);
+    this._playlistAction("playlist_move", { name, index }, "Move");
+    this._flasher(`Moved to position ${index + 1}`);
   }
 
   _sendToTv(item) {
@@ -656,7 +733,7 @@ class FrameArtBrowser extends HTMLElement {
     this._applyOk = "";
     const bad = this._groups.findIndex((group) => !group.inc.size && !group.fav);
     if (bad !== -1) {
-      this._applyError = `Group ${bad + 1} needs at least one + tag or favorites`;
+      this._applyError = `Group ${bad + 1} needs at least one + tag or favorites.`;
       this._render();
       return;
     }
@@ -705,6 +782,219 @@ class FrameArtBrowser extends HTMLElement {
     this._flasher(this._applyOk, 4000);
   }
 
+  // ---- ⚙ panel: the pinned frame's settings entities ----
+
+  _settingsSignature() {
+    const states = this._hass ? this._hass.states : {};
+    return [...SETTINGS.map(([key]) => key), "trim_tv"].map((key) => {
+      const id = this._entities[key];
+      const state = id ? states[id] : null;
+      if (!state) return `${key}:${id || ""}:-`;
+      const a = state.attributes || {};
+      return `${key}:${id}:${state.state}:${JSON.stringify([a.options, a.min, a.max, a.step, a.mode])}`;
+    }).join("|");
+  }
+
+  // Values follow hass: a state change re-renders the open panel.
+  _followSettings() {
+    if (!this._builder || this._configError) return;
+    if (this._settingsSignature() !== this._settingsSig) this._render();
+  }
+
+  _settingsHtml() {
+    const states = this._hass ? this._hass.states : {};
+    const rows = [];
+    for (const [key, label, kind] of SETTINGS) {
+      const id = this._entities[key];
+      if (!id) continue;
+      const state = states[id];
+      const attrs = (state && state.attributes) || {};
+      const disabled = !state || state.state === "unavailable" ? " disabled" : "";
+      const value = state ? state.state : "";
+      let control;
+      if (kind === "switch") {
+        control = `<input type="checkbox" data-set="${key}" ${value === "on" ? "checked" : ""}${disabled}>`;
+      } else if (kind === "select") {
+        const options = Array.isArray(attrs.options) ? [...attrs.options] : [];
+        if (value && !EMPTY_STATES.includes(value) && !options.includes(value)) options.unshift(value);
+        control = `<select data-set="${key}"${disabled}>${options
+          .map((o) => `<option value="${this._esc(o)}"${o === value ? " selected" : ""}>${this._esc(o)}</option>`)
+          .join("")}</select>`;
+      } else {
+        const bound = (name) => (Number.isFinite(Number(attrs[name])) && attrs[name] !== null && attrs[name] !== undefined
+          ? ` ${name}="${this._esc(attrs[name])}"` : "");
+        const type = attrs.mode === "slider" ? "range" : "number";
+        control = `<input type="${type}" data-set="${key}"${bound("min")}${bound("max")}${bound("step")} value="${this._esc(EMPTY_STATES.includes(value) ? "" : value)}"${disabled}>`;
+        if (type === "range") control += `<span class="c">${this._esc(value)}</span>`;
+      }
+      rows.push(`<label class="setting"><span class="sl">${this._esc(label)}</span>${control}</label>`);
+    }
+    const buttons = [
+      ["previous", "⏮ Previous"],
+      ["next", "Next ⏭"],
+      ["shuffle", "⤮ Shuffle"],
+      ["trim_tv", "Trim TV now"],
+    ]
+      .filter(([key]) => this._entities[key])
+      .map(([key, label]) => `<button class="pill small" data-act="press" data-key="${key}">${label}</button>`)
+      .join("");
+    if (!rows.length && !buttons) return "";
+    const title = this._frame ? this._frame.title || this._frame.media_player : "Frame";
+    return `<div class="settings">
+      <div class="settings-head">${this._esc(title)} settings</div>
+      <div class="sgrid">${rows.join("")}</div>
+      ${buttons ? `<div class="row">${buttons}</div>` : ""}
+    </div>`;
+  }
+
+  _onChange(event) {
+    const field = event.target;
+    const key = field && field.dataset ? field.dataset.set : null;
+    const spec = key && SETTINGS.find(([k]) => k === key);
+    const id = spec && this._entities[key];
+    if (!id || !this._hass) return;
+    const domain = id.split(".")[0];
+    let call;
+    if (spec[2] === "switch") {
+      call = [domain, field.checked ? "turn_on" : "turn_off", {}];
+    } else if (spec[2] === "select") {
+      call = [domain, "select_option", { option: field.value }];
+    } else {
+      const value = Number(field.value);
+      if (field.value === "" || !Number.isFinite(value)) return;
+      call = [domain, "set_value", { value }];
+    }
+    this._entityCall(...call, id, spec[1]);
+  }
+
+  _press(key) {
+    const id = this._entities[key];
+    if (!id || !this._hass) return;
+    const label = { trim_tv: "Trim TV", next: "Next", previous: "Previous", shuffle: "Shuffle" }[key] || key;
+    this._entityCall(id.split(".")[0], "press", {}, id, label);
+  }
+
+  _entityCall(domain, service, data, entityId, label) {
+    Promise.resolve()
+      .then(() => this._hass.callService(domain, service, data, { entity_id: entityId }))
+      .catch((err) => {
+        // The control shows the value it was set to; put hass's value back.
+        this._flasher(`${label} failed: ${this._errorText(err)}`, 4000);
+      });
+  }
+
+  // ---- playlist view ----
+
+  _playlistTile(name, pos, item, current, onTv) {
+    const n = this._esc(name);
+    const badges = [
+      current ? `<span class="badge now">now</span>` : "",
+      onTv ? `<span class="badge tv">on TV</span>` : "",
+      item && item.cached ? `<span class="badge cached">cached</span>` : "",
+    ].join("");
+    const picture = item
+      ? `<img loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
+      : `<div class="missing">${n}</div>`;
+    const actions = item
+      ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${n}"
+        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
+      <button class="ov tv" data-act="tv" data-id="${n}" title="Show now on the Frame">▣</button>`
+      : "";
+    return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
+      ${picture}
+      <span class="pos">${pos + 1}</span>
+      <span class="handle" title="Drag to reorder">⠿</span>
+      <div class="badges">${badges}</div>
+      ${actions}
+    </div>`;
+  }
+
+  _playlistPanel() {
+    const playlist = this._playlist();
+    const frame = this._index && this._index.frame ? this._index.frame : {};
+    const byId = new Map((this._index ? this._index.items : []).map((i) => [i.id, i]));
+    const onTv = new Set(frame.on_tv || []);
+    const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+    // Pages of `_visible`; data-pos is the absolute playlist position.
+    const shown = playlist.slice(0, this._visible);
+    const left = playlist.length - shown.length;
+    const tiles = shown
+      .map((name, pos) => this._playlistTile(name, pos, byId.get(name), pos === cursor, onTv.has(name)))
+      .join("");
+    const body = playlist.length
+      ? `<div class="grid">${tiles}</div>
+        ${left > 0 ? `<button class="more" data-act="more">Show more (${left} left)</button>` : ""}
+        <div class="muted pad-s">Drag a tile, or its ⠿ handle on touch, to reorder.</div>`
+      : `<div class="muted pad">Nothing here yet.</div>`;
+    return `<div class="overlay${this._lightbox ? " behind" : ""}" data-panel="viewer">
+      <div class="panel viewer">
+        <div class="panel-head">
+          <strong>${this._esc(this._viewTitle())}</strong>
+          <span class="muted">${playlist.length} artworks${cursor >= 0 && cursor < playlist.length ? ` · now ${cursor + 1}` : ""}</span>
+          <button class="pill small" data-act="pl-previous" title="Previous">⏮ Previous</button>
+          <button class="pill small" data-act="pl-next" title="Next">Next ⏭</button>
+          <button class="pill small" data-act="pl-shuffle" title="Shuffle, keeping the current item first">⤮ Shuffle</button>
+          <button class="close" data-act="close-panel" title="Close">✕</button>
+        </div>
+        <div class="scroll">${body}</div>
+      </div>
+    </div>`;
+  }
+
+  _dragTile(event) {
+    const target = event && event.target;
+    return target && target.closest ? target.closest(".ptile") : null;
+  }
+
+  _onDragStart(event) {
+    const tile = this._dragTile(event);
+    if (!tile) return;
+    this._drag = { name: tile.dataset.name };
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      try { event.dataTransfer.setData("text/plain", tile.dataset.name); } catch (err) { /* ignore */ }
+    }
+  }
+
+  _onDragOver(event) {
+    if (!this._drag || !this._dragTile(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  }
+
+  _onDrop(event) {
+    const drag = this._drag;
+    this._drag = null;
+    const tile = this._dragTile(event);
+    if (!drag || !tile) return;
+    event.preventDefault();
+    this._movePlaylist(drag.name, Number(tile.dataset.pos));
+  }
+
+  // Touch: HTML5 drag does not start from a finger, so the ⠿ handle starts a
+  // pointer drag and the tile under the finger at release is the target.
+  _onPointerDown(event) {
+    if (event.pointerType === "mouse") return;
+    const target = event.target;
+    if (!target || !target.closest || !target.closest(".handle")) return;
+    const tile = target.closest(".ptile");
+    if (!tile) return;
+    this._drag = { name: tile.dataset.name, pointer: true };
+    if (event.preventDefault) event.preventDefault();
+  }
+
+  _onPointerUp(event) {
+    const drag = this._drag;
+    if (!drag || !drag.pointer) return;
+    this._drag = null;
+    const root = this.shadowRoot;
+    const el = root && root.elementFromPoint ? root.elementFromPoint(event.clientX, event.clientY) : null;
+    const tile = el && el.closest ? el.closest(".ptile") : null;
+    if (!tile) return;
+    if (event.preventDefault) event.preventDefault();
+    this._movePlaylist(drag.name, Number(tile.dataset.pos));
+  }
+
   _tile(item) {
     const id = this._esc(item.id);
     return `<div class="tile" data-id="${id}">
@@ -728,10 +1018,6 @@ class FrameArtBrowser extends HTMLElement {
     return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
-  _escText(value) {
-    return String(value ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
-  }
-
   _render() {
     if (this._configError) {
       // A config error replaces the whole card.
@@ -741,7 +1027,7 @@ class FrameArtBrowser extends HTMLElement {
           ha-card { padding: 12px; }
           .warn { color: #e0695f; font-size: 13px; }
         </style>
-        <ha-card><div class="warn">${this._escText(this._configError)}</div></ha-card>`;
+        <ha-card><div class="warn">${this._esc(this._configError)}</div></ha-card>`;
       return;
     }
     const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
@@ -772,7 +1058,9 @@ class FrameArtBrowser extends HTMLElement {
       .join("");
 
     let panel = "";
-    if (this._view) {
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      panel = this._playlistPanel();
+    } else if (this._view) {
       const items = this._viewItems();
       panel = `<div class="overlay${this._lightbox ? " behind" : ""}" data-panel="viewer">
         <div class="panel viewer">
@@ -810,6 +1098,7 @@ class FrameArtBrowser extends HTMLElement {
             <strong>Build current rotation</strong>
             <button class="close" data-act="close-builder" title="Close">✕</button>
           </div>
+          ${this._settingsHtml()}
           ${this._ruleLine()}
           <div class="groups">
             ${groupChips}
@@ -939,6 +1228,27 @@ class FrameArtBrowser extends HTMLElement {
           background: var(--card-background-color); color: var(--primary-text-color); cursor: pointer; line-height: 1; }
         .b.inc { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
         .b.exc { background: #b3261e; color: #fff; border-color: #b3261e; }
+        .ptile { cursor: grab; }
+        .ptile.current { outline: 3px solid var(--primary-color); outline-offset: -3px; }
+        .ptile .pos { position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 999px;
+          background: rgba(0,0,0,.55); color: #fff; font-size: 11px; }
+        .ptile .handle { position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%;
+          background: rgba(0,0,0,.55); color: #fff; font-size: 15px; line-height: 26px; text-align: center;
+          cursor: grab; touch-action: none; user-select: none; }
+        .ptile .badges { position: absolute; left: 4px; right: 4px; bottom: 34px; display: flex; flex-wrap: wrap; gap: 3px; }
+        .badge { padding: 1px 6px; border-radius: 999px; font-size: 10px; background: rgba(0,0,0,.6); color: #fff; }
+        .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
+        .badge.tv { background: #2e7d32; }
+        .missing { aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center;
+          padding: 6px; font-size: 11px; word-break: break-all; color: var(--secondary-text-color); }
+        .pad-s { padding: 8px 2px 0; }
+        .settings { border: 1px solid var(--divider-color); border-radius: 10px; padding: 8px 10px; margin-bottom: 8px; }
+        .settings-head { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+        .sgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 14px; }
+        .setting { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+        .setting .sl { flex: 1; color: var(--secondary-text-color); }
+        .setting select, .setting input[type="number"] { max-width: 130px; }
+        .settings .row { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 0; }
       </style>
       <ha-card>
         <div class="head">
@@ -968,7 +1278,17 @@ class FrameArtBrowser extends HTMLElement {
           chip.style.display = !query || tag.includes(query) ? "" : "none";
         });
       });
+      const root = this.shadowRoot;
+      root.addEventListener("change", (event) => this._onChange(event));
+      root.addEventListener("dragstart", (event) => this._onDragStart(event));
+      root.addEventListener("dragover", (event) => this._onDragOver(event));
+      root.addEventListener("drop", (event) => this._onDrop(event));
+      root.addEventListener("dragend", () => { this._drag = null; });
+      root.addEventListener("pointerdown", (event) => this._onPointerDown(event));
+      root.addEventListener("pointerup", (event) => this._onPointerUp(event));
+      root.addEventListener("pointercancel", () => { this._drag = null; });
     }
+    this._settingsSig = this._builder ? this._settingsSignature() : null;
     if (this._view) {
       const el = this.shadowRoot.querySelector(".panel.viewer .scroll");
       if (el) el.scrollTop = this._scroll.view;
@@ -1000,6 +1320,8 @@ class FrameArtBrowser extends HTMLElement {
         <div class="row">
           <button class="pill" data-act="fav" data-id="${this._esc(item.id)}">${item.fav ? "♥ Unfavorite" : "♡ Favorite"}</button>
           <button class="pill" data-act="tv" data-id="${this._esc(item.id)}">▣ Send to Frame</button>
+          ${this._inPlaylist(item.id) ? `<button class="pill" data-act="pl-play-next" data-id="${this._esc(item.id)}">⤴ Play next</button>
+          <button class="pill" data-act="pl-to-end" data-id="${this._esc(item.id)}">⤓ Move to end</button>` : ""}
         </div>
         <div class="groups light-groups">
           ${groupChips}
@@ -1061,7 +1383,32 @@ class FrameArtBrowser extends HTMLElement {
       }
       if (act === "all") { this._view = FrameArtBrowser.ALL_VIEW; this._visible = this._config.page_size; this._render(); return; }
       if (act === "favs") { this._view = FrameArtBrowser.FAV_VIEW; this._visible = this._config.page_size; this._render(); return; }
-      if (act === "rotation") { this._view = FrameArtBrowser.ROTATION_VIEW; this._visible = this._config.page_size; this._render(); return; }
+      if (act === "rotation") {
+        // Open on the page holding the current item.
+        const page = this._config.page_size;
+        const frame = this._index && this._index.frame;
+        const cursor = frame && Number.isInteger(frame.cursor) ? frame.cursor : 0;
+        this._view = FrameArtBrowser.ROTATION_VIEW;
+        this._visible = Math.max(page, Math.ceil((cursor + 1) / page) * page);
+        this._render();
+        return;
+      }
+      if (act === "pl-previous") { this._playlistAction("playlist_previous", {}, "Previous"); this._flasher("Previous"); return; }
+      if (act === "pl-next") { this._playlistAction("playlist_next", {}, "Next"); this._flasher("Next"); return; }
+      if (act === "pl-shuffle") { this._playlistAction("playlist_shuffle", {}, "Shuffle"); this._flasher("Shuffled"); return; }
+      if (act === "pl-play-next" || act === "pl-to-end") {
+        const name = button.dataset.id;
+        if (!this._inPlaylist(name)) return;
+        if (act === "pl-play-next") {
+          this._playlistAction("playlist_play_next", { name }, "Play next");
+          this._flasher("Plays next");
+        } else {
+          this._playlistAction("playlist_move_to_end", { name }, "Move to end");
+          this._flasher("Moved to the end");
+        }
+        return;
+      }
+      if (act === "press") { this._press(button.dataset.key); return; }
       if (act === "tag") { this._view = button.dataset.tag; this._visible = this._config.page_size; this._render(); return; }
       if (act === "close-panel") { this._view = null; this._render(); return; }
       if (act === "close-light") { this._closeLightbox(); return; }
@@ -1152,6 +1499,7 @@ class FrameArtBrowser extends HTMLElement {
       return;
     }
 
+    if (event.target.closest(".handle")) return;
     const tile = event.target.closest(".tile");
     if (tile && this._index) {
       const item = this._index.items.find((i) => i.id === tile.dataset.id);

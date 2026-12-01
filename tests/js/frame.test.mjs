@@ -58,7 +58,7 @@ test("missing frame with two frames shows config error", async () => {
   const html = card.shadowRoot.innerHTML;
   assert.match(
     html,
-    /Set "frame:" to one of: media_player\.living_room_frame, media_player\.parents_frame/,
+    /Set &quot;frame:&quot; to one of: media_player\.living_room_frame, media_player\.parents_frame/,
   );
   assert.doesNotMatch(html, /class="chip/);
   assert.doesNotMatch(html, /data-act="builder"/);
@@ -71,7 +71,7 @@ test("configured frame picks that frame among several", async () => {
 
   const indexCalls = hass.calls.ws.filter((m) => m.type === `${DOMAIN}/index`);
   assert.deepEqual(indexCalls.map((m) => m.entry_id), ["entryB"]);
-  assert.doesNotMatch(card.shadowRoot.innerHTML, /Set "frame:"/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /Set (&quot;|")frame:/);
 });
 
 test("unknown frame names the loaded frames", async () => {

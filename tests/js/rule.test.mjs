@@ -73,7 +73,7 @@ test("apply rejects an exclude-only group like validate_groups", async () => {
 
   await card._applyBuilder();
 
-  assert.equal(card._applyError, "Group 1 needs at least one + tag or favorites");
+  assert.equal(card._applyError, "Group 1 needs at least one + tag or favorites.");
 });
 
 // Ported from the v40 harness: the first sighting of the rule never triggers a
