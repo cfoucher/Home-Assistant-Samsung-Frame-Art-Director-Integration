@@ -216,6 +216,22 @@ async def test_thumb_miss_failure_cleans_part(hass, aioclient_mock, tmp_path):
     assert _leftovers(tmp_path) == []
 
 
+async def test_thumb_download_capped(hass, aioclient_mock, tmp_path, monkeypatch):
+    """A thumbnail body over the cap (2 MiB) is aborted and leaves nothing."""
+    from custom_components.samsung_frame_art_director import cache as cache_module
+
+    assert cache_module.THUMB_MAX_BYTES == 2 * 1024 * 1024
+    monkeypatch.setattr(cache_module, "THUMB_MAX_BYTES", 100)
+    aioclient_mock.get(f"{PREFIX}/thumb/big.jpg", content=b"t" * 101)
+    aioclient_mock.get(f"{PREFIX}/thumb/ok.jpg", content=b"t" * 100)
+    cache = FrameCache(tmp_path)
+
+    with pytest.raises(SourceError):
+        await cache.thumb(_client(hass), "big.jpg")
+    assert _leftovers(tmp_path) == []
+    assert (await cache.thumb(_client(hass), "ok.jpg")).read_bytes() == b"t" * 100
+
+
 def test_sweep_parts(tmp_path):
     cache = FrameCache(tmp_path)
     _make(tmp_path / "a.jpg", 1)

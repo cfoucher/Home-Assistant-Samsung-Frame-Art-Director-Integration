@@ -29,6 +29,8 @@ THUMB_DIR = CACHE_DIR / "thumbs"
 _THUMBS = "thumbs"
 _PART_SUFFIX = ".part"
 _HASH_BLOCK = 1024 * 1024
+# A thumbnail is a ~420 px JPEG; anything near this is not a thumbnail.
+THUMB_MAX_BYTES = 2 * 1024 * 1024
 
 
 def _check_name(name: str) -> str:
@@ -147,7 +149,8 @@ class FrameCache:
         part = final.with_name(f"{final.name}.{os.getpid()}{_PART_SUFFIX}")
         try:
             await asyncio.to_thread(final.parent.mkdir, parents=True, exist_ok=True)
-            written = await client.download(kind, name, part, max_bytes=size)
+            limit = size if size is not None else (THUMB_MAX_BYTES if kind == "thumb" else None)
+            written = await client.download(kind, name, part, max_bytes=limit)
             await asyncio.to_thread(_verify_and_place, part, final, written, size, sha256)
         except BaseException:
             await _discard(part)
