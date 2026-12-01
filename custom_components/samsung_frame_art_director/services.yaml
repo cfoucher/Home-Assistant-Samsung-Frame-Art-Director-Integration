@@ -260,6 +260,17 @@ library_restore:
       selector:
         boolean:
 
+export_now:
+  name: "Export Library Now"
+  description: "Primary only. Writes the library export (library.json and today's dated copy) now. An export whose rows or tagged rows dropped by more than 20 or 5% is written to a library-suspect file instead and raises a repair issue."
+  fields:
+    accept_export_shrink:
+      name: "Accept a shrunken library"
+      description: "Write library.json even though the library shrank sharply, after a deliberate removal. Today's dated copy is still never replaced by one with fewer rows."
+      default: false
+      selector:
+        boolean:
+
 purge_database:
   name: "Purge Database"
   description: "Wipes the local SQLite database (art history, AI tags, and favorites). Does NOT delete image files from the library folder. Run Sync Library afterwards to re-register existing images."

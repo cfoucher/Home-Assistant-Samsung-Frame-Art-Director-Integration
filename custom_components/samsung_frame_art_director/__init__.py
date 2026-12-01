@@ -746,6 +746,41 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, "tag_untagged", async_service_handler)
     hass.services.async_register(DOMAIN, "purge_database", async_service_handler)
 
+    def _require_primary():
+        """Return the loaded primary's state, or refuse the action."""
+        library = roles.library_entry(hass)
+        runtime = roles.library_runtime(hass)
+        primary = getattr(runtime, "primary", None)
+        if (
+            library is not None and library.data.get(CONF_ROLE) == ROLE_CLIENT
+        ) or primary is None:
+            raise ServiceValidationError("Only available on the library primary")
+        return primary
+
+    async def async_export_now(call: ServiceCall):
+        """Write the library export now; optionally past the shrink protection."""
+        from .export import ExportScheduler
+
+        primary = _require_primary()
+        exporter = getattr(primary, "exporter", None)
+        if not isinstance(exporter, ExportScheduler):
+            exporter = ExportScheduler(hass, primary)
+        path = await exporter.async_export(
+            accept_shrink=bool(call.data.get("accept_export_shrink", False))
+        )
+        return {
+            "exported": path is not None,
+            "path": str(path) if path is not None else None,
+        }
+
+    hass.services.async_register(
+        DOMAIN,
+        "export_now",
+        async_export_now,
+        schema=vol.Schema({vol.Optional("accept_export_shrink", default=False): cv.boolean}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
     async def async_library_restore(call: ServiceCall):
         """Rebuild the library from an export; replace the live DB only when asked."""
         from pathlib import Path
@@ -754,13 +789,7 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         from .export import RESTORE_CHECK_FILE, restore_export
         from .replica import REPLICA_FILE
 
-        library = roles.library_entry(hass)
-        runtime = roles.library_runtime(hass)
-        primary = getattr(runtime, "primary", None)
-        if (
-            library is not None and library.data.get(CONF_ROLE) == ROLE_CLIENT
-        ) or primary is None:
-            raise ServiceValidationError("Only available on the library primary")
+        primary = _require_primary()
         source = call.data.get("source") or str(Path(primary.export_dir) / "library.json")
         target = call.data.get("target") or hass.config.path(DB_DIR, RESTORE_CHECK_FILE)
         try:

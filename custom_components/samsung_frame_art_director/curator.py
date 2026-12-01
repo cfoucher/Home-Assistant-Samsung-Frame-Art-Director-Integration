@@ -31,6 +31,8 @@ from .ai import (
 from .api import SamsungFrameClient
 from .const import (
     AI_PROVIDER_NONE,
+    BULK_DELETE_MAX_FRACTION,
+    BULK_DELETE_MAX_ROWS,
     CONF_AI_MODEL,
     CONF_AI_PROVIDER,
     CONF_INBOX_DIR,
@@ -45,10 +47,6 @@ from .roles import library_entry
 _LOGGER = logging.getLogger(__name__)
 
 _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
-# sync_library deletes nothing past these without confirm_bulk_delete: a
-# mount outage must not wipe the library on every box.
-BULK_DELETE_MAX_ROWS = 20
-BULK_DELETE_MAX_FRACTION = 0.05
 ISSUE_LIBRARY_UNREADABLE = "library_unreadable"
 ISSUE_BULK_DELETE_BLOCKED = "bulk_delete_blocked"
 

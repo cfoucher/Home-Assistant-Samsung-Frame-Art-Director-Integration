@@ -264,6 +264,10 @@
     "export_failed": {
       "title": "Library export failed",
       "description": "The library export to {path} failed: {error}. The library database is unaffected. Check that the folder is mounted and writable."
+    },
+    "export_shrank": {
+      "title": "Library export kept the previous copy",
+      "description": "The library dropped from {previous} to {current} entries ({previous_tagged} to {current_tagged} tagged) since the last export, more than 20 entries or 5%. The previous library.json was kept so a restore can recover it; the new state was written to {path}. If the removal was deliberate, run Export Library Now with accept_export_shrink enabled. Otherwise restore the library with Restore Library From Export."
     }
   }
 }

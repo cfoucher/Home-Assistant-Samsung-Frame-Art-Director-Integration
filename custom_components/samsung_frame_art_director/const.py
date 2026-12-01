@@ -198,3 +198,8 @@ def resolve_matte(options) -> str:
     color = options.get(CONF_MATTE_COLOR) or DEFAULT_MATTE_COLOR
     return f"{style}_{color}"
 
+
+# Mass-loss thresholds shared by sync_library's delete guard and the export:
+# more than this many rows, or more than this fraction, needs confirmation.
+BULK_DELETE_MAX_ROWS = 20
+BULK_DELETE_MAX_FRACTION = 0.05

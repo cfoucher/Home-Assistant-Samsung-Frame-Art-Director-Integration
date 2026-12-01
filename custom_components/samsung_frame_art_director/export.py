@@ -26,7 +26,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_change
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import BULK_DELETE_MAX_FRACTION, BULK_DELETE_MAX_ROWS, DOMAIN
 from .library_db import (
     ROW_FIELDS,
     changes_since,
@@ -45,8 +45,10 @@ RESTORE_CHECK_FILE = "restore-check.db"
 PRE_RESTORE_SUFFIX = ".pre-restore"
 SAMPLE_DIFF_MAX = 20
 ISSUE_EXPORT_FAILED = "export_failed"
+ISSUE_EXPORT_SHRANK = "export_shrank"
 
 _DATED = re.compile(r"^library-\d{8}\.json$")
+_SUSPECT = re.compile(r"^library-suspect-\d{14}\.json$")
 # Compared by the restore diff. ``revision`` is reassigned by the triggers.
 _DIFF_FIELDS = tuple(f for f in ROW_FIELDS if f not in ("name", "revision"))
 _INSERT_FIELDS = tuple(f for f in ROW_FIELDS if f != "revision")
@@ -54,6 +56,23 @@ _INSERT_FIELDS = tuple(f for f in ROW_FIELDS if f != "revision")
 
 class ExportFormatError(ValueError):
     """The file is not a library export this version can read."""
+
+
+class ExportShrunk(Exception):
+    """The library shrank too much; the export went to a side file."""
+
+    def __init__(
+        self, previous_rows: int, rows: int, previous_tagged: int, tagged: int, side_path: Path
+    ) -> None:
+        super().__init__(
+            f"library shrank from {previous_rows} to {rows} rows "
+            f"({previous_tagged} to {tagged} tagged); wrote {side_path.name}"
+        )
+        self.previous_rows = previous_rows
+        self.rows = rows
+        self.previous_tagged = previous_tagged
+        self.tagged = tagged
+        self.side_path = side_path
 
 
 def _write_atomic(path: Path, payload: bytes) -> None:
@@ -79,8 +98,47 @@ def _snapshot(db_path: str) -> dict[str, Any]:
     return {"epoch": change.epoch, "revision": change.revision, "rows": change.rows}
 
 
-def write_export(db_path: str, export_dir: Path, now: datetime) -> Path:
-    """Blocking: write ``library.json`` and today's dated copy; prune old copies."""
+def _counts(rows: list[dict]) -> tuple[int, int]:
+    """(rows, rows with tags)."""
+    return len(rows), sum(1 for row in rows if row.get("tags"))
+
+
+def _existing_counts(path: Path) -> tuple[int, int] | None:
+    """Counts in an earlier export, or None when there is none readable."""
+    try:
+        rows = read_export(path)["rows"]
+    except (OSError, ValueError):
+        return None
+    return _counts(rows)
+
+
+def _shrank(before: int, after: int) -> bool:
+    """True when the drop needs confirmation: the sync_library delete thresholds."""
+    drop = before - after
+    return drop > BULK_DELETE_MAX_ROWS or drop > before * BULK_DELETE_MAX_FRACTION
+
+
+def _prune(export_dir: Path, pattern: re.Pattern[str]) -> None:
+    files = sorted(p for p in export_dir.iterdir() if pattern.match(p.name))
+    for old in files[:-EXPORT_KEEP]:
+        try:
+            old.unlink()
+        except OSError as err:
+            _LOGGER.warning("Export: cannot remove %s: %s", old.name, err)
+
+
+def write_export(
+    db_path: str, export_dir: Path, now: datetime, accept_shrink: bool = False
+) -> Path:
+    """Blocking: write ``library.json`` and today's dated copy; prune old copies.
+
+    A mass loss in the DB must not overwrite the copy a restore would use. If
+    the rows or the tagged rows dropped past the delete-guard thresholds
+    against the current ``library.json``, the new state goes to a
+    ``library-suspect-*.json`` side file instead and ``ExportShrunk`` is
+    raised, unless ``accept_shrink``. A dated copy is never replaced by one
+    with fewer rows.
+    """
     export_dir = Path(export_dir)
     snapshot = _snapshot(db_path)
     document = {
@@ -93,14 +151,30 @@ def write_export(db_path: str, export_dir: Path, now: datetime) -> Path:
     payload = json.dumps(document, ensure_ascii=False, indent=1).encode("utf-8")
     export_dir.mkdir(parents=True, exist_ok=True)
     latest = export_dir / EXPORT_FILE
+    rows, tagged = _counts(snapshot["rows"])
+
+    previous = _existing_counts(latest)
+    if previous is not None and not accept_shrink and (
+        _shrank(previous[0], rows) or _shrank(previous[1], tagged)
+    ):
+        side = export_dir / now.strftime("library-suspect-%Y%m%d%H%M%S.json")
+        _write_atomic(side, payload)
+        _prune(export_dir, _SUSPECT)
+        raise ExportShrunk(previous[0], rows, previous[1], tagged, side)
+
     _write_atomic(latest, payload)
-    _write_atomic(export_dir / now.strftime("library-%Y%m%d.json"), payload)
-    dated = sorted(p for p in export_dir.iterdir() if _DATED.match(p.name))
-    for old in dated[:-EXPORT_KEEP]:
-        try:
-            old.unlink()
-        except OSError as err:
-            _LOGGER.warning("Export: cannot remove %s: %s", old.name, err)
+    dated = export_dir / now.strftime("library-%Y%m%d.json")
+    kept = _existing_counts(dated)
+    if kept is not None and kept[0] > rows:
+        _LOGGER.warning(
+            "Export: kept %s (%d rows) rather than replace it with %d rows",
+            dated.name,
+            kept[0],
+            rows,
+        )
+    else:
+        _write_atomic(dated, payload)
+    _prune(export_dir, _DATED)
     return latest
 
 
@@ -179,6 +253,20 @@ def _all_rows(path: Path) -> list[dict]:
         return changes_since(conn, None, None).rows
 
 
+def _rotate_backup(backup: Path) -> None:
+    """Move an earlier ``.pre-restore`` aside; never overwrite a backup."""
+    if not backup.exists():
+        return
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    rotated = backup.with_name(f"{backup.name}-{stamp}")
+    counter = 1
+    while rotated.exists():
+        rotated = backup.with_name(f"{backup.name}-{stamp}{counter:02d}")
+        counter += 1
+    os.rename(backup, rotated)
+    _LOGGER.info("Library restore: kept the earlier backup as %s", rotated.name)
+
+
 def restore_export(
     source: Path,
     target: Path,
@@ -214,6 +302,7 @@ def restore_export(
     if live_db is not None:
         live_db = Path(live_db)
         backup = live_db.with_name(f"{live_db.name}{PRE_RESTORE_SUFFIX}")
+        _rotate_backup(backup)
         with closing(sqlite3.connect(live_db)) as conn:
             with closing(sqlite3.connect(backup)) as copy:
                 conn.backup(copy)
@@ -274,14 +363,41 @@ class ExportScheduler:
             return
         self.hass.async_create_background_task(self.async_export(), f"{DOMAIN} library export")
 
-    async def async_export(self) -> Path | None:
-        """Write the export now; a failure is logged and raised as a repair issue."""
+    async def async_export(self, accept_shrink: bool = False) -> Path | None:
+        """Write the export now; return its path, or None when it was not written.
+
+        A failure or a refused shrink is logged and raised as a repair issue;
+        the next normal export clears both.
+        """
         async with self._lock:
             primary = self._primary
             try:
                 path = await self.hass.async_add_executor_job(
-                    write_export, primary.db_path, Path(primary.export_dir), dt_util.now()
+                    write_export,
+                    primary.db_path,
+                    Path(primary.export_dir),
+                    dt_util.now(),
+                    accept_shrink,
                 )
+            except ExportShrunk as err:
+                _LOGGER.error("Library export refused: %s", err)
+                ir.async_delete_issue(self.hass, DOMAIN, ISSUE_EXPORT_FAILED)
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    ISSUE_EXPORT_SHRANK,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key=ISSUE_EXPORT_SHRANK,
+                    translation_placeholders={
+                        "previous": str(err.previous_rows),
+                        "current": str(err.rows),
+                        "previous_tagged": str(err.previous_tagged),
+                        "current_tagged": str(err.tagged),
+                        "path": str(err.side_path),
+                    },
+                )
+                return None
             except (OSError, sqlite3.Error) as err:
                 _LOGGER.error("Library export to %s failed: %s", primary.export_dir, err)
                 ir.async_create_issue(
@@ -295,5 +411,6 @@ class ExportScheduler:
                 )
                 return None
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_EXPORT_FAILED)
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_EXPORT_SHRANK)
             _LOGGER.debug("Library export written to %s", path)
             return path
