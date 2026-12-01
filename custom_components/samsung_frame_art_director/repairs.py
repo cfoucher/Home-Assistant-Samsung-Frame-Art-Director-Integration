@@ -13,7 +13,7 @@ from homeassistant.helpers import issue_registry as ir
 
 from .const import DOMAIN
 from .database import sqlite_connection
-from .migration import ISSUE_RULE_DIFFERS, clear_pending_rule, pending_rule
+from .migration import ISSUE_RULE_DIFFERS, pending_rule
 
 
 class ApplyMigratedRuleFlow(RepairsFlow):
@@ -45,17 +45,14 @@ class ApplyMigratedRuleFlow(RepairsFlow):
 
         rule = await self.hass.async_add_executor_job(_read)
         if not rule:
-            return self.async_abort(reason="rule_not_applied", description_placeholders={"error": "no rule"})
+            # A rule set since then superseded it: nothing is left to apply.
+            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+            return self.async_abort(reason="no_pending_rule")
+        # On success set_rule also drops the pending rule and this issue.
         error = await frame.set_rule(rule)
         if error:
             # The rule keeps waiting; the issue stays.
             return self.async_abort(reason="rule_not_applied", description_placeholders={"error": error})
-
-        def _clear() -> None:
-            with sqlite_connection(frame.db_path) as conn:
-                clear_pending_rule(conn)
-
-        await self.hass.async_add_executor_job(_clear)
         return self.async_create_entry(data={})
 
 

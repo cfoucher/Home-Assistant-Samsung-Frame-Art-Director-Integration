@@ -498,13 +498,134 @@ async def test_rule_differs_fix_flow_applies_rule(hass, live_box):
     issue_id = f"rule_differs_{entry.entry_id}"
     frame = entry.runtime_data.frame
 
-    with patch.object(frame, "set_rule", AsyncMock(return_value=None)) as set_rule:
+    # The real set_rule runs; only the replica lookup is stubbed.
+    members = AsyncMock(return_value=(expected_markers()[:35], None))
+    with patch.object(frame, "_members", members):
         manager, result = await _fix_flow(hass, issue_id)
         result = await manager.async_configure(result["flow_id"], {})
     assert result["type"] == "create_entry"
-    set_rule.assert_awaited_once_with("landscape")
-    assert "pending_rule" not in _frame(frame_db)[3]
+    members.assert_awaited_once_with("landscape")
+    _playlist, rule, _fav, state = _frame(frame_db)
+    assert rule == "landscape"
+    assert "pending_rule" not in state
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+@pytest.mark.no_library
+async def test_set_rule_clears_pending_and_repair(hass, live_box):
+    entry, _library_db, frame_db = live_box
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    issue_id = f"rule_differs_{entry.entry_id}"
+    frame = entry.runtime_data.frame
+    assert _frame(frame_db)[3]["pending_rule"] == "landscape"
+
+    # A failed rule leaves the pending rule and the issue alone.
+    with patch.object(frame, "_members", AsyncMock(return_value=([], "No art matches"))):
+        assert await frame.set_rule("nothing") == "No art matches"
+    assert _frame(frame_db)[3]["pending_rule"] == "landscape"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+
+    # The user's own rule supersedes the migrated one.
+    with patch.object(frame, "_members", AsyncMock(return_value=(expected_markers()[:10], None))):
+        assert await frame.set_rule("sel") is None
+    _playlist, rule, _fav, state = _frame(frame_db)
+    assert rule == "sel"
+    assert "pending_rule" not in state
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+@pytest.mark.no_library
+async def test_repair_flow_aborts_without_pending_rule(hass, live_box):
+    entry, _library_db, frame_db = live_box
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    issue_id = f"rule_differs_{entry.entry_id}"
+    frame = entry.runtime_data.frame
+
+    manager, result = await _fix_flow(hass, issue_id)
+    # The pending rule disappears while the form is open.
+    with closing(sqlite3.connect(frame_db)) as conn, conn:
+        conn.execute("DELETE FROM frame_state WHERE key = 'pending_rule'")
+    with patch.object(frame, "set_rule", AsyncMock(return_value=None)) as set_rule:
+        result = await manager.async_configure(result["flow_id"], {})
+    assert result["type"] == "abort"
+    assert result["reason"] == "no_pending_rule"
+    set_rule.assert_not_awaited()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_missing_rule_helper_logs_and_completes(hass, tmp_path, caplog):
+    library_db, frame_db, library_dir = build_fixture(tmp_path, "E1")
+    entry = _migrated_frame(hass)
+
+    with caplog.at_level("INFO"):
+        report = await async_migrate_frame_data(
+            hass, entry, frame_db=frame_db, library_db=library_db, name_dirs=[library_dir]
+        )
+
+    assert report == MigrationReport(playlist=MARKED, rule_count=None, stripped=MARKED)
+    assert any(
+        r.levelname == "INFO" and "input_text.frame_art_rule does not exist" in r.getMessage()
+        for r in caplog.records
+    )
+    assert _frame(frame_db)[3]["migrated_v4"] == "1"
+    assert CONF_MIGRATE_FRAME_DATA not in entry.data
+
+
+async def test_unavailable_rule_helper_retries_next_start(hass, tmp_path, caplog):
+    library_db, frame_db, library_dir = build_fixture(tmp_path, "E1")
+    entry = _migrated_frame(hass)
+    hass.states.async_set("input_text.frame_art_rule", "unavailable")
+
+    with caplog.at_level("WARNING"):
+        first = await async_migrate_frame_data(
+            hass, entry, frame_db=frame_db, library_db=library_db, name_dirs=[library_dir]
+        )
+
+    assert first == MigrationReport(playlist=MARKED, rule_count=None, stripped=MARKED)
+    assert any(
+        r.levelname == "WARNING" and "input_text.frame_art_rule is unavailable" in r.getMessage()
+        for r in caplog.records
+    )
+    playlist, rule, favourites, state = _frame(frame_db)
+    assert "migrated_v4" not in state
+    assert rule == ""
+    assert entry.data[CONF_MIGRATE_FRAME_DATA] is True
+    tags_after_first = _library_tags(library_db)
+
+    # Next start: the helper has loaded.
+    hass.states.async_set("input_text.frame_art_rule", "landscape")
+    second = await async_migrate_frame_data(
+        hass, entry, frame_db=frame_db, library_db=library_db, name_dirs=[library_dir]
+    )
+
+    assert second == MigrationReport(playlist=MARKED, rule_count=35, stripped=0)
+    playlist2, rule2, favourites2, state2 = _frame(frame_db)
+    assert playlist2 == playlist
+    assert favourites2 == favourites == {LOCAL_FAVOURITE, LEGACY_FAVOURITE}
+    assert state2["pending_rule"] == "landscape"
+    assert state2["migrated_v4"] == "1"
+    assert _library_tags(library_db) == tags_after_first
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"rule_differs_{entry.entry_id}")
+    assert CONF_MIGRATE_FRAME_DATA not in entry.data
+
+
+def test_invalid_rule_and_empty_playlist_warn(tmp_path, caplog):
+    library_db, frame_db, library_dir = build_fixture(tmp_path, "E1")
+    with closing(sqlite3.connect(library_db)) as conn, conn:
+        conn.execute("UPDATE local_art SET tags = 'sel'")
+
+    with caplog.at_level("WARNING"):
+        result = migrate_frame_data(
+            frame_db, library_db, rule="-sel", current_content_id=None, name_dirs=[library_dir]
+        )
+
+    assert result.done
+    assert result.report == MigrationReport(playlist=0, rule_count=None, stripped=0)
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("not a usable rule" in m for m in messages)
+    assert any("empty playlist" in m for m in messages)
 
 
 @pytest.mark.no_library

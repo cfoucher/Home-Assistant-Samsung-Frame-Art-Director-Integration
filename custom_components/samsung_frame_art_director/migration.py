@@ -215,6 +215,8 @@ class FrameDataResult:
     favourites: int = 0
     unmapped_favourites: int = 0
     already: bool = False
+    # Everything but the rule copy ran; the next start retries (no flag set).
+    rule_deferred: bool = False
 
 
 def _has_marker(tags: str | None) -> bool:
@@ -320,11 +322,15 @@ def migrate_frame_data(
     rule: str | None,
     current_content_id: str | None,
     name_dirs: Iterable[str | None] | None = None,
+    complete: bool = True,
 ) -> FrameDataResult:
     """Blocking: move one frame's v3 selection, rule and favourites. Run once.
 
     Order matters for data safety: the marker tag is stripped only after the
-    playlist built from it was written and read back unchanged.
+    playlist built from it was written and read back unchanged. With
+    ``complete=False`` (the rule could not be read yet) everything else runs
+    but the ``migrated_v4`` flag is not set, so the next start runs again;
+    every step is idempotent for that.
     """
     roots = frame_store.name_roots(name_dirs) if name_dirs is not None else None
     with sqlite_connection(frame_db) as conn:
@@ -379,6 +385,12 @@ def migrate_frame_data(
         # whatever playlist the frame already has.
         playlist = _read_back(frame_db)
         read_back = playlist
+        if not playlist:
+            _LOGGER.warning(
+                "Frame migration: no library row is tagged %r and the frame has no "
+                "playlist; the frame starts with an empty playlist until a rule is set",
+                MARKER_TAG,
+            )
 
     # 3. The rule. Stored as the frame's rule only when it selects exactly the
     # playlist: a stored rule is re-applied on every library change, which
@@ -392,6 +404,13 @@ def migrate_frame_data(
         selected = _rule_selection(rule, rows, frame_favourites)
         rule_count = None if selected is None else len(selected)
         differs = selected is not None and set(selected) != set(playlist)
+        if selected is None:
+            _LOGGER.warning(
+                "Frame migration: the rule %r from %s is not a usable rule; it is "
+                "stored but cannot be applied until it is corrected",
+                rule,
+                LEGACY_RULE_ENTITY,
+            )
         with sqlite_connection(frame_db) as conn:
             if differs:
                 _set_state(conn, STATE_PENDING_RULE, rule)
@@ -418,10 +437,12 @@ def migrate_frame_data(
             "INSERT OR IGNORE INTO frame_favorite (name) VALUES (?)",
             [(name,) for name in sorted(favourites)],
         )
-        _set_state(conn, STATE_MIGRATED, "1")
+        if complete:
+            _set_state(conn, STATE_MIGRATED, "1")
 
     return FrameDataResult(
-        done=True,
+        done=complete,
+        rule_deferred=not complete,
         report=MigrationReport(len(playlist), rule_count, stripped),
         markers=markers,
         read_back=read_back,
@@ -453,7 +474,23 @@ async def async_migrate_frame_data(
     if not frame_entry.data.get(CONF_MIGRATE_FRAME_DATA):
         return None
     state = hass.states.get(LEGACY_RULE_ENTITY)
-    rule = state.state if state is not None and state.state not in ("unknown", "unavailable") else None
+    rule: str | None = None
+    complete = True
+    if state is None:
+        _LOGGER.info(
+            "Frame %s: %s does not exist; no rule to copy", frame_entry.title, LEGACY_RULE_ENTITY
+        )
+    elif state.state in ("unknown", "unavailable"):
+        # Not loaded yet, or broken: copy the rule at the next start instead.
+        _LOGGER.warning(
+            "Frame %s: %s is %s; the rule is copied at the next start",
+            frame_entry.title,
+            LEGACY_RULE_ENTITY,
+            state.state,
+        )
+        complete = False
+    else:
+        rule = state.state
     try:
         result = await hass.async_add_executor_job(
             lambda: migrate_frame_data(
@@ -462,6 +499,7 @@ async def async_migrate_frame_data(
                 rule=rule,
                 current_content_id=current_content_id,
                 name_dirs=list(name_dirs) if name_dirs is not None else None,
+                complete=complete,
             )
         )
     except (sqlite3.Error, OSError) as err:
@@ -469,6 +507,11 @@ async def async_migrate_frame_data(
         _incomplete_issue(hass, frame_entry, 0, 0, str(err))
         return None
 
+    if result.rule_deferred:
+        # The entry keeps its migrate flag; nothing else is pending.
+        ir.async_delete_issue(hass, DOMAIN, _issue_id(ISSUE_MIGRATION_INCOMPLETE, frame_entry))
+        _LOGGER.info("Frame %s: migrated v3 data except the rule: %s", frame_entry.title, result.report)
+        return result.report
     if not result.done:
         _incomplete_issue(
             hass, frame_entry, len(result.markers), len(result.read_back), "read-back mismatch"

@@ -290,7 +290,8 @@
         },
         "abort": {
           "frame_not_loaded": "Der Frame ist nicht geladen. Versuche es erneut, sobald er läuft.",
-          "rule_not_applied": "Die Regel wurde nicht angewendet: {error}. Die Playlist ist unverändert."
+          "rule_not_applied": "Die Regel wurde nicht angewendet: {error}. Die Playlist ist unverändert.",
+          "no_pending_rule": "Seit der Migration wurde eine neuere Regel gesetzt, daher gibt es keine alte Regel mehr anzuwenden. Es wurde nichts geändert."
         }
       }
     },

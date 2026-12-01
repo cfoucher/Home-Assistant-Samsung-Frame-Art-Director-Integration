@@ -291,7 +291,8 @@
         },
         "abort": {
           "frame_not_loaded": "The frame is not loaded. Try again once it is running.",
-          "rule_not_applied": "The rule was not applied: {error}. The playlist is unchanged."
+          "rule_not_applied": "The rule was not applied: {error}. The playlist is unchanged.",
+          "no_pending_rule": "A newer rule has been set since the migration, so there is no old rule left to apply. Nothing was changed."
         }
       }
     },

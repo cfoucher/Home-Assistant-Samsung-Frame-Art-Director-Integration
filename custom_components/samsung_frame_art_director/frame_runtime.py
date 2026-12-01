@@ -30,15 +30,17 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
-from . import frame_store, replica
+from . import frame_store, migration, replica
 from . import playlist as pl
 from .const import (
     CONF_HA_WINDOW,
     CONF_TV_WINDOW,
     DEFAULT_HA_WINDOW,
     DEFAULT_TV_WINDOW,
+    DOMAIN,
     resolve_matte,
 )
 from .database import sqlite_connection
@@ -602,8 +604,18 @@ class FrameRuntime:
         return None
 
     async def set_rule(self, rule: str) -> str | None:
-        """Set the rotation rule; return the error text, or None when applied."""
-        return await self._apply_rule(rule, store=True)
+        """Set the rotation rule; return the error text, or None when applied.
+
+        An applied rule supersedes a rule the v3 migration left waiting, so
+        that rule and its "apply the rule now" repair are dropped.
+        """
+        error = await self._apply_rule(rule, store=True)
+        if error is None:
+            await self._db(migration.clear_pending_rule)
+            ir.async_delete_issue(
+                self.hass, DOMAIN, f"{migration.ISSUE_RULE_DIFFERS}_{self.entry.entry_id}"
+            )
+        return error
 
     async def toggle_favorite(self, name: str) -> bool:
         """Flip a favourite; a rule using ``favorites`` follows at once."""
