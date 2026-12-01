@@ -277,6 +277,26 @@
     "card_resource_manual": {
       "title": "Frame-Curator-Karte als Ressource von Hand hinzufügen",
       "description": "Frame Curator konnte seine Dashboard-Karte nicht als Ressource hinzufügen, meist weil die Dashboards im YAML-Modus laufen. Füge diese Ressource als JavaScript-Modul hinzu: {url}. Im YAML-Modus gehört sie unter lovelace: resources: mit type: module. Entferne eine ältere Ressource /local/frameart/frame-art-browser.js."
+    },
+    "rule_differs": {
+      "title": "{frame}: Die alte Regel wählt andere Bilder als die Playlist",
+      "description": "Die Migration hat die aktuelle Auswahl von {frame} als Playlist übernommen ({playlist_count} Bilder). Die aus input_text.frame_art_rule übernommene Regel „{rule}“ würde {rule_count} Bilder wählen. Die Regel ist gespeichert, aber nicht angewendet, daher ändert sich nichts, bis du entscheidest. Wende sie jetzt an, damit die Playlist der Regel folgt, oder ignoriere dies, um die Playlist zu behalten und später eine neue Regel zu setzen.",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Regel jetzt anwenden",
+            "description": "Die Playlist von {frame} folgt dann „{rule}“ ({rule_count} statt {playlist_count} Bilder). Bilder, die weiterhin passen, behalten ihren Platz."
+          }
+        },
+        "abort": {
+          "frame_not_loaded": "Der Frame ist nicht geladen. Versuche es erneut, sobald er läuft.",
+          "rule_not_applied": "Die Regel wurde nicht angewendet: {error}. Die Playlist ist unverändert."
+        }
+      }
+    },
+    "migration_incomplete": {
+      "title": "{frame}: Playlist-Migration nicht abgeschlossen",
+      "description": "Die Migration konnte die Playlist von {frame} nicht bestätigen ({reason}: erwartet {expected} Bilder, zurückgelesen {got}). Die Tags current rotation blieben erhalten und nichts wurde gelöscht. Der Frame läuft weiter, und die Migration wird beim nächsten Start erneut versucht. Bleibt das bestehen, prüfe die Frame-Datenbank im Ordner samsung_frame_director."
     }
   }
 }

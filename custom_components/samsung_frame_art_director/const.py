@@ -74,10 +74,7 @@ DB_FILE = "art_library.db"
 
 # Slideshow constants
 CONF_SLIDESHOW_INTERVAL = "slideshow_interval"
-CONF_SLIDESHOW_SOURCE_PATH = "slideshow_source_dir"  # Legacy, kept for folder path default
 CONF_SLIDESHOW_ENABLED = "slideshow_enabled"
-CONF_SLIDESHOW_SOURCE_TYPE = "slideshow_source_type"
-CONF_SLIDESHOW_FILTER = "slideshow_filter"
 # Preconfigured default so enabling the slideshow is a single tap.
 DEFAULT_SLIDESHOW_INTERVAL = 15
 # Friendly slideshow-interval presets (label -> minutes). The option of
@@ -114,10 +111,6 @@ AI_PROVIDER_ANTHROPIC = "anthropic"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
 DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
-
-SLIDESHOW_SOURCE_FOLDER = "folder"
-SLIDESHOW_SOURCE_TAGS = "Tags"
-SLIDESHOW_SOURCE_LIBRARY = "All Library"
 
 # Filesystem folders (configurable; these are the defaults)
 CONF_INBOX_DIR = "inbox_dir"

@@ -1,7 +1,7 @@
 {
   "domain": "samsung_frame_art_director",
   "name": "Frame Curator",
-  "after_dependencies": ["frontend", "wake_on_lan"],
+  "after_dependencies": ["frontend", "input_text", "wake_on_lan"],
   "codeowners": [
     "@cfoucher",
     "@janstrm"

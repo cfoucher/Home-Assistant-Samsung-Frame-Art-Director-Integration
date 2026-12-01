@@ -17,28 +17,19 @@ from homeassistant.helpers.event import async_call_later
 
 # Qualified: importing the ``library_runtime`` submodule rebinds that name
 # on this package, so the roles helper must not be imported bare.
-from . import roles
+from . import migration, roles
 from .cache import CACHE_DIR
 from .const import (
-    CONF_KIND,
     CONF_LIBRARY_DIR,
-    CONF_MATTE_COLOR,
-    CONF_MATTE_ENABLED,
-    CONF_MATTE_STYLE,
     CONF_RESIZE_MODE,
     CONF_ROLE,
     CONF_SLIDESHOW_ENABLED,
     CONF_SLIDESHOW_INTERVAL,
-    CONF_SLIDESHOW_SOURCE_PATH,
     DEFAULT_LIBRARY_DIR,
-    DEFAULT_MATTE_COLOR,
-    DEFAULT_MATTE_STYLE,
     DEFAULT_RESIZE_MODE,
     DEFAULT_SLIDESHOW_INTERVAL,
     DOMAIN,
-    KIND_FRAME,
     KIND_LIBRARY,
-    MATTE_STYLE_NONE,
     ROLE_CLIENT,
     resolve_matte,
 )
@@ -175,41 +166,8 @@ def _send_magic_packet(mac: str, broadcast_ips: list[str] | None = None) -> None
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Migrate old config entries to the current schema (idempotent)."""
-    if entry.version > 4:
-        # Downgrade not supported.
-        return False
-    if entry.version < 3:
-        _migrate_to_v3(hass, entry)
-    if entry.version == 3:
-        # Every entry before the library existed is a frame. The full split
-        # of library settings out of the frames comes later.
-        hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_KIND: KIND_FRAME}, version=4
-        )
-        _LOGGER.info("Migrated config entry %s to version 4", entry.entry_id)
-    return True
-
-
-def _migrate_to_v3(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    new_options = dict(entry.options or {})
-
-    # Legacy matte on/off switch -> matte style + color.
-    if CONF_MATTE_ENABLED in new_options and CONF_MATTE_STYLE not in new_options:
-        if new_options.get(CONF_MATTE_ENABLED):
-            new_options[CONF_MATTE_STYLE] = DEFAULT_MATTE_STYLE
-            new_options[CONF_MATTE_COLOR] = DEFAULT_MATTE_COLOR
-        else:
-            new_options[CONF_MATTE_STYLE] = MATTE_STYLE_NONE
-    new_options.pop(CONF_MATTE_ENABLED, None)
-
-    # Legacy slideshow_source_dir -> library_dir (only if customised).
-    legacy_dir = new_options.pop(CONF_SLIDESHOW_SOURCE_PATH, None)
-    if legacy_dir and legacy_dir != DEFAULT_LIBRARY_DIR and not new_options.get(CONF_LIBRARY_DIR):
-        new_options[CONF_LIBRARY_DIR] = legacy_dir
-
-    hass.config_entries.async_update_entry(entry, options=new_options, version=3)
-    _LOGGER.info("Migrated config entry %s to version 3", entry.entry_id)
+    """Migrate old config entries to version 4 (see ``migration.py``)."""
+    return await migration.async_migrate_entry(hass, entry)
 
 
 def _enable_verbose_logging() -> None:
@@ -848,10 +806,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry)
         from .library_runtime import async_setup_library
 
         return await async_setup_library(hass, entry)
+    # A frame migrated from version 3 creates the library entry from its
+    # stashed settings; the new entry is set up before this returns.
+    await migration.async_ensure_library(hass, entry)
     if roles.library_runtime(hass) is None:
         # Library setup reloads waiting frames once it is loaded.
         raise ConfigEntryNotReady("library entry not loaded")
     return await _async_setup_frame(hass, entry)
+
+
+async def _async_current_content_id(client) -> str | None:
+    """The content ID on screen, or None when the TV does not say."""
+    try:
+        state = await client.async_get_state()
+    except Exception as err:  # noqa: BLE001 - only a cursor hint
+        _LOGGER.debug("Current artwork unknown: %r", err)
+        return None
+    content_id = state.get("content_id") if isinstance(state, dict) else None
+    return str(content_id) if content_id else None
 
 
 async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
@@ -937,14 +909,13 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     # library folders uploads came from before the frame cache existed.
     library = roles.library_runtime(hass)
     library_config = roles.library_entry(hass)
-    client.set_name_dirs(
-        [
-            str(library.cache.root) if library is not None else str(CACHE_DIR),
-            DEFAULT_LIBRARY_DIR,
-            entry.options.get(CONF_LIBRARY_DIR),
-            library_config.options.get(CONF_LIBRARY_DIR) if library_config else None,
-        ]
-    )
+    name_dirs = [
+        str(library.cache.root) if library is not None else str(CACHE_DIR),
+        DEFAULT_LIBRARY_DIR,
+        entry.options.get(CONF_LIBRARY_DIR),
+        library_config.options.get(CONF_LIBRARY_DIR) if library_config else None,
+    ]
+    client.set_name_dirs(name_dirs)
 
     # Provide DB path for cleanup service (directory may not exist yet)
     try:
@@ -978,6 +949,16 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     if library is None:
         await client.async_disconnect()
         raise ConfigEntryNotReady("library entry not loaded")
+    if entry.data.get(migration.CONF_MIGRATE_FRAME_DATA):
+        # Once, before the playlist loads: the v3 selection becomes the playlist.
+        await migration.async_migrate_frame_data(
+            hass,
+            entry,
+            frame_db=entry_db_path,
+            library_db=library.primary.db_path if library.primary is not None else local_db_path,
+            current_content_id=await _async_current_content_id(client),
+            name_dirs=name_dirs,
+        )
     # Load before registering: the sync must never see an unloaded (empty)
     # playlist, or its needed set would evict this frame's cache window.
     frame = FrameRuntime(hass, entry, client, library, entry_db_path)

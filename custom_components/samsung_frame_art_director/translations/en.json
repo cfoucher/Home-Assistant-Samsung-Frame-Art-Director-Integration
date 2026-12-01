@@ -278,6 +278,26 @@
     "card_resource_manual": {
       "title": "Add the Frame Curator card resource by hand",
       "description": "Frame Curator could not add its dashboard card as a resource, usually because dashboards are in YAML mode. Add this resource as a JavaScript module: {url}. In YAML mode, put it under lovelace: resources: with type: module. Remove any older /local/frameart/frame-art-browser.js resource."
+    },
+    "rule_differs": {
+      "title": "{frame}: the old rule selects different art than the playlist",
+      "description": "The migration kept {frame}'s current selection as its playlist ({playlist_count} images). The rule copied from input_text.frame_art_rule, \"{rule}\", would select {rule_count} images. The rule is stored but not applied, so nothing changes until you decide. Apply it now to make the playlist follow the rule, or ignore this to keep the playlist and set a new rule later.",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Apply the rule now",
+            "description": "Make {frame}'s playlist follow \"{rule}\" ({rule_count} images instead of {playlist_count}). Images that still match keep their place."
+          }
+        },
+        "abort": {
+          "frame_not_loaded": "The frame is not loaded. Try again once it is running.",
+          "rule_not_applied": "The rule was not applied: {error}. The playlist is unchanged."
+        }
+      }
+    },
+    "migration_incomplete": {
+      "title": "{frame}: playlist migration did not finish",
+      "description": "The migration could not confirm {frame}'s playlist ({reason}: expected {expected} images, read back {got}). The current rotation tags were left in place and nothing was deleted. The frame keeps running and the migration is retried at the next start. If this persists, check the frame database in the samsung_frame_director folder."
     }
   }
 }

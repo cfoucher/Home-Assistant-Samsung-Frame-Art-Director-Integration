@@ -384,7 +384,9 @@ async def test_migrate_v3_frame_gets_kind(hass):
     entry.add_to_hass(hass)
     assert await async_migrate_entry(hass, entry)
     assert entry.version == 4
-    assert entry.data == {"host": "h", CONF_KIND: KIND_FRAME}
+    # The library split itself is covered in test_migration_v4.py.
+    assert entry.data[CONF_KIND] == KIND_FRAME
+    assert entry.data["host"] == "h"
     assert entry.options == {"a": 1}
 
 

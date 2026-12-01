@@ -25,7 +25,9 @@ async def test_migrate_v2_to_v3_cleans_legacy_keys(hass):
     assert entry.options["matte_style"] == DEFAULT_MATTE_STYLE
     assert entry.options["matte_color"] == DEFAULT_MATTE_COLOR
     assert "matte_enabled" not in entry.options
-    assert entry.options["library_dir"] == "/media/custom"
+    # The customised folder moves on to the library entry.
+    assert entry.data["pending_library"] == {"library_dir": "/media/custom"}
+    assert "library_dir" not in entry.options
     assert "slideshow_source_dir" not in entry.options
 
 
@@ -38,14 +40,22 @@ async def test_migrate_legacy_matte_disabled(hass):
     assert entry.options["matte_style"] == "none"
 
 
-async def test_migrate_v3_only_marks_the_frame_kind(hass):
+async def test_migrate_v3_marks_a_frame_and_stashes_library_settings(hass):
     entry = MockConfigEntry(
-        domain=DOMAIN, version=3, data={"host": "1.2.3.4"}, options={"matte_style": "none"}
+        domain=DOMAIN,
+        version=3,
+        data={"host": "1.2.3.4"},
+        options={"matte_style": "none", "library_dir": "/media/lib"},
     )
     entry.add_to_hass(hass)
     assert await async_migrate_entry(hass, entry)
     assert entry.version == 4
-    assert entry.data == {"host": "1.2.3.4", "kind": "frame"}
+    assert entry.data == {
+        "host": "1.2.3.4",
+        "kind": "frame",
+        "migrate_frame_data": True,
+        "pending_library": {"library_dir": "/media/lib"},
+    }
     assert entry.options == {"matte_style": "none"}
 
 

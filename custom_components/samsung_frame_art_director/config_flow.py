@@ -255,6 +255,17 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
             data_schema=vol.Schema({**_folder_fields({}), **_ai_fields({})}),
         )
 
+    async def async_step_import(self, import_data: dict[str, Any]):
+        """The primary library from a version 3 frame's settings (no user step)."""
+        await self.async_set_unique_id(LIBRARY_UNIQUE_ID)
+        self._abort_if_unique_id_configured()
+        secret, internal = new_key(INTERNAL_KEY_NAME, internal=True)
+        return self.async_create_entry(
+            title=LIBRARY_TITLE,
+            data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_PRIMARY, CONF_INTERNAL_KEY: secret},
+            options={**import_data, CONF_CLIENT_KEYS: keys_to_options([internal])},
+        )
+
     async def async_step_library_client(self, user_input: dict | None = None):
         """A client: the primary's URL and this box's client key."""
         errors: dict[str, str] = {}
