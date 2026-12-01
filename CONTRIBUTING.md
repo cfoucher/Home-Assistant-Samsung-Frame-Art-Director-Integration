@@ -7,8 +7,9 @@ Thanks for your interest in improving **Samsung Frame Art Director**!
   SQLite data model, the key control flows, and **why** the TV‑API fallback logic
   exists. The Samsung Art Mode API is undocumented and varies by model/firmware,
   so prefer *adding* a guarded path over removing one.
-- This is a config‑entry‑only integration (no YAML). It targets **Home Assistant
-  2024.7+** (the options flow uses collapsible form sections introduced in that release).
+- This is a config-entry-only integration (no YAML). Its runtime minimum is
+  **Home Assistant 2026.11.0** (`hacs.json`). The minimum test harness is still
+  pinned to Home Assistant 2024.7; upgrading it to the runtime floor is a follow-up.
 
 ## Dev setup & checks
 ```bash
@@ -20,8 +21,9 @@ pytest --cov=custom_components.samsung_frame_art_director --cov-fail-under=68
 
 `requirements_test.txt` contains the direct test tools. The generated
 `requirements_test.lock` pins the current stable test stack. The parallel
-`requirements_test_minimum.lock` pins the declared Home Assistant 2024.7 / Python
-3.12 compatibility floor. Regenerate them intentionally with:
+`requirements_test_minimum.lock` pins an older Home Assistant 2024.7 / Python
+3.12 test harness. It is not the runtime floor (2026.11.0 since 2.0.0); raising
+it to match is a follow-up. Regenerate them intentionally with:
 
 ```bash
 uv pip compile --python-version 3.14.2 requirements_test.txt -o requirements_test.lock

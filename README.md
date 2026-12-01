@@ -215,7 +215,7 @@ The share API accepts only these keys, as `Authorization: Bearer <key>`. Home As
 
 ## Exposing the share API behind a reverse proxy
 
-Clients outside your network reach the primary through a reverse proxy over HTTPS. Expose **only** the share API prefix, `/api/samsung_frame_art_director/share/`, and nothing else of Home Assistant. A sample nginx server block (replace the host name, certificate paths and the primary's LAN address):
+Clients outside your network reach the primary through a reverse proxy over HTTPS. Expose **only** the share API prefix, `/api/samsung_frame_art_director/share/`, and nothing else of Home Assistant. A sample nginx server block (replace the host name, certificate paths and the primary's LAN address, shown here as the documentation address `192.0.2.10`):
 
 ```nginx
 # In the http {} context: one request bucket per client IP.
@@ -233,7 +233,7 @@ server {
         limit_except GET HEAD { deny all; }
         limit_req zone=frameart burst=40 nodelay;
 
-        proxy_pass http://192.168.1.10:8123;
+        proxy_pass http://192.0.2.10:8123/api/samsung_frame_art_director/share/;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -247,13 +247,17 @@ server {
 }
 ```
 
+Keep the URI part in `proxy_pass`. With it, nginx forwards the normalised path
+with the location prefix replaced by that URI, so a request using `..` or
+encoded segments cannot reach any Home Assistant route outside the share API.
+
 Home Assistant rejects proxied requests unless it trusts the proxy. Add an `http:` block to the primary's `configuration.yaml` with the proxy's LAN address, then restart Home Assistant:
 
 ```yaml
 http:
   use_x_forwarded_for: true
   trusted_proxies:
-    - 192.168.1.20   # the reverse proxy
+    - 192.0.2.20   # the reverse proxy
 ```
 
 Check from outside your network: a request without a key, or with a revoked key, fails; any other path on that host returns 404.

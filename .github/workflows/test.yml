@@ -43,7 +43,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: minimum HA 2024.7
+          - name: pinned test harness (HA 2024.7; runtime floor 2026.11.0)
             python-version: "3.12"
             requirements: requirements_test_minimum.lock
           - name: current HA 2026.8
