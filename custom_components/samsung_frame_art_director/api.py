@@ -492,31 +492,9 @@ class SamsungFrameClient:
             return
             
         def _init_db():
-            def _ensure_local_art_schema(conn) -> None:
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS local_art (
-                        file_path TEXT PRIMARY KEY,
-                        tags TEXT,
-                        description TEXT,
-                        processed_at TIMESTAMP,
-                        width INTEGER,
-                        height INTEGER,
-                        file_size INTEGER
-                    )
-                """)
-                local_cols = [
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(local_art)")
-                ]
-                if "is_favorite" not in local_cols:
-                    _LOGGER.info(
-                        "DB Sync: adding 'is_favorite' column to local_art"
-                    )
-                    conn.execute(
-                        "ALTER TABLE local_art "
-                        "ADD COLUMN is_favorite INTEGER DEFAULT 0"
-                    )
-                library_db.ensure_revision_schema(conn)
+            # One initialiser for the shared tables; the library primary
+            # calls the same function.
+            _ensure_local_art_schema = library_db.ensure_library_schema
 
             try:
                 os.makedirs(os.path.dirname(self._db_path), exist_ok=True)

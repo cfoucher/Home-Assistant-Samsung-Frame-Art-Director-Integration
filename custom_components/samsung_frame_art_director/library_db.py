@@ -10,6 +10,7 @@ tracked too. ``changes_since`` turns that into a change set for replicas.
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import sqlite3
 from dataclasses import dataclass, field
@@ -80,6 +81,43 @@ class ChangeSet:
 
 def _columns(conn: sqlite3.Connection) -> list[str]:
     return [row[1] for row in conn.execute("PRAGMA table_info(local_art)")]
+
+
+def ensure_library_schema(conn: sqlite3.Connection) -> None:
+    """Create or migrate the shared library tables. Idempotent.
+
+    ``local_art`` with every column, plus revision tracking. Frames (through
+    the client's DB init) and the library primary both call this. The caller
+    owns the transaction.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS local_art (
+            file_path TEXT PRIMARY KEY,
+            tags TEXT,
+            description TEXT,
+            processed_at TIMESTAMP,
+            width INTEGER,
+            height INTEGER,
+            file_size INTEGER
+        )
+        """
+    )
+    if "is_favorite" not in _columns(conn):
+        _LOGGER.info("DB Sync: adding 'is_favorite' column to local_art")
+        conn.execute("ALTER TABLE local_art ADD COLUMN is_favorite INTEGER DEFAULT 0")
+    ensure_revision_schema(conn)
+
+
+def prepare_library_database(path: str) -> None:
+    """Blocking: create or migrate the library DB file at ``path``."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            ensure_library_schema(conn)
+    finally:
+        conn.close()
 
 
 def ensure_revision_schema(conn: sqlite3.Connection) -> None:

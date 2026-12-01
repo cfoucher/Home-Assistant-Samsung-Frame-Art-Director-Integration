@@ -11,13 +11,14 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.start import async_at_started
 
@@ -46,6 +47,7 @@ from .const import (
     ROLE_PRIMARY,
 )
 from .database import sqlite_connection
+from .library_db import prepare_library_database
 from .replica import REPLICA_FILE, ensure_replica_schema
 from .roles import LIBRARY_RUNTIME_KEY, frame_entries
 from .share_api import SHARE_CONTEXT_KEY, ShareContext
@@ -194,6 +196,12 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         library_dir, inbox_dir, thumbs_dir, export_dir = primary_paths(options)
         await hass.async_add_executor_job(_make_dirs, [library_dir, inbox_dir])
         db_path = hass.config.path(DB_DIR, DB_FILE)
+        # The authoritative DB must exist before the share API is published:
+        # a primary with no frames of its own would otherwise answer 503.
+        try:
+            await hass.async_add_executor_job(prepare_library_database, db_path)
+        except sqlite3.Error as err:
+            raise ConfigEntryNotReady(f"Library database initialization failed: {err}") from err
         primary = PrimaryState(
             db_path=db_path,
             library_dir=library_dir,

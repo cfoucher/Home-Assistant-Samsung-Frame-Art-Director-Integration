@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -62,9 +64,14 @@ def cache_root(tmp_path):
 
 
 @pytest.fixture
-async def http(hass):
+async def http(hass, tmp_path):
     assert await async_setup_component(hass, "http", {})
     hass.config.api = None
+    # The default testing config dir is shared by every test run; databases
+    # left there by other tests would hide what library setup creates.
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    hass.config.config_dir = str(config_dir)
     return hass
 
 
@@ -158,6 +165,38 @@ async def test_primary_setup_and_unload(http, hass, tmp_path, cache_root, aiocli
     await hass.async_block_till_done()
     assert get_share_context(hass) is None
     assert library_runtime(hass) is None
+
+
+async def test_primary_without_frames_creates_db_and_serves(
+    http, hass, tmp_path, cache_root, aioclient_mock, hass_client_no_auth
+):
+    """A primary with no TVs of its own still serves its (empty) library."""
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    db_path = hass.config.path("samsung_frame_director", "art_library.db")
+    assert not os.path.exists(db_path)
+    entry, secret, _ = _primary(tmp_path)
+    entry.add_to_hass(hass)
+    assert frame_entries(hass) == []
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(local_art)")}
+    assert {"local_art", "library_meta", "local_art_deleted"} <= tables
+    assert {"file_path", "tags", "is_favorite", "name", "sha256", "revision"} <= columns
+
+    client = await hass_client_no_auth()
+    resp = await client.get(SHARE, headers={"Authorization": f"Bearer {secret}"})
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["full"] is True
+    assert body["rows"] == []
+    assert body["deleted"] == []
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
 
 async def test_key_change_updates_share_context_without_reload(
