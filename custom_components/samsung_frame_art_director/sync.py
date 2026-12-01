@@ -1,0 +1,369 @@
+"""Keep this box's replica and frame cache in step with the library source.
+
+``LibrarySync`` runs on every box. The source is the primary's share API:
+over the internet on a client, over loopback on the primary. One run:
+
+1. fetch the changes since the replica's (epoch, revision) and apply them;
+2. tell every frame when the replica changed, so playlists recompute;
+3. compute the needed set from every frame's cache window;
+4. download needed files that are not cached, in priority order;
+5. evict cached images outside the needed set.
+
+Failure rules:
+
+* Any error in step 1 (``SourceError`` for 401, 5xx, timeout; a malformed
+  change set) ends the run there: the replica, the frames and the cache are
+  untouched and ``last_error`` is set.
+* An error fetching one file in step 4 is recorded in ``last_error`` and the
+  other files are still fetched. Eviction still runs, because it only ever
+  removes names outside the needed set; a file that failed to download is
+  not on disk, so nothing needed is lost.
+* With no frames at all the needed set is unknowable (frames not set up
+  yet), so nothing is evicted.
+
+``RevisionWatcher`` runs on the primary: it notices tag changes made by any
+writer (including tools outside Home Assistant) by polling ``max_revision``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Protocol
+from urllib.parse import quote
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
+
+from .cache import FrameCache
+from .const import DOMAIN
+from .database import sqlite_connection
+from .library_db import max_revision
+from .playlist import Playlist
+from .replica import (
+    ApplyResult,
+    apply_changes,
+    ensure_replica_schema,
+    replica_state,
+)
+from .share_client import ShareClient, SourceError
+from .windows import WindowConfig, needed_set
+
+_LOGGER = logging.getLogger(__name__)
+
+SIGNAL_SYNC_STATUS = f"{DOMAIN}_sync_status"
+DEFAULT_SYNC_INTERVAL = timedelta(minutes=15)
+DEFAULT_WATCH_INTERVAL = timedelta(seconds=60)
+_PART_SUFFIX = ".part"
+
+
+@dataclass
+class SyncStatus:
+    """Outcome of the last sync run, for the status sensor."""
+
+    last_run: datetime | None
+    items: int
+    cached_bytes: int
+    pending: int
+    last_error: str | None
+
+
+class FrameSyncView(Protocol):
+    """What the sync needs from one frame."""
+
+    def playlist(self) -> Playlist: ...
+
+    def windows(self) -> WindowConfig: ...
+
+    async def on_library_changed(self, result: ApplyResult) -> None: ...
+
+
+# -- blocking helpers (executor) --------------------------------------------
+
+
+def _read_state(path: str) -> tuple[str | None, int | None]:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with sqlite_connection(path) as conn:
+        ensure_replica_schema(conn)
+        return replica_state(conn)
+
+
+def _apply(path: str, change: dict) -> ApplyResult:
+    with sqlite_connection(path) as conn:
+        ensure_replica_schema(conn)
+        return apply_changes(conn, change)
+
+
+def _file_info(path: str, names: list[str]) -> dict[str, tuple[int | None, str | None]]:
+    if not names:
+        return {}
+    with sqlite_connection(path) as conn:
+        info: dict[str, tuple[int | None, str | None]] = {}
+        # Chunk to stay under SQLite's host-parameter limit.
+        for start in range(0, len(names), 500):
+            chunk = names[start : start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            for name, size, sha256 in conn.execute(
+                f"SELECT name, file_size, sha256 FROM replica WHERE name IN ({marks})",
+                chunk,
+            ):
+                info[name] = (size, sha256)
+        return info
+
+
+def _item_count(path: str) -> int:
+    with sqlite_connection(path) as conn:
+        ensure_replica_schema(conn)
+        return conn.execute("SELECT COUNT(*) FROM replica").fetchone()[0]
+
+
+def _cached_bytes(cache: FrameCache) -> int:
+    total = 0
+    try:
+        with os.scandir(cache.root) as entries:
+            for entry in entries:
+                if entry.name.endswith(_PART_SUFFIX):
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+    except FileNotFoundError:
+        return 0
+    return total
+
+
+def _missing(cache: FrameCache, names: list[str]) -> list[str]:
+    missing = []
+    for name in names:
+        try:
+            present = cache.has(name)
+        except ValueError:
+            present = False
+        if not present:
+            missing.append(name)
+    return missing
+
+
+# -- the sync ----------------------------------------------------------------
+
+
+class LibrarySync:
+    """Run the library sync for one box; one run at a time."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        replica_path: str,
+        client: ShareClient,
+        cache: FrameCache,
+        frames: Callable[[], list[FrameSyncView]],
+    ) -> None:
+        self.hass = hass
+        self._replica = replica_path
+        self._client = client
+        self._cache = cache
+        self._frames = frames
+        self._lock = asyncio.Lock()
+        self._queued = False
+        # The ETag is only valid for the replica state it was served with.
+        self._etag: str | None = None
+        self._etag_state: tuple[str | None, int | None] | None = None
+        self._status = SyncStatus(None, 0, 0, 0, None)
+
+    @property
+    def status(self) -> SyncStatus:
+        return self._status
+
+    async def _job(self, func, *args):
+        return await self.hass.async_add_executor_job(func, *args)
+
+    async def run(self) -> SyncStatus:
+        """Run one sync now (after any run in progress) and return its status."""
+        async with self._lock:
+            return await self._run_locked()
+
+    @callback
+    def request_run(self) -> None:
+        """Ask for a run; requests made while one waits are coalesced."""
+        if self._queued:
+            return
+        self._queued = True
+        self.hass.async_create_background_task(
+            self._run_requested(), f"{DOMAIN} library sync"
+        )
+
+    async def _run_requested(self) -> None:
+        async with self._lock:
+            # From here on a new request queues a follow-up run.
+            self._queued = False
+            await self._run_locked()
+
+    @callback
+    def async_start(
+        self, interval: timedelta = DEFAULT_SYNC_INTERVAL
+    ) -> Callable[[], None]:
+        """Run once now and then every ``interval``; return the unsubscribe."""
+
+        @callback
+        def _tick(_now: datetime) -> None:
+            self.request_run()
+
+        unsub = async_track_time_interval(
+            self.hass, _tick, interval, name=f"{DOMAIN} library sync"
+        )
+        self.request_run()
+        return unsub
+
+    async def _run_locked(self) -> SyncStatus:
+        try:
+            status = await self._run_steps()
+        except Exception as err:  # noqa: BLE001 - a run must always report
+            _LOGGER.exception("Library sync failed")
+            status = await self._summary([], f"sync failed: {type(err).__name__}")
+        self._status = status
+        async_dispatcher_send(self.hass, SIGNAL_SYNC_STATUS, status)
+        return status
+
+    async def _run_steps(self) -> SyncStatus:
+        # Step 1: changes since the replica state.
+        state = await self._job(_read_state, self._replica)
+        etag = self._etag if self._etag_state == state else None
+        epoch, revision = state
+        try:
+            change = await self._client.fetch_changes(revision, epoch, etag)
+            result = None
+            if change is not None:
+                new_etag = change.pop("etag", None)
+                result = await self._job(_apply, self._replica, change)
+                self._etag = new_etag
+                self._etag_state = (change["epoch"], change["revision"])
+        except (SourceError, ValueError, KeyError, TypeError) as err:
+            _LOGGER.warning("Library sync: source not applied: %s", err)
+            return await self._summary(self._needed(), str(err))
+
+        # Step 2: tell the frames.
+        if result is not None and (result.added or result.updated or result.removed):
+            for frame in self._frames():
+                try:
+                    await frame.on_library_changed(result)
+                except Exception:  # noqa: BLE001 - one frame must not stop the sync
+                    _LOGGER.exception("Library sync: a frame failed to apply changes")
+
+        # Step 3: needed set, after the frames recomputed their playlists.
+        frames = self._frames()
+        needed = self._needed(frames)
+
+        # Step 4: fetch missing files in priority order.
+        last_error = None
+        missing = await self._job(_missing, self._cache, needed)
+        info = await self._job(_file_info, self._replica, missing)
+        for name in missing:
+            if name not in info:
+                continue  # not in the library (yet); nothing to fetch
+            size, sha256 = info[name]
+            try:
+                await self._cache.fetch(self._client, name, size, sha256)
+            except (SourceError, OSError, ValueError) as err:
+                _LOGGER.warning("Library sync: cannot fetch %s: %s", name, err)
+                last_error = str(err)
+
+        # Step 5: evict everything outside the needed set.
+        if frames:
+            await self._job(self._cache.evict, needed)
+        return await self._summary(needed, last_error)
+
+    def _needed(self, frames: list[FrameSyncView] | None = None) -> list[str]:
+        if frames is None:
+            frames = self._frames()
+        return needed_set([(frame.playlist(), frame.windows()) for frame in frames])
+
+    async def _summary(self, needed: list[str], last_error: str | None) -> SyncStatus:
+        items = await self._job(_item_count, self._replica)
+        cached = await self._job(_cached_bytes, self._cache)
+        pending = len(await self._job(_missing, self._cache, needed))
+        return SyncStatus(
+            last_run=dt_util.utcnow(),
+            items=items,
+            cached_bytes=cached,
+            pending=pending,
+            last_error=last_error,
+        )
+
+
+# -- the primary's revision watcher -----------------------------------------
+
+
+def _read_max_revision(path: str) -> int | None:
+    uri = f"file:{quote(os.path.abspath(path))}?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            return max_revision(conn)
+    except (sqlite3.Error, TypeError, ValueError) as err:
+        _LOGGER.debug("Revision watcher: cannot read %s: %s", path, err)
+        return None
+
+
+class RevisionWatcher:
+    """Call ``on_change`` when the library's max revision moves."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        db_path: str,
+        on_change: Callable[[], None],
+        interval: timedelta = DEFAULT_WATCH_INTERVAL,
+    ) -> None:
+        self.hass = hass
+        self._path = db_path
+        self._on_change = on_change
+        self._interval = interval
+        self._last: int | None = None
+        self._polling = False
+
+    @callback
+    def async_start(self) -> Callable[[], None]:
+        """Read the baseline now and poll every interval; return the unsubscribe."""
+        stopped = False
+
+        @callback
+        def _tick(_now: datetime | None = None) -> None:
+            if stopped or self._polling:
+                return
+            self._polling = True
+            self.hass.async_create_background_task(
+                self._poll(lambda: not stopped), f"{DOMAIN} revision watcher"
+            )
+
+        cancel = async_track_time_interval(
+            self.hass, _tick, self._interval, name=f"{DOMAIN} revision watcher"
+        )
+        _tick()
+
+        @callback
+        def _unsub() -> None:
+            nonlocal stopped
+            stopped = True
+            cancel()
+
+        return _unsub
+
+    async def _poll(self, active: Callable[[], bool]) -> None:
+        try:
+            value = await self.hass.async_add_executor_job(
+                _read_max_revision, self._path
+            )
+        finally:
+            self._polling = False
+        if value is None:
+            return
+        changed = self._last is not None and value != self._last
+        self._last = value
+        if changed and active():
+            self._on_change()
