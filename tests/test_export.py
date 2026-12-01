@@ -377,6 +377,167 @@ async def _advance(hass, freezer, seconds: float) -> None:
     await hass.async_block_till_done()
 
 
+async def test_restore_holds_curator_lock(hass, tmp_path):
+    """replace_live waits for the curator lock; a check-only run does not."""
+    import asyncio
+
+    from custom_components.samsung_frame_art_director.curator import _curator_lock
+
+    db, export_dir, _library_dir = _install_primary(hass, tmp_path)
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    await hass.async_add_executor_job(write_export, str(db), export_dir, NOW)
+    _delete_rows(db, 1)
+
+    lock = _curator_lock(hass)
+    await lock.acquire()
+    try:
+        check = await hass.services.async_call(
+            DOMAIN, "library_restore", {}, blocking=True, return_response=True
+        )
+        assert check["rows"] == 3
+        task = asyncio.ensure_future(
+            hass.services.async_call(
+                DOMAIN, "library_restore", {"replace_live": True},
+                blocking=True, return_response=True,
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+        assert not task.done()
+        assert len(_rows(db)) == 2
+    finally:
+        lock.release()
+    result = await asyncio.wait_for(task, 10)
+    assert result["rows"] == 3
+    assert len(_rows(db)) == 3
+
+
+async def test_purge_requires_confirm_and_exports_first(hass, tmp_path):
+    """On the primary, purge needs confirm_bulk_delete and a successful export first."""
+    import os
+
+    from custom_components.samsung_frame_art_director.const import ROLE_PRIMARY
+    from custom_components.samsung_frame_art_director.runtime import (
+        SamsungFrameRuntimeData,
+    )
+
+    db, export_dir, _library_dir = _install_primary(hass, tmp_path, count=100)
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    MockConfigEntry(
+        domain=DOMAIN, data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_PRIMARY}
+    ).add_to_hass(hass)
+    frame = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local"})
+    frame.add_to_hass(hass)
+    client = MagicMock()
+    client.async_purge_database = AsyncMock()
+    frame.runtime_data = SamsungFrameRuntimeData(client=client)
+    latest = export_dir / "library.json"
+
+    # No confirmation: refused with the bulk-delete repair; nothing exported or deleted.
+    with pytest.raises(ServiceValidationError, match="confirm_bulk_delete"):
+        await hass.services.async_call(DOMAIN, "purge_database", {}, blocking=True)
+    client.async_purge_database.assert_not_awaited()
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, "bulk_delete_blocked")
+    assert issue is not None and issue.translation_key == "bulk_delete_blocked_purge"
+    assert not latest.exists()
+
+    # Confirmed, but the export is refused (the library already shrank): nothing deleted.
+    await hass.async_add_executor_job(write_export, str(db), export_dir, NOW)
+    _delete_rows(db, 21)
+    with pytest.raises(ServiceValidationError, match="Nothing was deleted"):
+        await hass.services.async_call(
+            DOMAIN, "purge_database", {"confirm_bulk_delete": True}, blocking=True
+        )
+    client.async_purge_database.assert_not_awaited()
+    assert len(_load(latest)["rows"]) == 100
+
+    # Confirmed with a healthy library: the export is written before the purge.
+    await hass.services.async_call(
+        DOMAIN, "export_now", {"accept_export_shrink": True}, blocking=True, return_response=True
+    )
+    os.utime(latest, (1_000_000, 1_000_000))
+    seen = []
+    client.async_purge_database.side_effect = lambda: seen.append(latest.stat().st_mtime)
+    await hass.services.async_call(
+        DOMAIN, "purge_database", {"confirm_bulk_delete": True}, blocking=True
+    )
+    client.async_purge_database.assert_awaited_once_with()
+    assert seen and seen[0] > 1_000_000
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "bulk_delete_blocked") is None
+
+
+async def test_fresh_primary_exports_baseline(hass, tmp_path, freezer):
+    """At start, a missing or day-old library.json is exported soon; a fresh one is not."""
+    import os
+    import time
+
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=3)
+    export_dir = tmp_path / ".export"
+    latest = export_dir / "library.json"
+    primary = SimpleNamespace(db_path=str(db), export_dir=str(export_dir))
+
+    scheduler = ExportScheduler(hass, primary)
+    stop = scheduler.async_start()
+    await hass.async_block_till_done()
+    await _advance(hass, freezer, 31)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    stop()
+    assert len(_load(latest)["rows"]) == 3
+
+    # Fresh: no export at start.
+    fresh = latest.stat().st_mtime
+    with patch(
+        "custom_components.samsung_frame_art_director.export.write_export"
+    ) as write:
+        stop = ExportScheduler(hass, primary).async_start()
+        await hass.async_block_till_done()
+        await _advance(hass, freezer, 31)
+        stop()
+        assert write.call_count == 0
+
+        # Older than a day: exported again.
+        old = time.time() - 25 * 3600
+        os.utime(latest, (old, old))
+        stop = ExportScheduler(hass, primary).async_start()
+        await hass.async_block_till_done()
+        await _advance(hass, freezer, 31)
+        stop()
+        assert write.call_count == 1
+    assert fresh
+
+
+async def test_unreadable_export_refused(hass, tmp_path):
+    """An existing library.json that cannot be parsed is never overwritten silently."""
+    from custom_components.samsung_frame_art_director.export import ExportUnreadable
+
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=3)
+    export_dir = tmp_path / ".export"
+    export_dir.mkdir()
+    latest = export_dir / "library.json"
+    latest.write_bytes(b'{"format": 1, "rows": [trunc')
+
+    with pytest.raises(ExportUnreadable) as caught:
+        write_export(str(db), export_dir, NOW)
+    assert latest.read_bytes() == b'{"format": 1, "rows": [trunc'
+    assert len(_load(caught.value.side_path)["rows"]) == 3
+    assert not (export_dir / "library-20261201.json").exists()
+
+    scheduler = ExportScheduler(hass, SimpleNamespace(db_path=str(db), export_dir=str(export_dir)))
+    assert await scheduler.async_export() is None
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, "export_unreadable")
+    assert issue is not None and not issue.is_fixable
+    assert latest.read_bytes() == b'{"format": 1, "rows": [trunc'
+
+    # A deliberate export_now (accept_export_shrink) replaces it and clears the repair.
+    assert await scheduler.async_export(accept_shrink=True) == latest
+    assert len(_load(latest)["rows"]) == 3
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "export_unreadable") is None
+
+
 async def test_export_scheduler_debounces_and_runs_daily(hass, tmp_path, freezer):
     freezer.move_to(dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0))
     primary = SimpleNamespace(db_path=str(tmp_path / "db"), export_dir=str(tmp_path / "x"))

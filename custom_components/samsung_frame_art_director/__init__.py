@@ -13,6 +13,7 @@ from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 
 # Qualified: importing the ``library_runtime`` submodule rebinds that name
@@ -52,6 +53,9 @@ from .targets import async_resolve_action_targets, entry_entity_id
 
 # This integration is configured via the UI only (config entries), not YAML.
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+# The bulk_delete_blocked repair, worded for a refused Purge Database.
+ISSUE_PURGE_BLOCKED = "bulk_delete_blocked_purge"
 
 
 async def async_setup(hass: HomeAssistant, config) -> bool:
@@ -499,6 +503,10 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         if library is not None and library.data.get(CONF_ROLE) == ROLE_CLIENT:
             raise ServiceValidationError("Only available on the library primary")
         targets = await async_resolve_action_targets(hass, call)
+        if call.service == "purge_database" and library is not None:
+            # The empty table replicates to every box: confirm, and keep a
+            # fresh export to restore from before deleting anything.
+            await _async_guard_purge(call)
         for target in targets:
             client = target.runtime.client
             if call.service == "process_inbox":
@@ -564,6 +572,35 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                     title="Art Director",
                 )
 
+    async def _async_guard_purge(call: ServiceCall) -> None:
+        """Refuse a purge without confirmation, or when the export fails."""
+        from .curator import ISSUE_BULK_DELETE_BLOCKED
+        from .export import ExportScheduler
+
+        if not call.data.get("confirm_bulk_delete", False):
+            ir.async_create_issue(
+                hass,
+                DOMAIN,
+                ISSUE_BULK_DELETE_BLOCKED,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_PURGE_BLOCKED,
+            )
+            raise ServiceValidationError(
+                "Purge Database empties the library on every box. Nothing was "
+                "deleted; run it again with confirm_bulk_delete enabled"
+            )
+        primary = _require_primary()
+        exporter = getattr(primary, "exporter", None)
+        if not isinstance(exporter, ExportScheduler):
+            exporter = ExportScheduler(hass, primary)
+        if await exporter.async_export() is None:
+            raise ServiceValidationError(
+                "The library export before the purge failed or was refused (see "
+                "Repairs). Nothing was deleted"
+            )
+        ir.async_delete_issue(hass, DOMAIN, ISSUE_BULK_DELETE_BLOCKED)
+
     hass.services.async_register(DOMAIN, "process_inbox", async_service_handler)
     hass.services.async_register(DOMAIN, "sync_library", async_service_handler)
     hass.services.async_register(DOMAIN, "tag_untagged", async_service_handler)
@@ -625,7 +662,8 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         if target_path in (live, replica):
             raise ServiceValidationError("The restore target must not be a live database")
         replace_live = bool(call.data.get("replace_live", False))
-        try:
+
+        async def _restore():
             return await hass.async_add_executor_job(
                 restore_export,
                 source_path,
@@ -633,6 +671,16 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                 primary.library_dir,
                 live if replace_live else None,
             )
+
+        try:
+            if not replace_live:
+                return await _restore()
+            # Under the curator lock: a concurrent Sync Library would delete
+            # restored rows whose files it had already found missing.
+            from .curator import _curator_lock
+
+            async with _curator_lock(hass):
+                return await _restore()
         except ValueError as err:
             # ExportFormatError and json.JSONDecodeError.
             raise ServiceValidationError(f"Cannot restore from {source}: {err}") from err

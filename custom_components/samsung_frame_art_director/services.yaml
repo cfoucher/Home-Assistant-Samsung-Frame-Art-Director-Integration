@@ -329,10 +329,17 @@ export_now:
 
 purge_database:
   name: "Purge Database"
-  description: "Primary only. Wipes the library table (tags and descriptions) and the selected Frame's upload records. Does NOT delete image files from the library folder. The empty library reaches every box until Sync Library re-registers the images; restoring from the export keeps the tags."
+  description: "Primary only. Wipes the library table (tags and descriptions) and the selected Frame's upload records. Does NOT delete image files from the library folder. The empty library reaches every box until Sync Library re-registers the images; restoring from the export keeps the tags. Requires confirm_bulk_delete, and first writes the library export; if that export fails or is refused, nothing is deleted."
   target:
     entity:
       domain: media_player
+  fields:
+    confirm_bulk_delete:
+      name: "Confirm bulk delete"
+      description: "Required on the library primary: the empty library reaches every box. Without it nothing is deleted and a repair issue explains why."
+      default: false
+      selector:
+        boolean:
 
 delete_art:
   name: "Delete Art"

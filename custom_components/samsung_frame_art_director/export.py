@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime
@@ -46,6 +47,9 @@ PRE_RESTORE_SUFFIX = ".pre-restore"
 SAMPLE_DIFF_MAX = 20
 ISSUE_EXPORT_FAILED = "export_failed"
 ISSUE_EXPORT_SHRANK = "export_shrank"
+ISSUE_EXPORT_UNREADABLE = "export_unreadable"
+# At start, export soon when library.json is missing or older than this.
+EXPORT_STALE_AFTER_S = 24 * 3600
 
 _DATED = re.compile(r"^library-\d{8}\.json$")
 _SUSPECT = re.compile(r"^library-suspect-\d{14}\.json$")
@@ -72,6 +76,17 @@ class ExportShrunk(Exception):
         self.rows = rows
         self.previous_tagged = previous_tagged
         self.tagged = tagged
+        self.side_path = side_path
+
+
+class ExportUnreadable(Exception):
+    """The current ``library.json`` cannot be read; the export went to a side file."""
+
+    def __init__(self, error: str, side_path: Path) -> None:
+        super().__init__(
+            f"the current {EXPORT_FILE} cannot be read ({error}); wrote {side_path.name}"
+        )
+        self.error = error
         self.side_path = side_path
 
 
@@ -112,6 +127,26 @@ def _existing_counts(path: Path) -> tuple[int, int] | None:
     return _counts(rows)
 
 
+def _baseline_counts(path: Path) -> tuple[int, int] | None:
+    """Counts in the current ``library.json``; None only when there is none.
+
+    A file that exists but cannot be read or parsed raises
+    ``_BaselineUnreadable``: it may be the only good copy, so it is never
+    treated as "no baseline" and overwritten.
+    """
+    try:
+        rows = read_export(path)["rows"]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as err:
+        raise _BaselineUnreadable(str(err)) from err
+    return _counts(rows)
+
+
+class _BaselineUnreadable(Exception):
+    """``library.json`` exists but cannot be read."""
+
+
 def _shrank(before: int, after: int) -> bool:
     """True when the drop needs confirmation: the sync_library delete thresholds."""
     drop = before - after
@@ -136,8 +171,10 @@ def write_export(
     the rows or the tagged rows dropped past the delete-guard thresholds
     against the current ``library.json``, the new state goes to a
     ``library-suspect-*.json`` side file instead and ``ExportShrunk`` is
-    raised, unless ``accept_shrink``. A dated copy is never replaced by one
-    with fewer rows.
+    raised, unless ``accept_shrink``. Likewise, a ``library.json`` that exists
+    but cannot be read is not overwritten: ``ExportUnreadable`` (side file),
+    unless ``accept_shrink``. A dated copy is never replaced by one with
+    fewer rows.
     """
     export_dir = Path(export_dir)
     snapshot = _snapshot(db_path)
@@ -153,7 +190,15 @@ def write_export(
     latest = export_dir / EXPORT_FILE
     rows, tagged = _counts(snapshot["rows"])
 
-    previous = _existing_counts(latest)
+    try:
+        previous = _baseline_counts(latest)
+    except _BaselineUnreadable as err:
+        if not accept_shrink:
+            side = export_dir / now.strftime("library-suspect-%Y%m%d%H%M%S.json")
+            _write_atomic(side, payload)
+            _prune(export_dir, _SUSPECT)
+            raise ExportUnreadable(str(err), side) from err
+        previous = None
     if previous is not None and not accept_shrink and (
         _shrank(previous[0], rows) or _shrank(previous[1], tagged)
     ):
@@ -318,6 +363,18 @@ def restore_export(
     return result
 
 
+def _export_stale(latest: Path, now: float) -> bool:
+    """Blocking: True when ``latest`` is missing or older than a day."""
+    try:
+        return now - latest.stat().st_mtime > EXPORT_STALE_AFTER_S
+    except FileNotFoundError:
+        return True
+    except OSError as err:
+        # Mount trouble: the export attempt reports it as a repair.
+        _LOGGER.debug("Library export: cannot stat %s: %s", latest, err)
+        return True
+
+
 class ExportScheduler:
     """Write the export 30 s after the last library change, and nightly."""
 
@@ -336,16 +393,29 @@ class ExportScheduler:
         cancel_daily = async_track_time_change(
             self.hass, self._async_fire, hour=hour, minute=minute, second=0
         )
+        # A fresh primary (or one whose export stopped) gets a baseline soon,
+        # not at the next 03:30.
+        baseline = self.hass.async_create_task(
+            self._async_request_if_stale(), f"{DOMAIN} export baseline check"
+        )
 
         @callback
         def _stop() -> None:
             self._stopped = True
             cancel_daily()
+            baseline.cancel()
             if self._pending is not None:
                 self._pending()
                 self._pending = None
 
         return _stop
+
+    async def _async_request_if_stale(self) -> None:
+        latest = Path(self._primary.export_dir) / EXPORT_FILE
+        stale = await self.hass.async_add_executor_job(_export_stale, latest, time.time())
+        if stale:
+            _LOGGER.debug("Library export: %s missing or stale; exporting soon", latest)
+            self.async_request()
 
     @callback
     def async_request(self) -> None:
@@ -398,6 +468,23 @@ class ExportScheduler:
                     },
                 )
                 return None
+            except ExportUnreadable as err:
+                _LOGGER.error("Library export refused: %s", err)
+                ir.async_delete_issue(self.hass, DOMAIN, ISSUE_EXPORT_FAILED)
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    ISSUE_EXPORT_UNREADABLE,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key=ISSUE_EXPORT_UNREADABLE,
+                    translation_placeholders={
+                        "latest": str(Path(primary.export_dir) / EXPORT_FILE),
+                        "error": err.error,
+                        "path": str(err.side_path),
+                    },
+                )
+                return None
             except (OSError, sqlite3.Error) as err:
                 _LOGGER.error("Library export to %s failed: %s", primary.export_dir, err)
                 ir.async_create_issue(
@@ -412,5 +499,6 @@ class ExportScheduler:
                 return None
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_EXPORT_FAILED)
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_EXPORT_SHRANK)
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_EXPORT_UNREADABLE)
             _LOGGER.debug("Library export written to %s", path)
             return path
