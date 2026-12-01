@@ -221,6 +221,20 @@ async def test_tick_does_not_resign_urls(hass, ws, frame, sign_spy):
     assert [i["thumb"] for i in third["items"]] == [i["thumb"] for i in first["items"]]
 
 
+async def test_signature_reuse_wall_clock(hass, ws, frame, sign_spy):
+    """Reuse is timed by the wall clock: a suspend (monotonic stalls) still expires."""
+    clock = {"wall": 1_000_000.0}
+    fake_time = MagicMock()
+    fake_time.time = lambda: clock["wall"]
+    fake_time.monotonic = lambda: 5.0  # stalls, as across a host suspend
+    with patch.object(index_module, "time", fake_time):
+        await _index(ws, frame.entry.entry_id, 1)
+        signed = sign_spy.call_count
+        clock["wall"] += 13 * 3600
+        await _index(ws, frame.entry.entry_id, 2)
+    assert sign_spy.call_count == signed + 2 * len(ROWS)
+
+
 async def test_new_name_signed_once(hass, ws, frame, library, sign_spy):
     await _index(ws, frame.entry.entry_id, 1)
     signed = sign_spy.call_count

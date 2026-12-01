@@ -321,7 +321,9 @@ class CardIndex:
         self, refresh_token_id: str | None, names: list[str]
     ) -> dict[str, tuple[str, str]]:
         """The token's signed URLs, signing only the names it has not been given."""
-        now = time.monotonic()
+        # Wall clock, not monotonic: monotonic stalls across a host suspend,
+        # which would keep reusing URLs past their signed expiry.
+        now = time.time()
         signed = self._signed.get(refresh_token_id)
         if signed is None or now - signed.signed_at >= _SIGNED_REUSE_SECONDS:
             self._signed.pop(refresh_token_id, None)
