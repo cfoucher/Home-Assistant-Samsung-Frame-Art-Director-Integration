@@ -72,7 +72,14 @@ async def test_local_import_then_tag_preserves_favorites_and_existing_tags(hass,
     analyzer.analyze_image.assert_awaited_once()
     with api._get_db() as conn:
         after = dict(conn.execute("SELECT * FROM local_art").fetchone())
-    assert after == {**before, "tags": "nature", "description": "Trees"}
+    # Tagging is a library change, so the revision trigger bumps it.
+    assert after["revision"] > before["revision"]
+    assert after == {
+        **before,
+        "tags": "nature",
+        "description": "Trees",
+        "revision": after["revision"],
+    }
     assert not await api.async_tag_local_art(path, "replacement", "changed")
 
 

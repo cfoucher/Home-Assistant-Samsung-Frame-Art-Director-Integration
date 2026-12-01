@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from . import library_db
 from .const import DOMAIN
 from .database import sqlite_connection
 from .file_access import (
@@ -515,6 +516,7 @@ class SamsungFrameClient:
                         "ALTER TABLE local_art "
                         "ADD COLUMN is_favorite INTEGER DEFAULT 0"
                     )
+                library_db.ensure_revision_schema(conn)
 
             try:
                 os.makedirs(os.path.dirname(self._db_path), exist_ok=True)

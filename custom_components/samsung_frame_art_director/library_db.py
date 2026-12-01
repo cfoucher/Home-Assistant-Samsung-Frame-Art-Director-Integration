@@ -1,0 +1,292 @@
+"""Authoritative library revisions for the shared ``local_art`` table.
+
+SQLite triggers stamp every insert, update and delete of ``local_art`` with a
+monotonically increasing ``revision`` taken from ``library_meta``. Deletes
+leave a tombstone in ``local_art_deleted``. Because the bookkeeping lives in
+the database, writers outside the integration (plain ``sqlite3`` scripts) are
+tracked too. ``changes_since`` turns that into a change set for replicas.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import sqlite3
+from dataclasses import dataclass, field
+
+_LOGGER = logging.getLogger(__name__)
+
+ROW_FIELDS = (
+    "name",
+    "tags",
+    "description",
+    "processed_at",
+    "width",
+    "height",
+    "file_size",
+    "sha256",
+    "revision",
+)
+
+# Columns whose change is a library change. ``revision`` and ``name`` are
+# deliberately absent so the trigger's own write cannot re-fire it, and
+# ``is_favorite`` is no longer part of the shared library.
+_TRACKED_COLUMNS = (
+    "tags, description, processed_at, width, height, file_size, sha256, file_path"
+)
+
+_NEXT = (
+    "(SELECT CAST(value AS INTEGER) FROM library_meta "
+    "WHERE key = 'next_revision')"
+)
+_BUMP = (
+    "UPDATE library_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
+    "WHERE key = 'next_revision';"
+)
+
+
+def _basename_sql(expr: str) -> str:
+    """SQL for the part of ``expr`` after its last '/'."""
+    return f"substr({expr}, length(rtrim({expr}, replace({expr}, '/', ''))) + 1)"
+
+
+def _free_name_sql(path_expr: str, rowid_expr: str) -> str:
+    """SQL yielding the basename, or NULL if another row already owns it."""
+    base = _basename_sql(path_expr)
+    return (
+        f"CASE WHEN NOT EXISTS (SELECT 1 FROM local_art "
+        f"WHERE name = {base} AND rowid != {rowid_expr}) THEN {base} END"
+    )
+
+
+def _basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+@dataclass
+class ChangeSet:
+    """Library rows changed since a revision, or the whole library."""
+
+    epoch: str
+    revision: int
+    rows: list[dict] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+    full: bool = False
+
+
+def _columns(conn: sqlite3.Connection) -> list[str]:
+    return [row[1] for row in conn.execute("PRAGMA table_info(local_art)")]
+
+
+def ensure_revision_schema(conn: sqlite3.Connection) -> None:
+    """Add revision tracking to ``local_art``. Idempotent.
+
+    The caller owns the transaction (commit happens in the caller).
+    """
+    # Triggers must never re-fire themselves; this is SQLite's default.
+    conn.execute("PRAGMA recursive_triggers = OFF")
+
+    cols = _columns(conn)
+    for column, decl in (
+        ("sha256", "TEXT"),
+        ("revision", "INTEGER"),
+        ("name", "TEXT"),
+    ):
+        if column not in cols:
+            _LOGGER.info("DB Sync: adding '%s' column to local_art", column)
+            conn.execute(f"ALTER TABLE local_art ADD COLUMN {column} {decl}")
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS local_art_deleted ("
+        "name TEXT PRIMARY KEY, revision INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS library_meta ("
+        "key TEXT PRIMARY KEY, value TEXT)"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO library_meta (key, value) "
+        "VALUES ('next_revision', '1')"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO library_meta (key, value) VALUES ('epoch', ?)",
+        (secrets.token_hex(16),),
+    )
+
+    _backfill(conn)
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS local_art_name ON local_art(name)"
+    )
+    _create_triggers(conn)
+
+
+def _backfill(conn: sqlite3.Connection) -> None:
+    """Give existing rows a name and a revision in one migration step.
+
+    Only rows that were never migrated (``revision IS NULL``) are named, so a
+    duplicate left nameless is warned about once, not on every schema check.
+    """
+    taken = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM local_art WHERE name IS NOT NULL"
+        )
+    }
+    for rowid, file_path in conn.execute(
+        "SELECT rowid, file_path FROM local_art "
+        "WHERE name IS NULL AND revision IS NULL AND file_path IS NOT NULL "
+        "ORDER BY rowid"
+    ).fetchall():
+        name = _basename(file_path)
+        if not name:
+            continue
+        if name in taken:
+            _LOGGER.warning(
+                "DB Sync: local_art name '%s' already used; leaving %s "
+                "without a name",
+                name,
+                file_path,
+            )
+            continue
+        taken.add(name)
+        conn.execute(
+            "UPDATE local_art SET name = ? WHERE rowid = ?", (name, rowid)
+        )
+
+    missing = [
+        row[0]
+        for row in conn.execute(
+            "SELECT rowid FROM local_art WHERE revision IS NULL ORDER BY rowid"
+        )
+    ]
+    if not missing:
+        return
+    next_revision = int(
+        conn.execute(
+            "SELECT value FROM library_meta WHERE key = 'next_revision'"
+        ).fetchone()[0]
+    )
+    for rowid in missing:
+        conn.execute(
+            "UPDATE local_art SET revision = ? WHERE rowid = ?",
+            (next_revision, rowid),
+        )
+        next_revision += 1
+    conn.execute(
+        "UPDATE library_meta SET value = ? WHERE key = 'next_revision'",
+        (str(next_revision),),
+    )
+
+
+def _create_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS local_art_rev_ins
+        AFTER INSERT ON local_art
+        BEGIN
+            UPDATE local_art
+               SET name = COALESCE(
+                       NEW.name, {_free_name_sql("NEW.file_path", "NEW.rowid")}
+                   ),
+                   revision = {_NEXT}
+             WHERE rowid = NEW.rowid;
+            DELETE FROM local_art_deleted
+             WHERE name = (SELECT name FROM local_art WHERE rowid = NEW.rowid);
+            {_BUMP}
+        END
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS local_art_rev_upd
+        AFTER UPDATE OF {_TRACKED_COLUMNS} ON local_art
+        BEGIN
+            INSERT OR REPLACE INTO local_art_deleted (name, revision)
+            SELECT OLD.name, {_NEXT}
+             WHERE OLD.name IS NOT NULL
+               AND NEW.file_path IS NOT OLD.file_path
+               AND OLD.name IS NOT {_basename_sql("NEW.file_path")};
+            UPDATE local_art
+               SET name = CASE
+                       WHEN NEW.file_path IS OLD.file_path THEN NEW.name
+                       WHEN OLD.name IS {_basename_sql("NEW.file_path")}
+                           THEN OLD.name
+                       ELSE {_free_name_sql("NEW.file_path", "NEW.rowid")}
+                   END,
+                   revision = {_NEXT}
+             WHERE rowid = NEW.rowid;
+            DELETE FROM local_art_deleted
+             WHERE name = (SELECT name FROM local_art WHERE rowid = NEW.rowid);
+            {_BUMP}
+        END
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS local_art_rev_del
+        AFTER DELETE ON local_art
+        BEGIN
+            INSERT OR REPLACE INTO local_art_deleted (name, revision)
+            SELECT OLD.name, {_NEXT} WHERE OLD.name IS NOT NULL;
+            {_BUMP}
+        END
+        """
+    )
+
+
+def current_epoch(conn: sqlite3.Connection) -> str:
+    """Return the library epoch; a new epoch invalidates replica revisions."""
+    row = conn.execute(
+        "SELECT value FROM library_meta WHERE key = 'epoch'"
+    ).fetchone()
+    return row[0]
+
+
+def max_revision(conn: sqlite3.Connection) -> int:
+    """Return the newest revision assigned to a row or a tombstone (0 if none)."""
+    row = conn.execute(
+        "SELECT value FROM library_meta WHERE key = 'next_revision'"
+    ).fetchone()
+    return int(row[0]) - 1
+
+
+def rotate_epoch(conn: sqlite3.Connection) -> str:
+    """Start a new epoch (after a restore) so every replica resyncs fully."""
+    epoch = secrets.token_hex(16)
+    conn.execute(
+        "INSERT OR REPLACE INTO library_meta (key, value) VALUES ('epoch', ?)",
+        (epoch,),
+    )
+    return epoch
+
+
+def changes_since(
+    conn: sqlite3.Connection, since: int | None, epoch: str | None
+) -> ChangeSet:
+    """Return what changed after ``since``, or everything when that is unsafe."""
+    current = current_epoch(conn)
+    revision = max_revision(conn)
+    full = since is None or epoch != current or since > revision
+    select = (
+        f"SELECT {', '.join(ROW_FIELDS)} FROM local_art WHERE name IS NOT NULL"
+    )
+    if full:
+        cursor = conn.execute(f"{select} ORDER BY revision, name")
+        deleted: list[str] = []
+    else:
+        cursor = conn.execute(
+            f"{select} AND revision > ? ORDER BY revision, name", (since,)
+        )
+        deleted = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM local_art_deleted WHERE revision > ? "
+                "ORDER BY revision, name",
+                (since,),
+            )
+        ]
+    rows = [dict(zip(ROW_FIELDS, row, strict=True)) for row in cursor]
+    return ChangeSet(
+        epoch=current, revision=revision, rows=rows, deleted=deleted, full=full
+    )
