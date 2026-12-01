@@ -2,9 +2,9 @@
 //
 // Each card is pinned to one frame (`frame: media_player.<frame>`; optional
 // when exactly one frame is loaded). It reads the integration's index over
-// the websocket (`samsung_frame_art_director/index`), writes the rotation rule
-// to the frame's rule entity, and calls the integration's services for
-// favourites and Show now.
+// the websocket (`samsung_frame_art_director/index`), sets the rotation rule
+// with the `set_rule` action (its response carries the error or the count),
+// and calls the integration's services for favourites and Show now.
 //
 // The frame's own entities are found through the entity registry: the
 // display registry (`hass.entities`) lists this integration's entities, and
@@ -649,8 +649,8 @@ class FrameArtBrowser extends HTMLElement {
     return `<div class="ruleline"><span class="rl-label">Current Rotation Tags:</span> <b>${this._esc(this._ruleText())}</b>${tail}</div>`;
   }
 
-  // Writes the rule to the frame's rule entity; the playlist follows it at
-  // once. Without a resolved rule entity, the set_rule action does the same.
+  // Sets the pinned frame's rule through set_rule; its response drives the
+  // notices (error text, or the new playlist length).
   async _applyBuilder() {
     this._applyError = "";
     this._applyOk = "";
@@ -678,20 +678,16 @@ class FrameArtBrowser extends HTMLElement {
     this._lastWrittenRule = rule;
     let error = null;
     let count = null;
-    const ruleEntity = this._entities.rotation_rule;
     try {
-      if (ruleEntity) {
-        await this._hass.callService(
-          "text", "set_value", { value: rule }, { entity_id: ruleEntity }, false);
-      } else {
-        const result = await this._hass.callService(
-          DOMAIN, "set_rule", { rule }, { entity_id: this._frameEntity() }, false, true);
-        const response = result && result.response ? result.response : null;
-        if (response && response.error) error = String(response.error);
-        else if (response && Number.isFinite(response.count)) count = response.count;
-      }
+      // set_rule answers {error, count}; the rule entity follows through the
+      // frame listener. Writing the entity instead would add a persistent
+      // notification on every rejected rule.
+      const result = await this._hass.callService(
+        DOMAIN, "set_rule", { rule }, { entity_id: this._frameEntity() }, false, true);
+      const response = result && result.response ? result.response : null;
+      if (response && response.error) error = String(response.error);
+      else if (response && Number.isFinite(response.count)) count = response.count;
     } catch (err) {
-      // The rule entity raises the same text set_rule would return.
       error = this._errorText(err);
     }
     if (error) {
@@ -704,7 +700,6 @@ class FrameArtBrowser extends HTMLElement {
     this._builder = false;
     this._builderLoaded = false;
     await this._load();
-    if (count === null && !this._error && this._index) count = this._playlist().length;
     this._applying = false;
     this._applyOk = count === null ? "Rotation rule applied" : `Applied: ${count} artworks in the rotation`;
     this._flasher(this._applyOk, 4000);

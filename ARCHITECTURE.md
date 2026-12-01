@@ -600,8 +600,8 @@ the **WebSocket commands** `samsung_frame_art_director/frames` and
 `samsung_frame_art_director/index` (`index.py`); each card is pinned to one
 frame with `frame: media_player.<frame>`. It finds the frame's entities through
 the entity registry (`config/entity_registry/get_entries` gives their unique
-IDs, `<entry_id>_<suffix>`) and writes the rule to the frame's rotation rule
-entity. The gallery is also exposed via the `..._art_library` sensor's `items`
+IDs, `<entry_id>_<suffix>`) and sets the rule with the `set_rule` action, whose
+response (`error`, `count`) drives its notices. The gallery is also exposed via the `..._art_library` sensor's `items`
 attribute for template/auto-entities use. Thumbnail and image requests require
 Home Assistant authentication; the index, gallery and Media Source results
 carry signed paths so browser image requests work without exposing an

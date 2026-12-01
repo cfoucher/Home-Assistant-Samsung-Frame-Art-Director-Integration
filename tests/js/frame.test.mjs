@@ -144,16 +144,19 @@ test("entity ids fall back to the media player's device", async () => {
   assert.equal(card._entities.next, a.ids.next);
 });
 
-test("apply writes rule entity and shows success", async () => {
+test("apply calls set_rule and shows success", async () => {
   let applied = false;
   const before = makeIndex("entryA");
+  // The reloaded playlist differs from the response count: the notice must
+  // use the response, not the reload.
   const after = makeIndex("entryA", {
-    frame: { rule: "summer, favorites", playlist: ["a.jpg", "c.jpg"] },
+    frame: { rule: "summer, favorites", playlist: ["a.jpg", "c.jpg", "b.jpg"] },
   });
-  const { hass, a } = oneFrameHass({
-    service({ domain }) {
-      if (domain === "text") applied = true;
-      return { context: {} };
+  const { hass } = oneFrameHass({
+    service({ service }) {
+      if (service !== "set_rule") return { context: {} };
+      applied = true;
+      return { context: {}, response: { error: null, count: 2 } };
     },
     indexes: { entryA: () => JSON.parse(JSON.stringify(applied ? after : before)) },
   });
@@ -169,24 +172,24 @@ test("apply writes rule entity and shows success", async () => {
   await card._applyBuilder();
   await flush();
 
-  const writes = serviceCalls(hass, "text", "set_value");
-  assert.deepEqual(writes.map((c) => [c.data, c.target]), [
-    [{ value: "summer, favorites" }, { entity_id: a.ids.rotation_rule }],
+  const calls = serviceCalls(hass, DOMAIN, "set_rule");
+  assert.deepEqual(calls.map((c) => [c.data, c.target, c.returnResponse]), [
+    [{ rule: "summer, favorites" }, { entity_id: FRAME_A.media_player }, true],
   ]);
+  assert.equal(serviceCalls(hass, "text").length, 0, "the rule entity is not written directly");
   assert.equal(serviceCalls(hass, "input_text").length, 0);
   assert.equal(hass.calls.services.filter((c) => c.service === "apply_selection").length, 0);
   assert.ok(card._lightbox, "the popup stays open");
   const html = card.shadowRoot.innerHTML;
   assert.match(html, /class="ok"[^>]*>Applied: 2 artworks in the rotation</);
   assert.doesNotMatch(html, /class="warn" style/);
-  assert.match(html, /Current Rotation <span class="c">2<\/span>/);
 });
 
 test("apply error keeps popup with red notice", async () => {
   const { hass } = oneFrameHass({
-    service({ domain }) {
-      if (domain === "text") {
-        throw { code: "home_assistant_error", message: "No artwork matches the rule." };
+    service({ service }) {
+      if (service === "set_rule") {
+        return { context: {}, response: { error: "No artwork matches the rule.", count: 0 } };
       }
       return { context: {} };
     },
@@ -199,24 +202,21 @@ test("apply error keeps popup with red notice", async () => {
   await card._applyBuilder();
   await flush();
 
+  assert.equal(serviceCalls(hass, DOMAIN, "set_rule").length, 1);
+  assert.equal(serviceCalls(hass, "text").length, 0);
   assert.ok(card._lightbox, "the popup stays open");
   assert.equal(card._applyOk, "");
   assert.match(card.shadowRoot.innerHTML, /class="warn" style="margin:6px 0">No artwork matches the rule\.</);
   assert.equal(card._applying, false);
 });
 
-test("apply without a resolved rule entity uses set_rule and its response", async () => {
+test("apply shows a rejected set_rule call in red", async () => {
   const { hass } = oneFrameHass({
     service({ service }) {
-      if (service === "set_rule") return { context: {}, response: { error: "Group 1 is bad.", count: 0 } };
+      if (service === "set_rule") throw { code: "service_validation_error", message: "The Samsung Frame playlist is not ready" };
       return { context: {} };
     },
   });
-  hass.entities = {};
-  hass.callWS = ((orig) => async (msg) => {
-    if (msg.type === "config/entity_registry/list_for_display") return { entity_categories: {}, entities: [] };
-    return orig(msg);
-  })(hass.callWS.bind(hass));
   const { card } = await mountCard(hass);
   card._openLightbox(card._index.items[0]);
   card._groups = [{ inc: new Set(["summer"]), exc: new Set(), fav: false, favExc: false }];
@@ -224,12 +224,8 @@ test("apply without a resolved rule entity uses set_rule and its response", asyn
 
   await card._applyBuilder();
 
-  const calls = serviceCalls(hass, DOMAIN, "set_rule");
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].data, { rule: "summer" });
-  assert.deepEqual(calls[0].target, { entity_id: FRAME_A.media_player });
-  assert.equal(calls[0].returnResponse, true);
-  assert.match(card.shadowRoot.innerHTML, /class="warn" style="margin:6px 0">Group 1 is bad\.</);
+  assert.ok(card._lightbox);
+  assert.match(card.shadowRoot.innerHTML, /class="warn" style="margin:6px 0">The Samsung Frame playlist is not ready</);
 });
 
 test("favorite and send use name", async () => {
