@@ -57,7 +57,17 @@ async def test_domain_setup_registers_shared_interfaces(hass):
 
     assert await async_setup(hass, {})
 
-    hass.http.register_view.assert_called_once()
+    registered = {
+        type(call.args[0]).__name__
+        for call in hass.http.register_view.call_args_list
+    }
+    assert registered == {
+        "SamsungFrameThumbnailView",
+        "ShareLibraryView",
+        "ShareImageView",
+        "ShareThumbView",
+    }
+    assert hass.http.register_view.call_count == 4
     for action in (
         "set_artmode",
         "upload_art",

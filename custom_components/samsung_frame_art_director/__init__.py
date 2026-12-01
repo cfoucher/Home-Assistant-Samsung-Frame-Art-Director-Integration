@@ -65,9 +65,11 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 async def async_setup(hass: HomeAssistant, config) -> bool:
     """Set up domain-wide interfaces shared by every Frame entry."""
+    from .share_api import register_share_views
     from .views import SamsungFrameThumbnailView
 
     hass.http.register_view(SamsungFrameThumbnailView(hass))
+    register_share_views(hass)
     _register_domain_actions(hass)
     _register_domain_websocket(hass)
     return True
