@@ -110,6 +110,7 @@ class FrameArtBrowser extends HTMLElement {
     this._lastWrittenRule = null;
     this._watched = {};       // watched entity key -> last state signature
     this._settingsSig = null; // ⚙ panel state signature at the last render
+    this._settingsStale = false; // a re-render waits for the edited control
     this._drag = null;        // { name } while a playlist tile is dragged
   }
 
@@ -786,7 +787,7 @@ class FrameArtBrowser extends HTMLElement {
 
   _settingsSignature() {
     const states = this._hass ? this._hass.states : {};
-    return [...SETTINGS.map(([key]) => key), "trim_tv"].map((key) => {
+    return [...SETTINGS.map(([key]) => key), "previous", "next", "shuffle", "trim_tv"].map((key) => {
       const id = this._entities[key];
       const state = id ? states[id] : null;
       if (!state) return `${key}:${id || ""}:-`;
@@ -795,10 +796,38 @@ class FrameArtBrowser extends HTMLElement {
     }).join("|");
   }
 
-  // Values follow hass: a state change re-renders the open panel.
+  // Values follow hass: a state change re-renders the open panel, except
+  // while the user is editing one of its controls (a re-render would replace
+  // the control under them); that control's change or blur catches up.
   _followSettings() {
     if (!this._builder || this._configError) return;
-    if (this._settingsSignature() !== this._settingsSig) this._render();
+    if (this._settingsSignature() === this._settingsSig) return;
+    if (this._editingSetting()) {
+      this._settingsStale = true;
+      return;
+    }
+    this._settingsStale = false;
+    this._render();
+  }
+
+  _editingSetting() {
+    const active = this.shadowRoot ? this.shadowRoot.activeElement : null;
+    return !!(active && active.dataset && active.dataset.set);
+  }
+
+  // After a settings control's change or blur: apply a deferred re-render.
+  _settingsEditDone(event) {
+    const field = event && event.target;
+    if (!field || !field.dataset || !field.dataset.set || !this._settingsStale) return;
+    if (event.type === "focusout") {
+      // Focus moving to another settings control: still editing.
+      const next = event.relatedTarget;
+      if (next && next.dataset && next.dataset.set) return;
+    }
+    this._settingsStale = false;
+    if (this._builder && !this._configError && this._settingsSignature() !== this._settingsSig) {
+      this._render();
+    }
   }
 
   _settingsHtml() {
@@ -1279,7 +1308,11 @@ class FrameArtBrowser extends HTMLElement {
         });
       });
       const root = this.shadowRoot;
-      root.addEventListener("change", (event) => this._onChange(event));
+      root.addEventListener("change", (event) => {
+        this._onChange(event);
+        this._settingsEditDone(event);
+      });
+      root.addEventListener("focusout", (event) => this._settingsEditDone(event));
       root.addEventListener("dragstart", (event) => this._onDragStart(event));
       root.addEventListener("dragover", (event) => this._onDragOver(event));
       root.addEventListener("drop", (event) => this._onDrop(event));

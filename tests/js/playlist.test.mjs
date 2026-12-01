@@ -253,6 +253,44 @@ test("settings panel binds to resolved entities", async () => {
   assert.match(html, /<input type="checkbox" data-set="slideshow_enabled" >/);
 });
 
+test("settings do not re-render while editing", async () => {
+  const { hass, a } = oneFrameHass();
+  hass.states[a.ids.tv_window] = { state: "20", attributes: { min: 1, max: 200, step: 1 } };
+  hass.states[a.ids.ha_window] = { state: "50", attributes: { min: 0, max: 500, step: 1 } };
+  const { card } = await mountCard(hass);
+  click(card, "builder");
+  assert.match(card.shadowRoot.innerHTML, /data-set="tv_window"[^>]*value="20"/);
+
+  // The user is typing in tv_window when hass changes ha_window.
+  const editing = { dataset: { set: "tv_window" }, type: "number", value: "3" };
+  card.shadowRoot.activeElement = editing;
+  hass.states = { ...hass.states, [a.ids.ha_window]: { state: "70", attributes: { min: 0, max: 500, step: 1 } } };
+  card.hass = hass;
+  assert.match(card.shadowRoot.innerHTML, /data-set="ha_window"[^>]*value="50"/, "no re-render while editing");
+
+  // Focus moving to another settings control keeps waiting.
+  card._settingsEditDone({ type: "focusout", target: editing, relatedTarget: { dataset: { set: "ha_window" } } });
+  assert.match(card.shadowRoot.innerHTML, /data-set="ha_window"[^>]*value="50"/);
+
+  // The edit's change catches up.
+  card._onChange({ type: "change", target: editing });
+  card._settingsEditDone({ type: "change", target: editing });
+  assert.match(card.shadowRoot.innerHTML, /data-set="ha_window"[^>]*value="70"/);
+
+  // Leaving the control (blur) also catches up.
+  card.shadowRoot.activeElement = editing;
+  hass.states = { ...hass.states, [a.ids.ha_window]: { state: "80", attributes: { min: 0, max: 500, step: 1 } } };
+  card.hass = hass;
+  assert.match(card.shadowRoot.innerHTML, /data-set="ha_window"[^>]*value="70"/);
+  card.shadowRoot.activeElement = null;
+  card._settingsEditDone({ type: "focusout", target: editing, relatedTarget: null });
+  assert.match(card.shadowRoot.innerHTML, /data-set="ha_window"[^>]*value="80"/);
+
+  // Not editing: live as before. The playlist buttons are part of the signature.
+  const sig = card._settingsSignature();
+  for (const key of ["previous", "next", "shuffle", "trim_tv"]) assert.match(sig, new RegExp(`(^|\\|)${key}:`));
+});
+
 test("not_found re-resolves the frame", async () => {
   const moved = { ...FRAME_A, entry_id: "entryA2" };
   const { hass } = oneFrameHass({ indexes: { entryA2: makeIndex("entryA2") } });
