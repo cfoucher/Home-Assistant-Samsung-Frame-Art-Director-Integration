@@ -9,6 +9,8 @@ message or a log line.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 from urllib.parse import quote
@@ -109,6 +111,38 @@ class ShareClient:
             raise SourceError("library source returned a non-object change set")
         body["etag"] = response_etag
         return body
+
+    @asynccontextmanager
+    async def stream(
+        self, kind: Literal["image", "thumb"], name: str
+    ) -> AsyncIterator[aiohttp.ClientResponse]:
+        """Open ``kind/name`` and yield the 200 response for the caller to read.
+
+        Opening errors become ``SourceError`` (with the status for a refused
+        request). Errors raised while the caller reads the body or writes it
+        elsewhere propagate unchanged. The response is released on exit.
+        """
+        timeout = _TIMEOUTS.get(kind)
+        if timeout is None:
+            raise ValueError(f"unknown download kind: {kind!r}")
+        url = f"{self._base}/{kind}/{quote(name, safe='')}"
+        try:
+            resp = await self._session.get(
+                url, headers=self._headers(), timeout=timeout, ssl=self._verify_ssl
+            )
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise SourceError(
+                f"library source unreachable ({type(err).__name__})"
+            ) from err
+        try:
+            if resp.status != 200:
+                raise SourceError(
+                    f"library source returned HTTP {resp.status} for {kind}",
+                    resp.status,
+                )
+            yield resp
+        finally:
+            resp.release()
 
     async def download(
         self,

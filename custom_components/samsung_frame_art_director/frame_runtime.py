@@ -608,8 +608,12 @@ class FrameRuntime:
     async def toggle_favorite(self, name: str) -> bool:
         """Flip a favourite; a rule using ``favorites`` follows at once."""
         state = await self._db(frame_store.toggle_favorite, name)
+        applied = False
         if self._rule.strip():
-            await self._apply_rule(self._rule, store=False)
+            applied = await self._apply_rule(self._rule, store=False) is None
+        if not applied:
+            # No playlist change announced it; the card index still follows.
+            self._notify()
         return state
 
     async def shuffle(self) -> None:

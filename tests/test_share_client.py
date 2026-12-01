@@ -117,6 +117,37 @@ async def test_download_over_max_bytes_raises(hass, aioclient_mock, tmp_path):
         await _client(hass).download("image", "a.jpg", tmp_path / "p", max_bytes=10)
 
 
+async def test_stream_yields_the_open_response(hass, aioclient_mock):
+    aioclient_mock.get(
+        f"{PREFIX}/image/a%20b.jpg", content=b"abc", headers={"Content-Type": "image/jpeg"}
+    )
+
+    async with _client(hass).stream("image", "a b.jpg") as resp:
+        body = b"".join([chunk async for chunk in resp.content.iter_chunked(2)])
+        assert resp.headers["Content-Type"] == "image/jpeg"
+
+    assert body == b"abc"
+    _method, _url, _data, headers = aioclient_mock.mock_calls[0]
+    assert headers["Authorization"] == f"Bearer {KEY}"
+
+
+async def test_stream_errors_raise_source_error(hass, aioclient_mock):
+    aioclient_mock.get(f"{PREFIX}/image/gone.jpg", status=404)
+    aioclient_mock.get(f"{PREFIX}/image/down.jpg", exc=aiohttp.ClientConnectionError())
+
+    with pytest.raises(SourceError) as info:
+        async with _client(hass).stream("image", "gone.jpg"):
+            pass
+    assert info.value.status == 404
+    with pytest.raises(SourceError) as info:
+        async with _client(hass).stream("image", "down.jpg"):
+            pass
+    assert info.value.status is None
+    with pytest.raises(ValueError):
+        async with _client(hass).stream("library", "a.jpg"):  # type: ignore[arg-type]
+            pass
+
+
 async def test_download_rejects_unknown_kind(hass, aioclient_mock, tmp_path):
     with pytest.raises(ValueError):
         await _client(hass).download("library", "a.jpg", tmp_path / "p")  # type: ignore[arg-type]

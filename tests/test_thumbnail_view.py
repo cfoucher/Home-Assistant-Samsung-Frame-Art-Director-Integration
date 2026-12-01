@@ -10,7 +10,6 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.samsung_frame_art_director.api import SamsungFrameClient
 from custom_components.samsung_frame_art_director.const import DOMAIN
 from custom_components.samsung_frame_art_director.media_source import (
-    ArtLibraryMediaSource,
     signed_thumbnail_url,
 )
 from custom_components.samsung_frame_art_director.runtime import (
@@ -111,18 +110,17 @@ async def test_signed_thumbnail_uses_an_opaque_library_identifier(
     entry.add_to_hass(hass)
     entry.runtime_data = SamsungFrameRuntimeData(client=frame_client)
 
-    source = ArtLibraryMediaSource(hass)
-    library = await source.async_browse_media(type("Item", (), {"identifier": None})())
-    item = library.children[0]
+    media_id = (await frame_client.async_get_library_data())["items"][0]["id"]
+    thumbnail = signed_thumbnail_url(hass, entry.entry_id, media_id)
 
-    assert str(image_path) not in item.identifier
-    assert "/" not in item.identifier
-    assert str(image_path).replace("\\", "/") not in item.thumbnail
-    assert "authSig=" in item.thumbnail
+    assert str(image_path) not in media_id
+    assert "/" not in media_id
+    assert str(image_path).replace("\\", "/") not in thumbnail
+    assert "authSig=" in thumbnail
 
     hass.http.register_view(SamsungFrameThumbnailView(hass))
     client = await hass_client_no_auth()
-    response = await client.get(item.thumbnail)
+    response = await client.get(thumbnail)
 
     assert response.status == 200
     assert response.content_type == content_type
@@ -183,8 +181,4 @@ async def test_library_hides_a_tracked_symlink_that_escapes_allowed_roots(
     entry.add_to_hass(hass)
     entry.runtime_data = SamsungFrameRuntimeData(client=frame_client)
 
-    library = await ArtLibraryMediaSource(hass).async_browse_media(
-        type("Item", (), {"identifier": None})()
-    )
-
-    assert library.children == []
+    assert (await frame_client.async_get_library_data())["items"] == []

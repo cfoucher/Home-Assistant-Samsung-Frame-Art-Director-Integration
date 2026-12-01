@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
@@ -15,13 +17,13 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from . import frame_store, replica, roles
 from . import playlist as pl
-from . import replica, roles
 from .compat import create_entry_coordinator
 from .const import DOMAIN, KIND_LIBRARY, LIBRARY_UNIQUE_ID
 from .database import sqlite_connection
 from .frame_runtime import FrameRuntime
-from .media_source import signed_thumbnail_url
+from .index import signed_local_url
 from .runtime import SamsungFrameConfigEntry, frame_device_info
 from .sync import SIGNAL_SYNC_STATUS, SyncStatus
 from .targets import entry_entity_id
@@ -30,12 +32,27 @@ _LOGGER = logging.getLogger(__name__)
 
 LIBRARY_DEVICE_NAME = "Frame Curator library"
 _PAGE_SIZE = 25
+# The page refreshes every 15 seconds; its links need not outlive a few pages.
+_GALLERY_SIGN_EXPIRY = timedelta(minutes=5)
 
 
-def _replica_count(path: str) -> int:
-    with sqlite_connection(path) as conn:
-        replica.ensure_replica_schema(conn)
-        return replica.count(conn)
+def _gallery_rows(
+    replica_path: str | None, frame_db_path: str | None
+) -> tuple[list[dict], set[str]]:
+    """Blocking: every replica row (by name) and the frame's favourites."""
+    rows: list[dict] = []
+    if replica_path is not None:
+        with sqlite_connection(replica_path) as conn:
+            replica.ensure_replica_schema(conn)
+            rows = replica.all_rows(conn)
+    favourites: set[str] = set()
+    if frame_db_path is not None:
+        with sqlite_connection(frame_db_path) as conn:
+            try:
+                favourites = frame_store.favorites(conn)
+            except sqlite3.OperationalError:
+                favourites = set()
+    return rows, favourites
 
 
 async def async_setup_entry(
@@ -48,19 +65,16 @@ async def async_setup_entry(
         async_add_entities([LibrarySyncSensor(entry, entry.runtime_data)])
         return
 
-    client = entry.runtime_data.client
+    frame = entry.runtime_data.frame
 
     async def _fetch_library():
         library = roles.library_runtime(hass)
-        total = (
-            await hass.async_add_executor_job(_replica_count, library.replica_path)
-            if library is not None
-            else 0
+        rows, favourites = await hass.async_add_executor_job(
+            _gallery_rows,
+            library.replica_path if library is not None else None,
+            frame.db_path if frame is not None else None,
         )
-        # The paged gallery view still lists this frame's own art rows until
-        # the card reads the integration index.
-        data = await client.async_get_library_data()
-        all_items = data.get("items", [])
+        total = len(rows)
 
         page_entity_id = entry_entity_id(hass, entry, "number", "gallery_page")
         page_entity = hass.states.get(page_entity_id) if page_entity_id else None
@@ -72,26 +86,33 @@ async def async_setup_entry(
         # Paginate to keep the live dashboard payload bounded. Rich tags and
         # signed thumbnail URLs can still exceed Recorder's 16 KB history
         # limit, so the entity excludes these attributes from history.
-        listed = len(all_items)
+        listed = total
         total_pages = max(1, (listed + _PAGE_SIZE - 1) // _PAGE_SIZE)
         current_page = max(1, min(total_pages, current_page))
         start = (current_page - 1) * _PAGE_SIZE
+        # The shape the TV-library gallery had; ids are library names now.
         page_items = [
             {
-                "id": item.get("id"),
-                "is_favorite": bool(item.get("is_favorite")),
-                "category": item.get("category", "Gallery"),
-                "tags": item.get("tags"),
-                "name": item.get("name"),
-                "thumbnail": signed_thumbnail_url(hass, entry.entry_id, item["id"]),
+                "id": row["name"],
+                "is_favorite": row["name"] in favourites,
+                "category": "Gallery",
+                "tags": row["tags"],
+                "name": row["name"],
+                "thumbnail": signed_local_url(
+                    hass,
+                    "thumb",
+                    row["name"],
+                    _GALLERY_SIGN_EXPIRY,
+                    use_content_user=True,
+                ),
             }
-            for item in all_items[start : start + _PAGE_SIZE]
+            for row in rows[start : start + _PAGE_SIZE]
         ]
 
         tag_counts: dict[str, int] = {}
-        for item in all_items:
-            if item.get("is_favorite"):
-                for tag in (item.get("tags") or "").split(","):
+        for row in rows:
+            if row["name"] in favourites:
+                for tag in (row["tags"] or "").split(","):
                     if tag := tag.strip().lower():
                         tag_counts[tag] = tag_counts.get(tag, 0) + 1
         top_tags = [
@@ -118,7 +139,6 @@ async def async_setup_entry(
     await coordinator.async_refresh()
 
     entities: list[SensorEntity] = [SamsungFrameLibrarySensor(coordinator, entry)]
-    frame = entry.runtime_data.frame
     if frame is not None:
         entities.append(FramePlaylistSensor(entry, frame))
     async_add_entities(entities, True)

@@ -66,8 +66,10 @@ async def test_domain_setup_registers_shared_interfaces(hass):
         "ShareLibraryView",
         "ShareImageView",
         "ShareThumbView",
+        "LocalThumbView",
+        "LocalImageView",
     }
-    assert hass.http.register_view.call_count == 4
+    assert hass.http.register_view.call_count == 6
     for action in (
         "set_artmode",
         "upload_art",
@@ -95,7 +97,7 @@ async def test_domain_setup_registers_shared_interfaces(hass):
 
 
 async def test_domain_setup_registers_websocket_interface(hass):
-    """The gallery WebSocket command is owned by domain setup."""
+    """The gallery and card index WebSocket commands are owned by domain setup."""
     hass.http = MagicMock()
 
     with patch(
@@ -103,7 +105,12 @@ async def test_domain_setup_registers_websocket_interface(hass):
     ) as register_command:
         assert await async_setup(hass, {})
 
-    register_command.assert_called_once()
+    commands = sorted(call.args[1]._ws_command for call in register_command.call_args_list)
+    assert commands == [
+        f"{DOMAIN}/frames",
+        f"{DOMAIN}/get_library",
+        f"{DOMAIN}/index",
+    ]
 
 
 async def test_startup_reuses_saved_token_without_token_file_pairing(

@@ -252,7 +252,11 @@ async def test_websocket_library_selects_one_frame_by_config_entry_id(hass):
         ),
     ):
         assert await async_setup(hass, {})
-        websocket_command = register_command.call_args.args[1]
+        websocket_command = next(
+            call.args[1]
+            for call in register_command.call_args_list
+            if getattr(call.args[1], "_ws_command", None) == f"{DOMAIN}/get_library"
+        )
         connection = MagicMock()
         websocket_command(
             hass,

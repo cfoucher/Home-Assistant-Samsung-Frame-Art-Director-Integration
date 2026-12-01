@@ -5,7 +5,7 @@ A file appears under its final name only after its size (and sha256, when
 known) check out: downloads go to ``<name>.<pid>.part`` in the same
 directory and are moved into place with ``os.replace``.
 
-Threading: ``has``, ``evict`` and ``sweep_parts`` do blocking file I/O and
+Threading: ``has``, ``names``, ``evict`` and ``sweep_parts`` do blocking file I/O and
 are synchronous; call them from the executor. ``path`` and ``thumb_path``
 are pure. ``fetch`` and ``thumb`` are async and run their file I/O in
 worker threads.
@@ -44,6 +44,10 @@ def _check_name(name: str) -> str:
     ):
         raise ValueError(f"unsafe cache name: {name!r}")
     return name
+
+
+# Public name: views validate request names with the cache's own rule.
+check_name = _check_name
 
 
 def _sha256_file(path: Path) -> str:
@@ -103,6 +107,10 @@ class FrameCache:
     def has(self, name: str) -> bool:
         """Blocking: True when the full image is cached."""
         return self.path(name).is_file()
+
+    def names(self) -> set[str]:
+        """Blocking: names of every cached full image, from one directory listing."""
+        return {entry.name for entry in _cache_files(self.root)}
 
     # -- downloads ----------------------------------------------------------
 

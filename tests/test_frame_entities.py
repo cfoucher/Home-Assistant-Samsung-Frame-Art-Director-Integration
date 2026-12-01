@@ -256,7 +256,7 @@ async def test_frame_setup_removes_superseded_registry_entries(
 
 async def test_playlist_sensor_attributes(hass, frame, library):
     entry = frame.entry
-    with patch.object(sensor, "signed_thumbnail_url", return_value="/thumb"):
+    with patch.object(sensor, "signed_local_url", return_value="/thumb"):
         entities = await _entities(sensor, hass, entry)
     playlist_sensor = _by_suffix(entities, entry, "playlist")
     _by_suffix(entities, entry, "art_library")
@@ -305,14 +305,15 @@ async def test_playlist_sensor_attributes(hass, frame, library):
 
 async def test_library_sensor_counts_replica_rows(hass, frame, library_loaded, replica_path):
     library_loaded.replica_path = replica_path
-    client = frame.entry.runtime_data.client
-    client.async_get_library_data = AsyncMock(
-        return_value={"items": [{"id": "x", "name": "x.jpg", "tags": "", "category": "G"}]}
-    )
-    with patch.object(sensor, "signed_thumbnail_url", return_value="/thumb"):
+    await frame.toggle_favorite("b.jpg")
+    with patch.object(sensor, "signed_local_url", return_value="/thumb"):
         entities = await _entities(sensor, hass, frame.entry)
     library_sensor = _by_suffix(entities, frame.entry, "art_library")
     assert library_sensor.native_value == len(ROWS)
+    data = library_sensor.coordinator.data
+    assert [item["id"] for item in data["items"]] == ["a.jpg", "b.jpg", "c.jpg"]
+    assert [item["is_favorite"] for item in data["items"]] == [False, True, False]
+    assert data["top_tags"] == ["nature"]
 
 
 async def test_sync_sensor_reports_error(hass):
