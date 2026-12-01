@@ -508,6 +508,29 @@ async def test_fill_and_trim_follow_plan(hass, frame, tv, library):
     assert frame.playlist().cursor == 0
 
 
+async def test_trim_batches_deletes(hass, frame, tv, library):
+    """Trim deletes in batches of 20 and stops when the TV becomes unreachable."""
+    await _set_playlist(frame, ["a.jpg"], 0)
+    frame.set_windows(WindowConfig(tv=1, ha=0, back=0))
+    _mark_uploaded(frame, "a.jpg", "MY_A")
+    for i in range(45):
+        _mark_uploaded(frame, f"x{i:02d}.jpg", f"MY_X{i:02d}")
+
+    await frame.fill_and_trim()
+
+    batches = [call.args[0] for call in tv.async_delete_content.await_args_list]
+    assert [len(batch) for batch in batches] == [20, 20, 5]
+    assert sorted(cid for batch in batches for cid in batch) == [
+        f"MY_X{i:02d}" for i in range(45)
+    ]
+
+    # A TV-unreachable error stops the trim; a per-batch error does not.
+    tv.async_delete_content.reset_mock()
+    tv.async_delete_content.side_effect = [ValueError("one bad batch"), OSError("gone"), []]
+    await frame.fill_and_trim()
+    assert tv.async_delete_content.await_count == 2
+
+
 async def test_fill_needs_art_mode(hass, frame, tv, library):
     await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
     _cache(library, "b.jpg", b"B")

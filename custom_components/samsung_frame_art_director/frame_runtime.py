@@ -67,6 +67,8 @@ TICK_GATED = "gated"  # the TV answered and is not in Art Mode
 TICK_UNKNOWN = "unknown"  # the TV did not answer; the caller may retry
 
 _ART_ON = ("on", "true", "1")
+# Content IDs per TV delete call when trimming.
+TRIM_BATCH = 20
 ERROR_NO_MATCH = "No art matches {rule!r}. Rotation left unchanged."
 # Exceptions from the TV's websocket libraries that are not OSErrors, matched
 # by class name (anywhere in the MRO) because ``samsungtvws`` is imported
@@ -556,12 +558,21 @@ class FrameRuntime:
         plan = await self._plan()
         if not plan.delete:
             return
-        try:
-            deleted = await self.client.async_delete_content(plan.delete)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Frame %s: trim failed: %r", self.entry.title, err)
-            return
-        _LOGGER.info("Frame %s: trimmed %d upload(s) from the TV", self.entry.title, len(deleted))
+        targets = list(plan.delete)
+        deleted = 0
+        # In batches: one huge delete call can time out on the TV and fail as a whole.
+        for start in range(0, len(targets), TRIM_BATCH):
+            if self._closed:
+                break
+            batch = targets[start : start + TRIM_BATCH]
+            try:
+                deleted += len(await self.client.async_delete_content(batch) or ())
+            except Exception as err:  # noqa: BLE001
+                if _tv_gone(err):
+                    _LOGGER.info("Frame %s: trim stopped: %r", self.entry.title, err)
+                    break
+                _LOGGER.warning("Frame %s: trim batch failed: %r", self.entry.title, err)
+        _LOGGER.info("Frame %s: trimmed %d upload(s) from the TV", self.entry.title, deleted)
 
     async def trim_tv(self) -> None:
         """Run fill and trim now (the Trim TV action)."""
