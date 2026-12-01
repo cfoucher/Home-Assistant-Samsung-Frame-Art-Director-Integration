@@ -1057,11 +1057,21 @@ async def async_update_options(hass: HomeAssistant, entry: SamsungFrameConfigEnt
     if runtime.frame is not None:
         runtime.frame.apply_windows(windows_from_options(entry.options))
 
-    # Reload slideshow timer directly
-    await _reload_slideshow_timer(hass, entry)
+    # Restart the slideshow timer only when its settings changed: any other
+    # option write (windows, matte, ...) must not push the next tick back.
+    if _timer_settings(entry) != runtime.timer_settings:
+        await _reload_slideshow_timer(hass, entry)
 
     # We do NOT request a config entry reload, which prevents the "unavailable" blip.
     # Note: If you add options that require restart (like mac address), handle them here.
+
+
+def _timer_settings(entry: SamsungFrameConfigEntry) -> tuple:
+    """The options the slideshow timer depends on: (interval, enabled)."""
+    return (
+        entry.options.get(CONF_SLIDESHOW_INTERVAL, DEFAULT_SLIDESHOW_INTERVAL),
+        entry.options.get(CONF_SLIDESHOW_ENABLED, False),
+    )
 
 
 async def _reload_slideshow_timer(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> None:
@@ -1075,8 +1085,7 @@ async def _reload_slideshow_timer(hass: HomeAssistant, entry: SamsungFrameConfig
         runtime.timer_unsub()
         runtime.timer_unsub = None
 
-    interval = entry.options.get(CONF_SLIDESHOW_INTERVAL, DEFAULT_SLIDESHOW_INTERVAL)
-    enabled = entry.options.get(CONF_SLIDESHOW_ENABLED, False)
+    interval, enabled = runtime.timer_settings = _timer_settings(entry)
 
     if interval > 0 and enabled:
         _LOGGER.info("Starting slideshow timer for %s every %s minutes", entry.title, interval)

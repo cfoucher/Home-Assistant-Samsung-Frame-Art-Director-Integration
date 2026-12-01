@@ -29,6 +29,9 @@ class SamsungFrameRuntimeData:
     slideshow_running: bool = False
     slideshow_retries: int = 0
     retry_unsub: Callable[[], None] | None = None
+    # (interval, enabled) the slideshow timer was last started with; an
+    # options write that leaves both alone keeps the running timer.
+    timer_settings: tuple[Any, Any] | None = None
 
 
 type SamsungFrameConfigEntry = ConfigEntry[SamsungFrameRuntimeData]

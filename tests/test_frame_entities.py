@@ -197,6 +197,48 @@ async def test_window_options_applied_without_reload(hass, frame, library):
     frame.request_fill.assert_called()
 
 
+async def test_window_change_keeps_timer(hass, frame):
+    """An options write that leaves interval and enabled alone keeps the timer."""
+    entry = frame.entry
+    frame.request_fill = MagicMock()
+    hass.config_entries.async_update_entry(
+        entry, options={"slideshow_enabled": True, "slideshow_interval": 15}
+    )
+    with patch(
+        "homeassistant.helpers.event.async_track_time_interval",
+        side_effect=lambda *_args, **_kwargs: MagicMock(),
+    ) as start:
+        await api_init._reload_slideshow_timer(hass, entry)
+        assert start.call_count == 1
+        timer = entry.runtime_data.timer_unsub
+
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "tv_window": 5, "ha_window": 7}
+        )
+        await api_init.async_update_options(hass, entry)
+        assert start.call_count == 1
+        assert entry.runtime_data.timer_unsub is timer
+        timer.assert_not_called()
+
+        # The interval itself changing restarts it.
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "slideshow_interval": 30}
+        )
+        await api_init.async_update_options(hass, entry)
+        assert start.call_count == 2
+        timer.assert_called_once()
+
+        # So does disabling the slideshow.
+        new_timer = entry.runtime_data.timer_unsub
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "slideshow_enabled": False}
+        )
+        await api_init.async_update_options(hass, entry)
+        new_timer.assert_called_once()
+        assert entry.runtime_data.timer_unsub is None
+    entry.runtime_data.timer_unsub = None
+
+
 async def test_removed_entities_absent(hass, frame):
     entry = frame.entry
     unique_ids = set()
