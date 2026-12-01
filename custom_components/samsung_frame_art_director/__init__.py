@@ -17,6 +17,7 @@ from homeassistant.helpers.event import async_call_later
 # Qualified: importing the ``library_runtime`` submodule rebinds that name
 # on this package, so the roles helper must not be imported bare.
 from . import roles
+from .cache import CACHE_DIR
 from .const import (
     CONF_KIND,
     CONF_LIBRARY_DIR,
@@ -959,6 +960,18 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
 
     client.set_token_persister(_persist_token)
     client.set_resize_mode(entry.options.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE))
+    # Uploads from these folders are library items: the frame cache, plus the
+    # library folders uploads came from before the frame cache existed.
+    library = roles.library_runtime(hass)
+    library_config = roles.library_entry(hass)
+    client.set_name_dirs(
+        [
+            str(library.cache.root) if library is not None else str(CACHE_DIR),
+            DEFAULT_LIBRARY_DIR,
+            entry.options.get(CONF_LIBRARY_DIR),
+            library_config.options.get(CONF_LIBRARY_DIR) if library_config else None,
+        ]
+    )
 
     # Provide DB path for cleanup service (directory may not exist yet)
     try:
@@ -989,7 +1002,6 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
         new_data = {**entry.data, "token": client.token}
         hass.config_entries.async_update_entry(entry, data=new_data)
 
-    library = roles.library_runtime(hass)
     if library is None:
         await client.async_disconnect()
         raise ConfigEntryNotReady("library entry not loaded")

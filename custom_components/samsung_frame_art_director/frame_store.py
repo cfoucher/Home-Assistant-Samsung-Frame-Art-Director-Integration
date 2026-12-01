@@ -1,8 +1,8 @@
 """Per-frame playlist state stored in the frame DB (``art_library_<entry>.db``).
 
 Tables: ``playlist`` (dense positions), ``frame_state`` (``cursor``, ``rule``),
-``frame_favorite`` and ``shown``. ``art_library`` gains a ``name`` column, the
-basename of ``source_file``, so uploads can be matched to library names.
+``frame_favorite`` and ``shown``. ``art_library`` gains a ``name`` column so
+uploads can be matched to library names (see ``upload_name``).
 Callers own the connection and commit; ``save_playlist`` uses a savepoint so
 the rewrite is atomic whether or not a transaction is already open.
 """
@@ -11,15 +11,63 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime
+from pathlib import Path
 
+from .cache import CACHE_DIR
 from .playlist import Playlist
 
 _SAVEPOINT = "frame_playlist_save"
 
+# Name of an upload that is not a library item (a URL, a local one-off). The
+# "/" means it can never equal a library name: library names are file
+# basenames, and the frame cache rejects any name containing "/".
+ONEOFF_PREFIX = "oneoff/"
 
-def ensure_frame_schema(conn: sqlite3.Connection) -> None:
-    """Create the frame tables and add ``art_library.name``. Idempotent."""
+
+def name_roots(dirs: Iterable[str | os.PathLike[str] | None]) -> tuple[str, ...]:
+    """Blocking: the directories whose files are library items, as given and resolved.
+
+    Pass the frame cache directory and any library directories that uploads
+    were made from before the frame cache existed.
+    """
+    roots: list[str] = []
+    for directory in dirs:
+        if not directory:
+            continue
+        for form in (os.path.normpath(str(directory)), str(Path(directory).resolve())):
+            if form not in roots:
+                roots.append(form)
+    return tuple(roots)
+
+
+def upload_name(content_id: str, source_file: str | None, roots: Iterable[str]) -> str | None:
+    """The ``art_library.name`` for an upload.
+
+    A file directly under one of ``roots`` (the frame cache, a legacy library
+    directory) keeps its basename, the library name. Anything else (a URL, a
+    local one-off) gets ``oneoff/<content_id>``, which matches no library item
+    and stays trimmable. No source file (a manual upload) means no name.
+    """
+    if not source_file or not source_file.strip():
+        return None
+    if "://" not in source_file:
+        parent = os.path.dirname(os.path.normpath(source_file))
+        if parent in roots:
+            return os.path.basename(source_file)
+    return f"{ONEOFF_PREFIX}{content_id}"
+
+
+def ensure_frame_schema(
+    conn: sqlite3.Connection, roots: Iterable[str] | None = None
+) -> None:
+    """Create the frame tables and add ``art_library.name``. Idempotent.
+
+    Rows without a name are named by ``upload_name`` with ``roots`` (default:
+    the frame cache directory only).
+    """
+    roots = tuple(roots) if roots is not None else name_roots([CACHE_DIR])
     conn.execute(
         "CREATE TABLE IF NOT EXISTS playlist (position INT PRIMARY KEY, name TEXT UNIQUE)"
     )
@@ -38,7 +86,10 @@ def ensure_frame_schema(conn: sqlite3.Connection) -> None:
     ).fetchall()
     conn.executemany(
         "UPDATE art_library SET name = ? WHERE content_id = ?",
-        [(os.path.basename(source), content_id) for content_id, source in missing],
+        [
+            (upload_name(content_id, source, roots), content_id)
+            for content_id, source in missing
+        ],
     )
 
 

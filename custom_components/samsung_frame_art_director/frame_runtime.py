@@ -10,7 +10,8 @@ uploads it no longer needs, and reads image files from the local frame cache
 * Display selects the item by content ID when it is already on the TV, and
   otherwise uploads it from the cache, fetching the file first when needed.
   A tick or Next whose item cannot be shown skips forward to the next item
-  that is on the TV or cached, at most one lap.
+  that is on the TV or cached, at most the TV window's length; a TV that
+  stops answering ends the walk with the cursor unchanged.
 * After a display, fill and trim run in the background while Art Mode is
   on: missing window items are uploaded without being selected, then
   tracked uploads outside the window are deleted in one TV call.
@@ -59,9 +60,9 @@ TICK_UNKNOWN = "unknown"  # the TV did not answer; the caller may retry
 
 _ART_ON = ("on", "true", "1")
 ERROR_NO_MATCH = "No art matches {rule!r}. Rotation left unchanged."
-# Upload failures that mean the TV went away: stop the fill instead of
-# waiting out every remaining upload's timeout.
-_TV_GONE = (TimeoutError, ConnectionError, OSError)
+# TV failures that mean the TV went away (TimeoutError and ConnectionError
+# are OSErrors): stop instead of waiting out every further item's timeout.
+_TV_GONE = OSError
 
 
 def _tags(raw: str | None) -> set[str]:
@@ -152,8 +153,10 @@ class FrameRuntime:
             self.library.sync.request_run()
 
     async def _changed(self) -> None:
+        """After any playlist change: save, and let the cache and TV windows follow."""
         await self._persist()
         self._request_sync()
+        self.request_fill()
 
     async def async_shutdown(self) -> None:
         """Stop background fills; afterwards nothing new starts."""
@@ -217,13 +220,19 @@ class FrameRuntime:
             return None
 
     async def display(self, name: str, *, fetch: bool = True) -> bool:
-        """Show ``name`` on the TV: select it when uploaded, else upload it."""
+        """Show ``name`` on the TV: select it when uploaded, else upload it.
+
+        Returns False when this item cannot be shown. Raises ``OSError`` when
+        the TV cannot be reached, so callers stop instead of trying others.
+        """
         matte = self._matte()
         content_id = (await self._uploaded()).get(name)
         if content_id:
             try:
                 if await self.client.async_select_content(content_id, matte):
                     return True
+            except _TV_GONE:
+                raise
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Frame %s: select %s failed: %s", self.entry.title, name, err)
         path = await self._cached_path(name, fetch=fetch)
@@ -236,6 +245,8 @@ class FrameRuntime:
             return bool(
                 await self.client.async_upload_image(data, matte=matte, source_file=str(path))
             )
+        except _TV_GONE:
+            raise
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Frame %s: cannot show %s: %r", self.entry.title, name, err)
             return False
@@ -244,35 +255,56 @@ class FrameRuntime:
         """Show the item at ``start``'s cursor, else the next available one.
 
         After the first item fails, only items already on the TV or cached
-        are tried, for at most one lap. Logs once; returns the shown name.
+        are tried, at most ``windows().tv`` of them. A TV that cannot be
+        reached ends the walk at once. Logs once; returns the shown name.
         """
         first = pl.current(start)
         if first is None:
             return None
-        if await self.display(first):
-            return first
-        uploaded = await self._uploaded()
-        total = len(start.names)
-        for step in range(1, total):
-            name = start.names[(start.cursor + step) % total]
-            available = name in uploaded or await self._cached_path(name, fetch=False) is not None
-            if available and await self.display(name, fetch=False):
-                _LOGGER.warning(
-                    "Frame %s: %s is not available; showing %s instead",
-                    self.entry.title,
-                    first,
-                    name,
+        try:
+            if await self.display(first):
+                return first
+            uploaded = await self._uploaded()
+            total = len(start.names)
+            for step in range(1, min(total, self._windows.tv + 1)):
+                name = start.names[(start.cursor + step) % total]
+                available = (
+                    name in uploaded or await self._cached_path(name, fetch=False) is not None
                 )
-                return name
+                if available and await self.display(name, fetch=False):
+                    _LOGGER.warning(
+                        "Frame %s: %s is not available; showing %s instead",
+                        self.entry.title,
+                        first,
+                        name,
+                    )
+                    return name
+        except _TV_GONE as err:
+            _LOGGER.warning(
+                "Frame %s: the TV stopped answering while showing art: %r", self.entry.title, err
+            )
+            return None
         _LOGGER.warning(
-            "Frame %s: %s is not available and no other playlist item is on the TV or cached",
+            "Frame %s: %s is not available and none of the next %d items is on the TV or cached",
             self.entry.title,
             first,
+            self._windows.tv,
         )
         return None
 
+    async def _display_one(self, name: str) -> bool:
+        """``display`` for Previous and Show now: no skipping, never raises for the TV."""
+        try:
+            shown = await self.display(name)
+        except _TV_GONE as err:
+            _LOGGER.warning("Frame %s: the TV stopped answering: %r", self.entry.title, err)
+            return False
+        if not shown:
+            _LOGGER.warning("Frame %s: cannot show %s", self.entry.title, name)
+        return shown
+
     async def _land_on(self, name: str) -> None:
-        """Move the cursor to ``name`` in the current playlist and save."""
+        """Move the cursor to ``name`` in the current playlist and save (fills too)."""
         names = self._playlist.names
         if name in names:
             self._playlist = Playlist(list(names), names.index(name))
@@ -300,9 +332,9 @@ class FrameRuntime:
     async def _step_forward(self) -> None:
         shown = await self._display_from(pl.advance(self._playlist))
         if shown is not None:
+            # Saving the cursor also requests the fill.
             await self._land_on(shown)
             await self._record_shown(shown)
-        self.request_fill()
 
     async def _gate(self, action: str) -> bool:
         status = await self._art_status()
@@ -331,11 +363,8 @@ class FrameRuntime:
             if pl.current(self._playlist) is None or not await self._gate("Previous"):
                 return
             target = pl.current(pl.back(self._playlist))
-            if await self.display(target):
+            if await self._display_one(target):
                 await self._land_on(target)
-            else:
-                _LOGGER.warning("Frame %s: cannot show %s", self.entry.title, target)
-            self.request_fill()
         await self._restart_timer()
 
     async def show_now(self, name: str) -> bool:
@@ -343,10 +372,9 @@ class FrameRuntime:
         async with self._display_lock:
             if not await self._gate("Show now"):
                 return False
-            shown = await self.display(name)
-            if not shown:
-                _LOGGER.warning("Frame %s: cannot show %s", self.entry.title, name)
-        self.request_fill()
+            shown = await self._display_one(name)
+        if shown:
+            self.request_fill()
         return shown
 
     # -- fill and trim --------------------------------------------------------

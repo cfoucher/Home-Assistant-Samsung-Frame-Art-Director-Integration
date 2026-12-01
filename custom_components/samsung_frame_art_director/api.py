@@ -14,7 +14,8 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from . import frame_store, library_db
-from .const import DOMAIN
+from .cache import CACHE_DIR
+from .const import DEFAULT_LIBRARY_DIR, DOMAIN
 from .database import sqlite_connection
 from .file_access import (
     UnsafeLocalPathError,
@@ -160,6 +161,20 @@ class SamsungFrameClient:
         self._token_persister = None
         # Image preprocessing preference: "crop" (center-crop) or "fit" (letterbox)
         self._resize_mode = "crop"
+        # Directories whose uploads are library items (see frame_store.upload_name).
+        self._name_dirs: list[str] = [str(CACHE_DIR), DEFAULT_LIBRARY_DIR]
+        self._name_roots: tuple[str, ...] | None = None
+
+    def set_name_dirs(self, dirs: list[str]) -> None:
+        """Set the frame cache and legacy library directories (library-named uploads)."""
+        self._name_dirs = [str(directory) for directory in dirs if directory]
+        self._name_roots = None
+
+    def _roots(self) -> tuple[str, ...]:
+        """Blocking: the resolved name roots, computed once."""
+        if self._name_roots is None:
+            self._name_roots = frame_store.name_roots(self._name_dirs)
+        return self._name_roots
 
     def set_db_path(self, path: str) -> None:
         self._db_path = path
@@ -613,7 +628,7 @@ class SamsungFrameClient:
                         )
 
                     # Playlist, favourites, history and art_library.name.
-                    frame_store.ensure_frame_schema(conn)
+                    frame_store.ensure_frame_schema(conn, self._roots())
                     conn.commit()
             except Exception as e:
                 _LOGGER.error("DB Init failed: %s", e)
@@ -645,13 +660,9 @@ class SamsungFrameClient:
             try:
                 with self._get_db() as conn:
                     now_ts = datetime.now().isoformat()
-                    # The library name matches uploads to playlist items.
-                    # Remote URLs are one-offs, never library items.
-                    name = (
-                        os.path.basename(source_file)
-                        if source_file and "://" not in source_file
-                        else None
-                    )
+                    # The library name matches uploads to playlist items;
+                    # URLs and other one-offs get a name no item can have.
+                    name = frame_store.upload_name(content_id, source_file, self._roots())
                     # Upsert: if exists, just update last_displayed, on_tv, tags, and source_file
                     conn.execute(
                         """
@@ -947,12 +958,18 @@ class SamsungFrameClient:
         return None
 
     async def async_select_content(self, content_id: str, matte: str = "none") -> bool:
-        """Show an image that is already on the TV; False when it is not there."""
+        """Show an image that is already on the TV; False when it is not there.
+
+        Raises ``OSError`` (timeouts, refused connections) when the TV cannot
+        be reached, so callers can stop instead of trying further items.
+        """
         try:
             async with self._art_lock:
                 selected = await self._async_select_image_id(
                     [content_id], matte=matte, require_available=True
                 )
+        except OSError:
+            raise
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Select %s failed on %s: %r", content_id, self._host, err)
             return False

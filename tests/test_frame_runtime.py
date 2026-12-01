@@ -250,6 +250,79 @@ async def test_tick_with_nothing_available_holds_cursor(hass, frame, tv, library
     assert _shown(frame) == []
 
 
+async def test_oneoff_never_matches_library_item(hass, frame, tv, library):
+    # A one-off upload (not from the frame cache) whose file is also called b.jpg.
+    with closing(sqlite3.connect(frame.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO art_library (content_id, created_at, on_tv, source_file) "
+            "VALUES ('MY_ONEOFF', '2026-01-01', 1, '/media/uploads/b.jpg')"
+        )
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)  # loading backfills names
+    _cache(library, "b.jpg", b"B")
+    frame.fill_and_trim = AsyncMock()
+
+    with closing(sqlite3.connect(frame.db_path)) as conn:
+        assert frame_store.uploaded_by_name(conn) == {"oneoff/MY_ONEOFF": "MY_ONEOFF"}
+    assert await frame.tick() == TICK_DONE
+
+    tv.async_select_content.assert_not_awaited()
+    assert tv.async_upload_image.await_args.args[0] == b"B"
+    assert frame.playlist().cursor == 1
+
+
+async def test_shuffle_requests_fill(hass, frame):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    frame.request_fill = MagicMock()
+
+    await frame.shuffle()
+
+    frame.request_fill.assert_called_once_with()
+
+
+async def test_rule_change_requests_fill(hass, frame):
+    frame.request_fill = MagicMock()
+
+    assert await frame.set_rule("volcano") is not None
+    frame.request_fill.assert_not_called()
+    assert await frame.set_rule("nature") is None
+    frame.request_fill.assert_called_once_with()
+
+
+async def test_tv_drop_stops_skip_walk(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 0)
+    _mark_uploaded(frame, "b.jpg", "MY_B")
+    _mark_uploaded(frame, "c.jpg", "MY_C")
+    _cache(library, "d.jpg", b"D")
+    tv.async_select_content.side_effect = ConnectionError("TV gone")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+
+    tv.async_select_content.assert_awaited_once_with("MY_B", "none")
+    tv.async_upload_image.assert_not_awaited()
+    assert frame.playlist().cursor == 0
+    assert _shown(frame) == []
+
+
+async def test_skip_walk_capped_at_tv_window(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"], 0)
+    _cache(library, "f.jpg", b"F")  # 4 steps past b, beyond a TV window of 2
+    frame.fill_and_trim = AsyncMock()
+    frame.set_windows(WindowConfig(tv=2, ha=0, back=0))
+
+    assert await frame.tick() == TICK_DONE
+
+    tv.async_upload_image.assert_not_awaited()
+    assert frame.playlist().cursor == 0
+    assert _shown(frame) == []
+
+    # With a window that reaches f, the same walk finds it.
+    frame.set_windows(WindowConfig(tv=4, ha=0, back=0))
+    assert await frame.tick() == TICK_DONE
+    assert frame.playlist().cursor == 5
+    assert _shown(frame) == ["f.jpg"]
+
+
 async def test_empty_playlist_tick_is_noop(hass, frame, tv):
     assert frame.playlist() == Playlist([], -1)
 
@@ -605,9 +678,16 @@ async def test_database_has_frame_tables_and_track_sets_name(hass, tmp_path):
     client = await _client(hass, tmp_path)
     await client.async_track_art("MY_1", source_file="/media/frameart_cache/sun.jpg")
 
+    await client.async_track_art("MY_2", source_file="https://render.local/sun.jpg")
+    await client.async_track_art("MY_3", source_file="/media/uploads/sun.jpg")
+
     with closing(sqlite3.connect(client._db_path)) as conn:
         assert frame_store.load_playlist(conn) == Playlist([], -1)
-        assert frame_store.uploaded_by_name(conn) == {"sun.jpg": "MY_1"}
+        assert frame_store.uploaded_by_name(conn) == {
+            "sun.jpg": "MY_1",
+            "oneoff/MY_2": "MY_2",
+            "oneoff/MY_3": "MY_3",
+        }
 
 
 async def test_upload_without_select_does_not_select(hass, tmp_path):

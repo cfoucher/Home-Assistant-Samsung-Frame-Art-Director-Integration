@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
+from custom_components.samsung_frame_art_director.cache import CACHE_DIR, FrameCache
 from custom_components.samsung_frame_art_director.frame_store import (
     ensure_frame_schema,
     favorites,
     get_rule,
     load_playlist,
+    name_roots,
     record_shown,
     save_playlist,
     set_rule,
     toggle_favorite,
+    upload_name,
     uploaded_by_name,
 )
 from custom_components.samsung_frame_art_director.playlist import Playlist
@@ -72,9 +76,55 @@ def test_schema_backfills_name_from_source_file():
             ("MY_F2", 1, None),
         ],
     )
-    ensure_frame_schema(connection)
+    ensure_frame_schema(connection, name_roots(["/media/frame/art"]))
     names = dict(connection.execute("SELECT content_id, name FROM art_library"))
     assert names == {"MY_F1": "sunset.jpg", "MY_F2": None}
+    connection.close()
+
+
+def test_backfill_names_url_and_oneoff_uploads_distinctly():
+    connection = sqlite3.connect(":memory:")
+    connection.execute(_ART_LIBRARY)
+    connection.executemany(
+        "INSERT INTO art_library (content_id, on_tv, source_file) VALUES (?, 1, ?)",
+        [
+            ("MY_URL", "https://render.local/sun.jpg?v=2"),
+            ("MY_LOCAL", "/media/uploads/sun.jpg"),
+            ("MY_DEEP", "/media/frameart_cache/sub/sun.jpg"),
+        ],
+    )
+    ensure_frame_schema(connection, name_roots(["/media/frameart_cache", "/media/frame/library"]))
+    names = dict(connection.execute("SELECT content_id, name FROM art_library"))
+    assert names == {
+        "MY_URL": "oneoff/MY_URL",
+        "MY_LOCAL": "oneoff/MY_LOCAL",
+        "MY_DEEP": "oneoff/MY_DEEP",
+    }
+    # Distinct, never a library name, and still listed (so trim can remove them).
+    assert set(uploaded_by_name(connection)) == set(names.values())
+    # The frame cache refuses such a name, so no library item can carry it.
+    with pytest.raises(ValueError):
+        FrameCache(Path("/tmp/cache")).path("oneoff/MY_URL")
+    connection.close()
+
+
+def test_cache_and_legacy_library_uploads_keep_basename():
+    connection = sqlite3.connect(":memory:")
+    connection.execute(_ART_LIBRARY)
+    connection.executemany(
+        "INSERT INTO art_library (content_id, on_tv, source_file) VALUES (?, 1, ?)",
+        [
+            ("MY_CACHE", "/media/frameart_cache/a.jpg"),
+            ("MY_LEGACY", "/media/FrameArt/library/b.jpg"),
+        ],
+    )
+    ensure_frame_schema(
+        connection, name_roots(["/media/frameart_cache", "/media/FrameArt/library/"])
+    )
+    assert uploaded_by_name(connection) == {"a.jpg": "MY_CACHE", "b.jpg": "MY_LEGACY"}
+    # Defaults: only the frame cache folder names library items.
+    assert upload_name("MY_X", "/media/frameart_cache/c.jpg", name_roots([CACHE_DIR])) == "c.jpg"
+    assert upload_name("MY_X", None, ()) is None
     connection.close()
 
 
@@ -141,5 +191,5 @@ def test_uploaded_by_name_only_on_tv(conn):
             ("MY_F4", 1, "/media/art/c.jpg"),
         ],
     )
-    ensure_frame_schema(conn)
+    ensure_frame_schema(conn, name_roots(["/media/art"]))
     assert uploaded_by_name(conn) == {"a.jpg": "MY_F1", "c.jpg": "MY_F4"}
