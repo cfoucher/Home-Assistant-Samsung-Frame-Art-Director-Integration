@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
+import string
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -22,6 +24,10 @@ OPTION_CLIENT_KEYS = "client_keys"
 LAST_SEEN_STORAGE_KEY = f"{DOMAIN}.client_last_seen"
 LAST_SEEN_STORAGE_VERSION = 1
 LAST_SEEN_SAVE_DELAY = 60
+
+_LOGGER = logging.getLogger(__name__)
+_DIGEST_LENGTH = 64
+_HEX = frozenset(string.hexdigits)
 
 
 @dataclass
@@ -74,24 +80,59 @@ def verify(header: str | None, keys: list[ClientKey]) -> ClientKey | None:
     candidate = _digest(secret).encode("ascii")
     match: ClientKey | None = None
     for key in keys:
-        if hmac.compare_digest(candidate, key.digest.encode("ascii")) and match is None:
+        stored = key.digest.encode("ascii") if _valid_digest(key.digest) else b""
+        if hmac.compare_digest(candidate, stored) and match is None:
             match = key
     return match
 
 
-def keys_from_options(options: dict) -> list[ClientKey]:
-    """Read stored keys from config entry options."""
-    raw = options.get(OPTION_CLIENT_KEYS) or []
-    return [
-        ClientKey(
+def _valid_digest(digest: object) -> bool:
+    return (
+        isinstance(digest, str)
+        and len(digest) == _DIGEST_LENGTH
+        and all(ch in _HEX for ch in digest)
+    )
+
+
+def _parse_key(item: object) -> ClientKey | None:
+    if not isinstance(item, dict):
+        return None
+    try:
+        key = ClientKey(
             key_id=str(item["key_id"]),
             name=str(item["name"]),
             digest=str(item["digest"]),
             created=str(item["created"]),
             internal=bool(item.get("internal", False)),
         )
-        for item in raw
-    ]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not key.key_id or not _valid_digest(item["digest"]):
+        return None
+    return key
+
+
+def keys_from_options(options: dict) -> list[ClientKey]:
+    """Read stored keys from config entry options.
+
+    A malformed entry is skipped (one warning per load), so a bad stored key
+    can never make verification raise.
+    """
+    raw = options.get(OPTION_CLIENT_KEYS) or []
+    if not isinstance(raw, list):
+        _LOGGER.warning("Ignoring malformed client_keys option (not a list)")
+        return []
+    keys: list[ClientKey] = []
+    skipped = 0
+    for item in raw:
+        key = _parse_key(item)
+        if key is None:
+            skipped += 1
+        else:
+            keys.append(key)
+    if skipped:
+        _LOGGER.warning("Ignoring %d malformed stored client key(s)", skipped)
+    return keys
 
 
 def keys_to_options(keys: list[ClientKey]) -> list[dict[str, Any]]:

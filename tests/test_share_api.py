@@ -342,6 +342,86 @@ async def test_client_role_serves_nothing(client_setup, hass, hass_client_no_aut
     assert (await get(client, "thumb/a.jpg", KEY)).status == 404
 
 
+async def test_share_thumb_waits_on_loop_and_503s(
+    primary_setup, hass, hass_client_no_auth, tmp_path, monkeypatch
+):
+    """A render waits for a slot on the loop (not in a thread); no slot in time is 503."""
+    from custom_components.samsung_frame_art_director import share_api
+
+    _real_jpeg(tmp_path / "library" / "b.JPEG")
+    monkeypatch.setattr(share_api, "RENDER_WAIT_SECONDS", 0.05)
+    executor_jobs = []
+    real_add = hass.async_add_executor_job
+
+    def spy(target, *args):
+        executor_jobs.append(getattr(target, "__name__", repr(target)))
+        return real_add(target, *args)
+
+    monkeypatch.setattr(hass, "async_add_executor_job", spy)
+    client = await hass_client_no_auth()
+    slots = share_api._loop_render_slots()
+    await slots.acquire()
+    await slots.acquire()
+    try:
+        busy = await get(client, "thumb/b.JPEG", KEY)
+        assert busy.status == 503
+        assert busy.headers["Retry-After"] == "5"
+        assert "ensure_thumb" not in executor_jobs
+        assert not (tmp_path / "thumbs" / "b.JPEG").exists()
+        # A thumbnail already on disk needs no slot.
+        assert (await get(client, "thumb/a.jpg", KEY)).status == 200
+    finally:
+        slots.release()
+        slots.release()
+    ok = await get(client, "thumb/b.JPEG", KEY)
+    assert ok.status == 200
+    assert "ensure_thumb" in executor_jobs
+    assert (tmp_path / "thumbs" / "b.JPEG").is_file()
+
+
+@pytest.mark.parametrize("kind", ["image", "thumb"])
+async def test_precompressed_sibling_not_served(
+    primary_setup, hass_client_no_auth, tmp_path, kind
+):
+    """``<name>.gz``/``.br`` beside a file is never served, whatever Accept-Encoding says."""
+    base = tmp_path / ("library" if kind == "image" else "thumbs")
+    (base / "a.jpg.gz").write_bytes(b"precompressed sibling")
+    (base / "a.jpg.br").write_bytes(b"precompressed sibling")
+    expected = A_BYTES if kind == "image" else THUMB_BYTES
+    client = await hass_client_no_auth()
+    resp = await get(client, f"{kind}/a.jpg", KEY, {"Accept-Encoding": "gzip, br"})
+    assert resp.status == 200
+    assert "Content-Encoding" not in resp.headers
+    assert await resp.read() == expected
+
+
+async def test_malformed_key_skipped(primary_setup, hass, hass_client_no_auth, caplog):
+    """A malformed stored key is dropped at load with one warning; requests get 401."""
+    from custom_components.samsung_frame_art_director.share_auth import (
+        keys_from_options,
+        keys_to_options,
+    )
+
+    stored = keys_to_options([CLIENT_KEY]) + [
+        {"key_id": "x1", "name": "bad", "digest": "é" * 64, "created": "now"},
+        {"key_id": "x2", "name": "short", "digest": "abc", "created": "now"},
+        {"name": "no id", "digest": "a" * 64, "created": "now"},
+        "not a dict",
+    ]
+    caplog.clear()
+    keys = keys_from_options({"client_keys": stored})
+    assert keys == [CLIENT_KEY]
+    warnings = [r for r in caplog.records if "malformed" in r.getMessage()]
+    assert len(warnings) == 1
+
+    # Even a bad key that bypassed the loader cannot make verification raise.
+    bad = replace(CLIENT_KEY, key_id="raw", digest="é" * 64)
+    hass.data[DOMAIN][SHARE_CONTEXT_KEY] = replace(primary_setup, keys=[bad, CLIENT_KEY])
+    client = await hass_client_no_auth()
+    assert (await get(client, "library", OTHER_KEY)).status == 401
+    assert (await get(client, "library", KEY)).status == 200
+
+
 async def test_register_share_views_is_idempotent(http_ready):
     register_share_views(http_ready)
     register_share_views(http_ready)
