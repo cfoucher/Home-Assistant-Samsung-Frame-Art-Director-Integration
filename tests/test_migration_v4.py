@@ -40,6 +40,7 @@ from custom_components.samsung_frame_art_director.migration import (
     async_migrate_frame_data,
     migrate_frame_data,
 )
+from custom_components.samsung_frame_art_director.playlist import Playlist
 from custom_components.samsung_frame_art_director.roles import library_entry
 from custom_components.samsung_frame_art_director.share_auth import keys_from_options, verify
 
@@ -609,6 +610,97 @@ async def test_unavailable_rule_helper_retries_next_start(hass, tmp_path, caplog
     assert _library_tags(library_db) == tags_after_first
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"rule_differs_{entry.entry_id}")
     assert CONF_MIGRATE_FRAME_DATA not in entry.data
+
+
+def test_retry_keeps_user_playlist_and_retags(tmp_path):
+    library_db, frame_db, library_dir = build_fixture(tmp_path, "E1")
+    first = migrate_frame_data(
+        frame_db, library_db, rule=None, current_content_id=None, name_dirs=[library_dir], complete=False
+    )
+    assert first.rule_deferred
+    assert _frame(frame_db)[3]["selection_migrated"] == "1"
+
+    # Between starts: the user edits the playlist and tags a row by hand.
+    markers = expected_markers()
+    edited = [markers[0], markers[1], markers[2]]
+    with closing(sqlite3.connect(frame_db)) as conn, conn:
+        frame_store.save_playlist(conn, Playlist(edited, 1))
+    retagged = markers[0]
+    with closing(sqlite3.connect(library_db)) as conn, conn:
+        conn.execute(
+            "UPDATE local_art SET tags = tags || ',current rotation' WHERE name = ?", (retagged,)
+        )
+    tags_before = _library_tags(library_db)
+    favourites_before = _frame(frame_db)[2]
+
+    second = migrate_frame_data(
+        frame_db, library_db, rule="landscape", current_content_id=None, name_dirs=[library_dir]
+    )
+
+    assert second.done
+    assert second.report.stripped == 0
+    playlist, _rule, favourites, state = _frame(frame_db)
+    assert playlist == Playlist(edited, 1)
+    assert _library_tags(library_db) == tags_before
+    assert "current rotation" in _library_tags(library_db)[retagged]
+    assert favourites == favourites_before
+    assert state["migrated_v4"] == "1"
+
+
+async def test_retry_does_not_override_user_rule(hass, tmp_path):
+    library_db, frame_db, library_dir = build_fixture(tmp_path, "E1")
+    entry = _migrated_frame(hass)
+    hass.states.async_set("input_text.frame_art_rule", "unavailable")
+    await async_migrate_frame_data(hass, entry, frame_db=frame_db, library_db=library_db, name_dirs=[library_dir])
+    assert entry.data[CONF_MIGRATE_FRAME_DATA] is True
+
+    # Between starts: the user sets a rule of their own; a stale repair exists.
+    with closing(sqlite3.connect(frame_db)) as conn, conn:
+        frame_store.set_rule(conn, "userrule")
+    issue_id = f"rule_differs_{entry.entry_id}"
+    ir.async_create_issue(
+        hass, DOMAIN, issue_id, is_fixable=True, severity=ir.IssueSeverity.WARNING,
+        translation_key="rule_differs", data={"entry_id": entry.entry_id},
+    )
+    hass.states.async_set("input_text.frame_art_rule", "landscape")
+
+    await async_migrate_frame_data(hass, entry, frame_db=frame_db, library_db=library_db, name_dirs=[library_dir])
+
+    _playlist, rule, _fav, state = _frame(frame_db)
+    assert rule == "userrule"
+    assert "pending_rule" not in state
+    assert state["migrated_v4"] == "1"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+    assert CONF_MIGRATE_FRAME_DATA not in entry.data
+
+
+async def test_rule_copy_gives_up_after_five_attempts(hass, tmp_path, caplog):
+    library_db, frame_db, library_dir = build_fixture(tmp_path, "E1")
+    entry = _migrated_frame(hass)
+    hass.states.async_set("input_text.frame_art_rule", "unknown")
+
+    for attempt in range(1, 5):
+        await async_migrate_frame_data(
+            hass, entry, frame_db=frame_db, library_db=library_db, name_dirs=[library_dir]
+        )
+        state = _frame(frame_db)[3]
+        assert state["rule_copy_attempts"] == str(attempt)
+        assert "migrated_v4" not in state
+        assert entry.data[CONF_MIGRATE_FRAME_DATA] is True
+
+    with caplog.at_level("WARNING"):
+        await async_migrate_frame_data(
+            hass, entry, frame_db=frame_db, library_db=library_db, name_dirs=[library_dir]
+        )
+
+    state = _frame(frame_db)[3]
+    assert state["rule_copy_attempts"] == "5"
+    assert state["migrated_v4"] == "1"
+    assert CONF_MIGRATE_FRAME_DATA not in entry.data
+    assert any("legacy rule could not be copied" in r.getMessage() for r in caplog.records)
+    # A sixth start does nothing at all.
+    assert await async_migrate_frame_data(hass, entry, frame_db=frame_db, library_db=library_db) is None
+    assert _frame(frame_db)[0].names == expected_markers()
 
 
 def test_invalid_rule_and_empty_playlist_warn(tmp_path, caplog):

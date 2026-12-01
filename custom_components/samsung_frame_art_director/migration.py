@@ -68,8 +68,12 @@ LEGACY_RULE_ENTITY = "input_text.frame_art_rule"
 MARKER_TAG = "current rotation"
 
 # ``frame_state`` keys.
-STATE_MIGRATED = "migrated_v4"
+STATE_MIGRATED = "migrated_v4"  # everything, including the rule step
+STATE_SELECTION_MIGRATED = "selection_migrated"  # playlist, strip, favourites
 STATE_PENDING_RULE = "pending_rule"
+STATE_RULE_COPY_ATTEMPTS = "rule_copy_attempts"
+# Starts with the rule helper unavailable before the rule copy is given up.
+MAX_RULE_COPY_ATTEMPTS = 5
 
 ISSUE_RULE_DIFFERS = "rule_differs"
 ISSUE_MIGRATION_INCOMPLETE = "migration_incomplete"
@@ -217,6 +221,10 @@ class FrameDataResult:
     already: bool = False
     # Everything but the rule copy ran; the next start retries (no flag set).
     rule_deferred: bool = False
+    # The frame already had its own rule; the legacy rule was not copied.
+    rule_superseded: bool = False
+    # The helper stayed unavailable for MAX_RULE_COPY_ATTEMPTS starts.
+    rule_gave_up: bool = False
 
 
 def _has_marker(tags: str | None) -> bool:
@@ -324,13 +332,19 @@ def migrate_frame_data(
     name_dirs: Iterable[str | None] | None = None,
     complete: bool = True,
 ) -> FrameDataResult:
-    """Blocking: move one frame's v3 selection, rule and favourites. Run once.
+    """Blocking: move one frame's v3 selection, favourites and rule.
 
-    Order matters for data safety: the marker tag is stripped only after the
-    playlist built from it was written and read back unchanged. With
-    ``complete=False`` (the rule could not be read yet) everything else runs
-    but the ``migrated_v4`` flag is not set, so the next start runs again;
-    every step is idempotent for that.
+    Two steps, each recorded in ``frame_state`` once done:
+
+    * Selection (``selection_migrated``): playlist from the marker rows,
+      read back, marker stripped, favourites copied. Runs once; later runs
+      never touch the playlist, the tags or the favourites again, so edits
+      made between starts are kept. The marker is stripped only after the
+      playlist was written and read back unchanged.
+    * Rule (``migrated_v4``): the legacy rule is copied unless the frame
+      already has a rule of its own. ``complete=False`` means the helper
+      could not be read: the rule step is retried at the next start, at most
+      ``MAX_RULE_COPY_ATTEMPTS`` times.
     """
     roots = frame_store.name_roots(name_dirs) if name_dirs is not None else None
     with sqlite_connection(frame_db) as conn:
@@ -341,6 +355,7 @@ def migrate_frame_data(
             return FrameDataResult(
                 done=True, already=True, report=MigrationReport(len(existing.names), None, 0)
             )
+        selection_done = bool(_state(conn, STATE_SELECTION_MIGRATED))
         current = None
         if current_content_id:
             row = conn.execute(
@@ -350,6 +365,24 @@ def migrate_frame_data(
         legacy_favourites, unmapped = _legacy_favourites(conn)
 
     rows = _library_rows(library_db)
+    if selection_done:
+        selection = FrameDataResult(done=True, report=MigrationReport(len(_read_back(frame_db)), None, 0))
+    else:
+        selection = _migrate_selection(frame_db, library_db, rows, current, legacy_favourites)
+        if not selection.done:
+            return selection
+    selection.unmapped_favourites = unmapped
+    return _migrate_rule(frame_db, rows, rule, complete, selection)
+
+
+def _migrate_selection(
+    frame_db: str,
+    library_db: str,
+    rows: list[tuple[str, str | None, int]],
+    current: str | None,
+    legacy_favourites: set[str],
+) -> FrameDataResult:
+    """Playlist, marker strip and favourites; sets ``selection_migrated``."""
     markers = [name for name, tags, _fav in rows if _has_marker(tags)]
     nameless = _nameless_markers(library_db)
     if nameless:
@@ -392,32 +425,7 @@ def migrate_frame_data(
                 MARKER_TAG,
             )
 
-    # 3. The rule. Stored as the frame's rule only when it selects exactly the
-    # playlist: a stored rule is re-applied on every library change, which
-    # would replace the migrated selection before the user decided.
-    rule = (rule or "").strip()
-    rule_count: int | None = None
-    differs = False
-    if rule:
-        with sqlite_connection(frame_db) as conn:
-            frame_favourites = frame_store.favorites(conn) | favourites
-        selected = _rule_selection(rule, rows, frame_favourites)
-        rule_count = None if selected is None else len(selected)
-        differs = selected is not None and set(selected) != set(playlist)
-        if selected is None:
-            _LOGGER.warning(
-                "Frame migration: the rule %r from %s is not a usable rule; it is "
-                "stored but cannot be applied until it is corrected",
-                rule,
-                LEGACY_RULE_ENTITY,
-            )
-        with sqlite_connection(frame_db) as conn:
-            if differs:
-                _set_state(conn, STATE_PENDING_RULE, rule)
-            elif not frame_store.get_rule(conn):
-                frame_store.set_rule(conn, rule)
-
-    # 4. Strip the marker, in one transaction, from the rows now in the playlist.
+    # 3. Strip the marker, in one transaction, from the rows now in the playlist.
     stripped = 0
     marked = set(markers)
     if marked:
@@ -431,26 +439,89 @@ def migrate_frame_data(
                         (_without_marker(tags), name, tags),
                     ).rowcount
 
-    # 6. Favourites; the flag goes in the same transaction.
+    # 4. Favourites; the selection flag goes in the same transaction.
     with sqlite_connection(frame_db) as conn:
         conn.executemany(
             "INSERT OR IGNORE INTO frame_favorite (name) VALUES (?)",
             [(name,) for name in sorted(favourites)],
         )
-        if complete:
-            _set_state(conn, STATE_MIGRATED, "1")
+        _set_state(conn, STATE_SELECTION_MIGRATED, "1")
 
     return FrameDataResult(
-        done=complete,
-        rule_deferred=not complete,
-        report=MigrationReport(len(playlist), rule_count, stripped),
+        done=True,
+        report=MigrationReport(len(playlist), None, stripped),
         markers=markers,
         read_back=read_back,
-        rule=rule,
-        rule_differs=differs,
         favourites=len(favourites),
-        unmapped_favourites=unmapped,
     )
+
+
+def _migrate_rule(
+    frame_db: str,
+    rows: list[tuple[str, str | None, int]],
+    rule: str | None,
+    complete: bool,
+    selection: FrameDataResult,
+) -> FrameDataResult:
+    """Copy the legacy rule unless the frame has its own; sets ``migrated_v4``.
+
+    Stored as the frame's rule only when it selects exactly the playlist: a
+    stored rule is re-applied on every library change, which would replace
+    the migrated selection before the user decided. Otherwise it waits as
+    ``pending_rule`` behind the ``rule_differs`` repair.
+    """
+    result = selection
+    with sqlite_connection(frame_db) as conn:
+        if frame_store.get_rule(conn):
+            # A rule set since the selection step (or before) wins.
+            conn.execute("DELETE FROM frame_state WHERE key = ?", (STATE_PENDING_RULE,))
+            _set_state(conn, STATE_MIGRATED, "1")
+            result.rule_superseded = True
+            return result
+        if not complete:
+            attempts = int(_state(conn, STATE_RULE_COPY_ATTEMPTS) or 0) + 1
+            _set_state(conn, STATE_RULE_COPY_ATTEMPTS, str(attempts))
+            if attempts < MAX_RULE_COPY_ATTEMPTS:
+                result.done = False
+                result.rule_deferred = True
+                return result
+            _LOGGER.warning(
+                "Frame migration: %s was still unavailable after %d starts; the legacy "
+                "rule could not be copied. Set the frame's rule by hand.",
+                LEGACY_RULE_ENTITY,
+                attempts,
+            )
+            _set_state(conn, STATE_MIGRATED, "1")
+            result.rule_gave_up = True
+            return result
+        playlist = list(frame_store.load_playlist(conn).names)
+        frame_favourites = frame_store.favorites(conn)
+
+    rule = (rule or "").strip()
+    rule_count: int | None = None
+    differs = False
+    if rule:
+        selected = _rule_selection(rule, rows, frame_favourites)
+        rule_count = None if selected is None else len(selected)
+        differs = selected is not None and set(selected) != set(playlist)
+        if selected is None:
+            _LOGGER.warning(
+                "Frame migration: the rule %r from %s is not a usable rule; it is "
+                "stored but cannot be applied until it is corrected",
+                rule,
+                LEGACY_RULE_ENTITY,
+            )
+    with sqlite_connection(frame_db) as conn:
+        if rule and differs:
+            _set_state(conn, STATE_PENDING_RULE, rule)
+        elif rule:
+            frame_store.set_rule(conn, rule)
+        _set_state(conn, STATE_MIGRATED, "1")
+
+    result.report = MigrationReport(len(playlist), rule_count, result.report.stripped)
+    result.rule = rule
+    result.rule_differs = differs
+    return result
 
 
 def _issue_id(kind: str, entry: ConfigEntry) -> str:
@@ -470,6 +541,8 @@ async def async_migrate_frame_data(
 
     Never raises: a failure leaves the marker tag in place, raises the
     ``migration_incomplete`` repair issue and is retried at the next start.
+    An unavailable rule helper retries only the rule step, a bounded number
+    of times (see ``migrate_frame_data``).
     """
     if not frame_entry.data.get(CONF_MIGRATE_FRAME_DATA):
         return None
@@ -519,6 +592,13 @@ async def async_migrate_frame_data(
         return result.report
 
     ir.async_delete_issue(hass, DOMAIN, _issue_id(ISSUE_MIGRATION_INCOMPLETE, frame_entry))
+    if result.rule_superseded:
+        _LOGGER.info(
+            "Frame %s: the frame already has its own rule; %s was not copied",
+            frame_entry.title,
+            LEGACY_RULE_ENTITY,
+        )
+        ir.async_delete_issue(hass, DOMAIN, _issue_id(ISSUE_RULE_DIFFERS, frame_entry))
     if result.rule_differs:
         ir.async_create_issue(
             hass,
