@@ -57,12 +57,7 @@ from .ip_control_actions import (
 from .log_safety import install_credential_log_filters
 from .playlist import current as playlist_current
 from .runtime import SamsungFrameConfigEntry, SamsungFrameRuntimeData
-from .targets import (
-    async_resolve_action_targets,
-    entry_entity_id,
-    loaded_frame_target,
-    loaded_frame_targets,
-)
+from .targets import async_resolve_action_targets, entry_entity_id
 
 # This integration is configured via the UI only (config entries), not YAML.
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -73,14 +68,11 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
     from .frontend import async_register_frontend
     from .index import async_setup_index
     from .share_api import register_share_views
-    from .views import SamsungFrameThumbnailView
 
-    hass.http.register_view(SamsungFrameThumbnailView(hass))
     register_share_views(hass)
     # The card index commands and the local thumbnail and image views.
     async_setup_index(hass)
     _register_domain_actions(hass)
-    _register_domain_websocket(hass)
     # The dashboard card ships with the integration.
     await async_register_frontend(hass)
     return True
@@ -347,49 +339,6 @@ def _remote_filename(path: str) -> str:
     if not filename:
         raise ServiceValidationError("Image source must include a filename")
     return filename
-
-
-def _register_domain_websocket(hass: HomeAssistant) -> None:
-    """Register the Gallery WebSocket command once for the integration."""
-    from homeassistant.components import websocket_api
-
-    @websocket_api.websocket_command(
-        {
-            vol.Required("type"): f"{DOMAIN}/get_library",
-            vol.Optional("config_entry_id"): str,
-        }
-    )
-    @websocket_api.async_response
-    async def websocket_get_library(hass, connection, msg):
-        targets = loaded_frame_targets(hass)
-        config_entry_id = msg.get("config_entry_id")
-        if config_entry_id:
-            target = loaded_frame_target(hass, config_entry_id)
-            if target is None:
-                connection.send_error(
-                    msg["id"],
-                    "frame_not_loaded",
-                    "The selected Samsung Frame is not loaded",
-                )
-                return
-            targets = [target]
-        elif len(targets) != 1:
-            connection.send_error(
-                msg["id"],
-                "target_required",
-                "config_entry_id is required unless exactly one Samsung Frame is loaded",
-            )
-            return
-
-        target = targets[0]
-        data = await target.runtime.client.async_get_library_data()
-        from .media_source import signed_thumbnail_url
-
-        for item in data.get("items", []):
-            item["thumbnail"] = signed_thumbnail_url(hass, target.entry.entry_id, item["id"])
-        connection.send_result(msg["id"], data)
-
-    websocket_api.async_register_command(hass, websocket_get_library)
 
 
 def _register_domain_actions(hass: HomeAssistant) -> None:

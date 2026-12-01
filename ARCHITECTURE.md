@@ -106,7 +106,8 @@ custom_components/samsung_frame_art_director/
 ├── ai.py              # Provider registry + Gemini/OpenAI/Anthropic analyzer adapters
 ├── const.py           # Constants, option keys, defaults
 ├── file_access.py     # Canonical local-path boundary, opaque IDs, image MIME types
-├── views.py           # HTTP view serving local thumbnails to the dashboard
+├── index.py           # Card index WS commands + local thumbnail/image views
+├── www/               # The dashboard card (frame-art-browser.js), served by frontend.py
 ├── media_source.py    # Media Source provider (browse library in the Media panel)
 ├── sensor.py          # Gallery library sensor (+ gallery page number)
 ├── image.py           # Live "current artwork" preview entity
@@ -594,14 +595,17 @@ deliberately does **not** register entity-platform services for the same names
 (it would double-register and diverge); it only implements the native
 `turn_on`/`turn_off` Art-Mode toggle.
 
-A **WebSocket command** `samsung_frame_art_director/get_library` and the
-`SamsungFrameThumbnailView` HTTP view feed the example gallery dashboard. The
-command accepts `config_entry_id` and requires it when multiple Frames are
-loaded; thumbnail routes include the same entry ID. The
-gallery is also exposed via the `..._art_library` sensor's `items` attribute for
-template/auto-entities use. Thumbnail requests require Home Assistant
-authentication; gallery and Media Source results carry short-lived signed paths
-so browser image requests work without exposing an unauthenticated endpoint.
+The dashboard card (`www/frame-art-browser.js`) reads one frame's index over
+the **WebSocket commands** `samsung_frame_art_director/frames` and
+`samsung_frame_art_director/index` (`index.py`); each card is pinned to one
+frame with `frame: media_player.<frame>`. It finds the frame's entities through
+the entity registry (`config/entity_registry/get_entries` gives their unique
+IDs, `<entry_id>_<suffix>`) and writes the rule to the frame's rotation rule
+entity. The gallery is also exposed via the `..._art_library` sensor's `items`
+attribute for template/auto-entities use. Thumbnail and image requests require
+Home Assistant authentication; the index, gallery and Media Source results
+carry signed paths so browser image requests work without exposing an
+unauthenticated endpoint.
 The full user-facing service/entity catalog is in
 the [README](README.md#-services).
 

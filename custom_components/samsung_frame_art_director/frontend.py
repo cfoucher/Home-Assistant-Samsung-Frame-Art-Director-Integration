@@ -1,6 +1,6 @@
 """Serve the dashboard card and register it as a Lovelace resource.
 
-The card ships inside the integration (``frontend/frame-art-browser.js``) and
+The card ships inside the integration (``www/frame-art-browser.js``) and
 is served from ``/samsung_frame_art_director/frame-art-browser.js``. When
 Lovelace keeps its resources in storage, the integration adds the resource
 itself, keeps its ``?v=`` query on the manifest version, and drops the old
@@ -28,7 +28,8 @@ _LOGGER = logging.getLogger(__name__)
 
 CARD_FILENAME = "frame-art-browser.js"
 CARD_URL_PATH = f"/{DOMAIN}/{CARD_FILENAME}"
-CARD_FILE = Path(__file__).parent / "frontend" / CARD_FILENAME
+# Not "frontend/": a package there would shadow this module.
+CARD_FILE = Path(__file__).parent / "www" / CARD_FILENAME
 LEGACY_CARD_URL_PATH = "/local/frameart/frame-art-browser.js"
 ISSUE_CARD_RESOURCE_MANUAL = "card_resource_manual"
 _REGISTERED_KEY = "frontend_registered"

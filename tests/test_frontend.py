@@ -21,7 +21,7 @@ CARD_FILE = (
     Path(__file__).parent.parent
     / "custom_components"
     / DOMAIN
-    / "frontend"
+    / "www"
     / "frame-art-browser.js"
 )
 

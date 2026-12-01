@@ -1,4 +1,63 @@
+// Frame Curator dashboard card.
+//
+// Each card is pinned to one frame (`frame: media_player.<frame>`; optional
+// when exactly one frame is loaded). It reads the integration's index over
+// the websocket (`samsung_frame_art_director/index`), writes the rotation rule
+// to the frame's rule entity, and calls the integration's services for
+// favourites and Show now.
+//
+// The frame's own entities are found through the entity registry: the
+// display registry (`hass.entities`) lists this integration's entities, and
+// one `config/entity_registry/get_entries` call returns their unique IDs
+// (`<entry_id>_<suffix>`), which pin each entity to the frame's config entry.
+// Neither `hass.entities` nor `config/entity_registry/list_for_display`
+// carries unique IDs. If that lookup fails, entities on the media player's
+// device are matched by their default entity-ID endings.
+
+const DOMAIN = "samsung_frame_art_director";
+
+// Unique-ID suffixes (after "<entry_id>_") of the frame entities the card uses.
+const FRAME_ENTITY_SUFFIXES = [
+  "rotation_rule",
+  "next",
+  "previous",
+  "shuffle",
+  "trim_tv",
+  "tv_window",
+  "ha_window",
+  "playlist",
+  "slideshow_enabled",
+  "interval_preset",
+  "slideshow_interval",
+  "matte_style",
+  "matte_color",
+  "art_brightness",
+];
+const LIBRARY_SYNC_SUFFIX = "_library_sync";
+
+// Keys of the helper-based card (v40 and earlier); ignored without a warning.
+const LEGACY_CONFIG_KEYS = [
+  "rule_entity",
+  "include_entity",
+  "exclude_entity",
+  "filter_entity",
+  "marker",
+  "tv_entity",
+  "index_url",
+  "index_service",
+  "view_button",
+  "library_entity",
+];
+
+const EMPTY_STATES = ["", "unknown", "unavailable", "none"];
+const FAV_WORDS = ["favorites", "favourites", "favorite", "favourite", "faves"];
+
 class FrameArtBrowser extends HTMLElement {
+  static ALL_VIEW = "all";
+  static FAV_VIEW = "fav";
+  // Not a possible tag name (tags never contain a NUL).
+  static ROTATION_VIEW = "\u0000rotation";
+
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
@@ -6,7 +65,12 @@ class FrameArtBrowser extends HTMLElement {
     this._hass = null;
     this._index = null;
     this._error = null;
-    this._view = null;        // null | "all" | "fav" | tag name
+    this._configError = null;
+    this._frames = null;      // the integration's frame list, once fetched
+    this._frame = null;       // { entry_id, title, media_player } this card is pinned to
+    this._entities = {};      // unique-ID suffix -> entity_id, plus library_sync
+    this._entitiesFor = null; // entry_id the entities were resolved for
+    this._view = null;        // null | "all" | "fav" | ROTATION_VIEW | tag name
     this._builder = false;
     this._groups = [{ inc: new Set(), exc: new Set(), fav: false, favExc: false }];
     this._group = 0;
@@ -17,21 +81,19 @@ class FrameArtBrowser extends HTMLElement {
     this._scrollView = null;
     this._visible = 60;
     this._loadedAt = 0;
-    this._libraryState = null;
-    this._lastLibraryLoad = 0;
     this._applying = false;
     this._applyError = "";
     this._applyOk = "";
-    this._rebuilding = false;
-    this._pendingRebuild = false;
     this._detached = false;
-    this._externalRefreshTimer = null;
+    this._refreshTimer = null;
+    this._refreshDelay = 1500;
     this._status = "";
     this._loading = false;
-    this._rotationOverride = null;
-    this._lastViewButton = null;
+    this._loadAgain = false;
+    this._loadPromise = null;
     this._lastRule = null;
     this._lastWrittenRule = null;
+    this._watched = {};       // watched entity key -> last state signature
   }
 
   static getStubConfig() {
@@ -39,70 +101,41 @@ class FrameArtBrowser extends HTMLElement {
   }
 
   setConfig(config) {
-    this._config = {
-      index_url: "/api/frameart_media/.browser/index.json",
-      tv_entity: "media_player.living_room_frame",
-      filter_entity: "text.living_room_frame_slideshow_filter",
-      index_service: "shell_command.frameart_index",
-      include_entity: "input_text.frame_art_include",
-      rule_entity: "input_text.frame_art_rule",
-      exclude_entity: "input_text.frame_art_exclude",
-      view_button: "input_button.frame_art_view_rotation",
-      marker: "current rotation",
-      library_entity: "sensor.living_room_frame_art_library",
-      title: "Art",
-      page_size: 60,
-      ...config,
-    };
-    if (!this._index) this._index = this._readCache();
+    const clean = { ...(config || {}) };
+    for (const key of LEGACY_CONFIG_KEYS) delete clean[key];
+    const next = { title: "Frame Curator", page_size: 60, ...clean };
+    if (next.frame !== this._config.frame) this._resetFrame();
+    this._config = next;
+    this._configError = null;
+    this._retriedLoad = false;
     this._load();
   }
 
+  _resetFrame() {
+    clearTimeout(this._refreshTimer);
+    this._frames = null;
+    this._frame = null;
+    this._entities = {};
+    this._entitiesFor = null;
+    this._index = null;
+    this._view = null;
+    this._lightbox = null;
+    this._builder = false;
+    this._builderLoaded = false;
+    this._lastRule = null;
+    this._lastWrittenRule = null;
+    this._watched = {};
+  }
+
   set hass(hass) {
+    const first = !this._hass;
     this._hass = hass;
-    const value = this._rotation();
-    if (this._rotationOverride !== null && value === this._rotationOverride) {
-      this._rotationOverride = null;
-    }
-    const btn = hass.states[this._config.view_button];
-    if (btn) {
-      if (this._lastViewButton !== null && btn.state !== this._lastViewButton) {
-        this._view = this._config.marker;
-        this._render();
-      }
-      this._lastViewButton = btn.state;
-    }
-    const rule = hass.states[this._config.rule_entity];
-    if (rule && rule.state !== this._lastRule) {
-      const firstRule = this._lastRule === null;
-      this._lastRule = rule.state;
-      if (rule.state !== this._lastWrittenRule) {
-        this._builderLoaded = false;
-        if (!firstRule && !["", "unknown", "unavailable", "none"].includes(rule.state)) {
-          this._scheduleExternalRefresh();
-        }
-        if (this._builder || this._lightbox) {
-          this._ensureSelection();
-          this._render();
-        }
-      }
-    }
-    const library = hass.states[this._config.library_entity];
-    if (library) {
-      const count = String(library.state);
-      if (/^\d+$/.test(count)) {
-        if (this._libraryState === null) {
-          this._libraryState = count;
-        } else if (count !== this._libraryState && !this._loading
-                   && Date.now() - this._lastLibraryLoad > 30000) {
-          this._lastLibraryLoad = Date.now();
-          this._libraryState = count;
-          this._load();
-        }
-      }
-    }
-    if (!this._index && !this._loading && this._error && !this._retriedLoad) {
+    if (first) this._load();
+    this._followRule(hass);
+    this._watchFreshness(hass);
+    if (!this._index && !this._loading && (this._error || this._configError) && !this._retriedLoad) {
       this._retriedLoad = true;
+      this._frames = null;
       this._load();
     }
   }
@@ -124,17 +157,66 @@ class FrameArtBrowser extends HTMLElement {
 
   disconnectedCallback() {
     this._detached = true;
-    clearTimeout(this._externalRefreshTimer);
+    clearTimeout(this._refreshTimer);
     if (this._visBound && this._onVisible) {
       document.removeEventListener("visibilitychange", this._onVisible);
       this._visBound = false;
     }
   }
 
-  _rotation() {
-    if (this._rotationOverride !== null) return this._rotationOverride;
-    const state = this._hass && this._hass.states[this._config.filter_entity];
-    return state ? state.state || "" : "";
+  // An outside edit of the rule entity reloads the builder's selection and
+  // the index; the first sighting and the card's own write do not.
+  _followRule(hass) {
+    const id = this._entities.rotation_rule;
+    const rule = id && hass ? hass.states[id] : null;
+    if (!rule || rule.state === this._lastRule) return;
+    const firstRule = this._lastRule === null;
+    this._lastRule = rule.state;
+    if (rule.state === this._lastWrittenRule) return;
+    this._builderLoaded = false;
+    if (!firstRule && !EMPTY_STATES.includes(rule.state)) this._scheduleRefresh();
+    if (this._builder || this._lightbox) {
+      this._ensureSelection();
+      this._render();
+    }
+  }
+
+  // The playlist sensor moves on every tick, rule or order change; the
+  // library sync sensor after every sync. Either refreshes the index.
+  _watchFreshness(hass) {
+    if (!hass) return;
+    const signatures = {
+      playlist: (s) => {
+        const a = s.attributes || {};
+        return [s.state, a.cursor, a.current, a.rule].join("|");
+      },
+      library_sync: (s) => {
+        const a = s.attributes || {};
+        return [s.state, a.last_run, a.items].join("|");
+      },
+    };
+    let changed = false;
+    for (const [key, signature] of Object.entries(signatures)) {
+      const id = this._entities[key];
+      const state = id ? hass.states[id] : null;
+      if (!state) continue;
+      const value = signature(state);
+      if (this._watched[key] === undefined) {
+        this._watched[key] = value;
+      } else if (this._watched[key] !== value) {
+        this._watched[key] = value;
+        changed = true;
+      }
+    }
+    if (changed) this._scheduleRefresh();
+  }
+
+  _scheduleRefresh() {
+    clearTimeout(this._refreshTimer);
+    this._refreshTimer = setTimeout(() => {
+      this._refreshTimer = null;
+      if (!this._detached) this._load();
+    }, this._refreshDelay);
   }
 
   _flasher(message, ms = 2500) {
@@ -153,30 +235,36 @@ class FrameArtBrowser extends HTMLElement {
     return this._groups[this._group];
   }
 
-  _timeout(ms, message) {
-    return new Promise((resolve, reject) => {
-      setTimeout(() => reject(new Error(message || "timeout")), ms);
+  _withTimeout(promise, ms, message) {
+    let timer = null;
+    const timeout = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(message || "timeout")), ms);
     });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   }
 
-  _fetchWithTimeout(url, options, ms) {
-    const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout
-      ? AbortSignal.timeout(ms)
-      : undefined;
-    if (signal) return fetch(url, { ...options, signal });
-    return Promise.race([fetch(url, options), this._timeout(ms, "fetch timeout")]);
+  _errorText(err) {
+    if (err && typeof err === "object" && err.message) return String(err.message);
+    return String(err);
+  }
+
+  _frameEntity() {
+    return (this._frame && this._frame.media_player) || this._config.frame;
   }
 
   _cacheKey() {
-    return `frameart.index.v1:${this._config.index_url}`;
+    return `frameart.index.v2:${this._frame ? this._frame.entry_id : ""}`;
   }
 
   _readCache() {
+    if (!this._frame) return null;
     try {
       const raw = localStorage.getItem(this._cacheKey());
       if (!raw) return null;
       const data = JSON.parse(raw);
-      return data && Array.isArray(data.items) && data.items.length ? data : null;
+      if (!data || !Array.isArray(data.items) || !data.items.length) return null;
+      if (!data.frame || data.frame.entry_id !== this._frame.entry_id) return null;
+      return this._prepare(data);
     } catch (err) {
       return null;
     }
@@ -190,188 +278,245 @@ class FrameArtBrowser extends HTMLElement {
     }
   }
 
-  async _fetchIndex() {
-    let data = null;
-    let error = "";
-
-    if (this._hass && this._hass.callApi) {
-      try {
-        data = await Promise.race([
-          this._hass.callApi("GET", "frameart_browser/index"),
-          this._timeout(15000, "callApi timeout"),
-        ]);
-      } catch (err) {
-        error = String(err);
-      }
+  _load() {
+    if (!this._hass) {
+      this._render();
+      return Promise.resolve();
     }
-
-    if (!data) {
-      try {
-        const raw = localStorage.getItem("hassTokens");
-        const token = raw ? JSON.parse(raw).access_token : null;
-        if (token) {
-          const res = await this._fetchWithTimeout("/api/frameart_browser/index", {
-            headers: { Authorization: `Bearer ${token}` },
-            cache: "no-store",
-          }, 20000);
-          if (res.ok) {
-            data = await res.json();
-          } else {
-            error = error || `authorised index ${res.status}`;
-          }
-        }
-      } catch (err) {
-        error = error || String(err);
-      }
+    if (this._loading) {
+      this._loadAgain = true;
+      return this._loadPromise;
     }
-
-    if (!data) {
-      const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout
-        ? AbortSignal.timeout(20000)
-        : undefined;
-      const res = await fetch(`${this._config.index_url}?t=${Date.now()}`, { cache: "no-store", signal });
-      if (!res.ok) throw new Error(error ? `${error}; public index ${res.status}` : `public index ${res.status}`);
-      data = await res.json();
-    }
-    if (!data || !Array.isArray(data.items)) {
-      throw new Error("index payload has no items");
-    }
-    return data;
+    this._loadPromise = this._loadLoop();
+    return this._loadPromise;
   }
 
-  async _load() {
+  async _loadLoop() {
     this._loading = true;
-    this._error = null;
-    this._render();
     try {
-      const data = await this._fetchIndex();
-      this._index = data;
-      this._writeCache(data);
-      this._loadedAt = Date.now();
-      this._error = null;
-    } catch (err) {
-      this._error = String(err);
+      do {
+        this._loadAgain = false;
+        await this._loadOnce();
+      } while (this._loadAgain && !this._detached);
     } finally {
       this._loading = false;
       this._render();
     }
   }
 
-  _scheduleExternalRefresh() {
-    clearTimeout(this._externalRefreshTimer);
-    this._externalRefreshTimer = setTimeout(() => { this._watchExternalIndex(); }, 4000);
-  }
-
-  async _watchExternalIndex() {
-    if (this._rebuilding) return;
-    this._rebuilding = true;
+  async _loadOnce() {
+    this._error = null;
+    this._render();
     try {
-      await this._watchIndex(Date.now() + 45000, false);
-    } finally {
-      this._rebuilding = false;
-      if (this._pendingRebuild) {
-        this._pendingRebuild = false;
-        this._rebuildIndex();
-      }
-    }
-  }
-
-  async _watchIndex(deadline, announce = true) {
-    const before = this._index ? this._index.generated : null;
-    while (Date.now() < deadline) {
-      if (this._detached) return;
-      await new Promise((resolve) => setTimeout(resolve, 3000));
-      if (this._detached) return;
-      try {
-        const data = await this._fetchIndex();
-        if (!before || data.generated !== before) {
-          this._index = data;
-          this._writeCache(data);
-          this._loadedAt = Date.now();
-          this._error = null;
+      const frame = await this._resolveFrame();
+      if (!frame) return;
+      if (!this._index) {
+        const cached = this._readCache();
+        if (cached) {
+          this._index = cached;
           this._render();
-          return;
         }
-      } catch (err) {
-        /* the build may still be running */
       }
-    }
-    if (announce) {
-      this._status = "The index is still building; reload in a minute";
-      this._render();
+      await this._resolveEntities();
+      const data = await this._fetchIndex();
+      // A config change re-pinned the card meanwhile; the next pass loads it.
+      if (this._frame !== frame) return;
+      this._setIndex(data);
+    } catch (err) {
+      this._error = this._errorText(err);
     }
   }
 
-  async _rebuildIndex() {
-    if (this._detached) return;
-    if (this._rebuilding) {
-      this._pendingRebuild = true;
-      return;
+  async _resolveFrame() {
+    if (this._frame) return this._frame;
+    this._configError = null;
+    if (!this._frames) {
+      this._frames = await this._withTimeout(
+        this._hass.callWS({ type: `${DOMAIN}/frames` }), 15000, "frame list timeout");
     }
-    this._rebuilding = true;
-    try {
+    const frames = Array.isArray(this._frames) ? this._frames : [];
+    const names = frames.map((f) => f.media_player || f.title || f.entry_id).join(", ");
+    const wanted = this._config.frame;
+    let frame = null;
+    if (wanted) {
+      frame = frames.find((f) => f.media_player === wanted) || null;
+      if (!frame) {
+        this._configError = frames.length
+          ? `Frame "${wanted}" is not loaded. Set "frame:" to one of: ${names}`
+          : `Frame "${wanted}" is not loaded, and no Frame Curator frame is.`;
+      }
+    } else if (frames.length === 1) {
+      frame = frames[0];
+    } else if (frames.length > 1) {
+      this._configError = `Set "frame:" to one of: ${names}`;
+    } else {
+      this._configError = "No Frame Curator frame is loaded.";
+    }
+    if (!frame) {
+      this._frames = null;
+      return null;
+    }
+    this._frame = frame;
+    return frame;
+  }
+
+  async _resolveEntities() {
+    const entryId = this._frame.entry_id;
+    if (this._entitiesFor === entryId) return;
+    const hass = this._hass;
+    let display;
+    if (hass.entities && Object.keys(hass.entities).length) {
+      display = Object.entries(hass.entities).map(([id, e]) => ({
+        id, platform: e.platform, device: e.device_id,
+      }));
+    } else {
       try {
-        if (this._hass) {
-          const [domain, service] = this._config.index_service.split(".");
-          await this._hass.callService(domain, service, {});
+        const result = await hass.callWS({ type: "config/entity_registry/list_for_display" });
+        display = ((result && result.entities) || []).map((e) => ({
+          id: e.ei, platform: e.pl, device: e.di,
+        }));
+      } catch (err) {
+        display = [];
+      }
+    }
+    const ours = display.filter((e) => e.platform === DOMAIN);
+    const found = {};
+    if (ours.length) {
+      try {
+        const entries = await hass.callWS({
+          type: "config/entity_registry/get_entries",
+          entity_ids: ours.map((e) => e.id),
+        });
+        const prefix = `${entryId}_`;
+        for (const [id, entry] of Object.entries(entries || {})) {
+          const uid = entry && entry.unique_id;
+          if (typeof uid !== "string") continue;
+          if (uid.endsWith(LIBRARY_SYNC_SUFFIX)) {
+            if (!found.library_sync) found.library_sync = id;
+          } else if (uid.startsWith(prefix)) {
+            const suffix = uid.slice(prefix.length);
+            if (FRAME_ENTITY_SUFFIXES.includes(suffix)) found[suffix] = id;
+          }
         }
       } catch (err) {
-        this._status = `Index rebuild failed: ${err}`;
-        this._render();
-        return;
-      }
-      await this._watchIndex(Date.now() + 90000);
-    } finally {
-      this._rebuilding = false;
-      if (this._pendingRebuild) {
-        this._pendingRebuild = false;
-        this._rebuildIndex();
+        // No unique IDs: the media player's device and default entity IDs.
+        const player = ours.find((e) => e.id === this._frameEntity());
+        const device = player && player.device;
+        for (const e of ours) {
+          if (e.id.startsWith("sensor.") && e.id.endsWith(LIBRARY_SYNC_SUFFIX)) {
+            if (!found.library_sync) found.library_sync = e.id;
+          }
+          if (!device || e.device !== device) continue;
+          for (const suffix of FRAME_ENTITY_SUFFIXES) {
+            if (!found[suffix] && e.id.endsWith(`_${suffix}`)) found[suffix] = e.id;
+          }
+        }
       }
     }
+    if (!this._frame || this._frame.entry_id !== entryId) return;
+    this._entities = found;
+    this._entitiesFor = entryId;
+    this._lastRule = null;
+    this._watched = {};
+    this._followRule(hass);
+    this._watchFreshness(hass);
+  }
+
+  async _fetchIndex() {
+    const data = await this._withTimeout(
+      this._hass.callWS({ type: `${DOMAIN}/index`, entry_id: this._frame.entry_id }),
+      20000,
+      "index timeout",
+    );
+    if (!data || !Array.isArray(data.items)) {
+      throw new Error("index payload has no items");
+    }
+    return data;
+  }
+
+  // Card-side fields: item.name, item.fav (this frame's favourite).
+  _prepare(data) {
+    const frame = data.frame && typeof data.frame === "object" ? data.frame : {};
+    frame.playlist = Array.isArray(frame.playlist) ? frame.playlist : [];
+    frame.favorites = Array.isArray(frame.favorites) ? frame.favorites : [];
+    frame.on_tv = Array.isArray(frame.on_tv) ? frame.on_tv : [];
+    data.frame = frame;
+    data.tags = Array.isArray(data.tags) ? data.tags : [];
+    const favorites = new Set(frame.favorites);
+    for (const item of data.items) {
+      item.tags = Array.isArray(item.tags) ? item.tags : [];
+      item.name = item.title || item.id;
+      item.fav = favorites.has(item.id);
+    }
+    return data;
+  }
+
+  _setIndex(data) {
+    this._index = this._prepare(data);
+    this._writeCache(data);
+    this._loadedAt = Date.now();
+    this._error = null;
+    if (this._lightbox) {
+      const id = this._lightbox.id;
+      this._lightbox = data.items.find((i) => i.id === id) || this._lightbox;
+    }
+  }
+
+  _playlist() {
+    return this._index && this._index.frame ? this._index.frame.playlist : [];
   }
 
   _viewItems() {
     if (!this._index || !this._view) return [];
-    if (this._view === "all") return this._index.items;
-    if (this._view === "fav") return this._index.items.filter((i) => i.fav);
-    return this._index.items.filter((i) => i.tags.includes(this._view));
+    const items = this._index.items;
+    if (this._view === FrameArtBrowser.ALL_VIEW) return items;
+    if (this._view === FrameArtBrowser.FAV_VIEW) return items.filter((i) => i.fav);
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      const byId = new Map(items.map((i) => [i.id, i]));
+      return this._playlist().map((name) => byId.get(name)).filter(Boolean);
+    }
+    return items.filter((i) => i.tags.includes(this._view));
   }
 
   _viewTitle() {
-    if (this._view === "all") return "All art";
-    if (this._view === "fav") return "Favorites";
-    if (this._view === this._config.marker) return "Current rotation";
+    if (this._view === FrameArtBrowser.ALL_VIEW) return "All art";
+    if (this._view === FrameArtBrowser.FAV_VIEW) return "Favorites";
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) return "Current rotation";
     return this._view || "";
   }
 
   _call(service, data) {
-    if (!this._hass) return;
-    this._hass.callService("samsung_frame_art_director", service, data, {
-      entity_id: this._config.tv_entity,
-    });
+    if (!this._hass || !this._frame) return Promise.resolve();
+    return Promise.resolve(
+      this._hass.callService(DOMAIN, service, data, { entity_id: this._frameEntity() }),
+    );
   }
 
   _toggleFav(item) {
-    this._call("toggle_favorite", { content_id: item.id });
+    this._call("toggle_favorite", { name: item.id }).catch((err) => {
+      this._flasher(`Favorite failed: ${this._errorText(err)}`, 4000);
+    });
     item.fav = !item.fav;
-    this._status = item.fav ? "Added to favorites" : "Removed from favorites";
-    this._render();
-    clearTimeout(this._statusTimer);
-    this._statusTimer = setTimeout(() => { this._status = ""; this._render(); }, 2500);
+    if (this._index && this._index.frame) {
+      const favorites = this._index.frame.favorites.filter((name) => name !== item.id);
+      if (item.fav) favorites.push(item.id);
+      this._index.frame.favorites = favorites;
+    }
+    this._flasher(item.fav ? "Added to favorites" : "Removed from favorites");
   }
 
   _sendToTv(item) {
-    this._call("upload_art", { path: item.id });
-    this._status = `Sending ${item.name} to the Frame`;
-    this._render();
-    clearTimeout(this._statusTimer);
-    this._statusTimer = setTimeout(() => { this._status = ""; this._render(); }, 3000);
+    this._call("show_now", { name: item.id }).catch((err) => {
+      this._flasher(`Show now failed: ${this._errorText(err)}`, 4000);
+    });
+    this._flasher(`Showing ${item.name} on the Frame`, 3000);
   }
 
+  // Must split exactly like rules.py `_split_group`: a term joins the
+  // following "-" pieces when the joined name is a known tag, taking the
+  // longest known join ("black-and-white" even though "black-and" is not).
   _splitGroup(text) {
-    const source = this._index
-      ? this._index.all_tags || (this._index.tags || []).map((t) => t.tag)
-      : [];
+    const source = this._index ? (this._index.tags || []).map((t) => t.tag) : [];
     const known = new Set(source.map((t) => String(t).toLowerCase()));
     const pieces = [];
     let op = "+";
@@ -390,15 +535,19 @@ class FrameArtBrowser extends HTMLElement {
     let index = 0;
     while (index < pieces.length) {
       let [currentOp, currentText] = pieces[index];
+      let candidate = currentText;
       let cursor = index + 1;
+      let nextIndex = cursor;
       while (cursor < pieces.length && pieces[cursor][0] === "-") {
-        const candidate = `${currentText}-${pieces[cursor][1]}`;
-        if (!known.has(candidate.toLowerCase())) break;
-        currentText = candidate;
+        candidate = `${candidate}-${pieces[cursor][1]}`;
         cursor += 1;
+        if (known.has(candidate.toLowerCase())) {
+          currentText = candidate;
+          nextIndex = cursor;
+        }
       }
       merged.push([currentOp, currentText]);
-      index = cursor;
+      index = nextIndex;
     }
     return merged;
   }
@@ -411,7 +560,7 @@ class FrameArtBrowser extends HTMLElement {
       const group = { inc: new Set(), exc: new Set(), fav: false, favExc: false };
       for (const [op, term] of this._splitGroup(text)) {
         const name = term.trim().toLowerCase().replace(/\s+/g, " ");
-        if (["favorites", "favourites", "favorite", "favourite", "faves"].includes(name)) {
+        if (FAV_WORDS.includes(name)) {
           if (op === "-") group.favExc = true; else group.fav = true;
         } else if (op === "-") {
           group.exc.add(name);
@@ -427,18 +576,12 @@ class FrameArtBrowser extends HTMLElement {
   _ensureSelection() {
     if (this._builderLoaded) return;
     let value = "";
-    if (this._hass) {
-      const rule = this._hass.states[this._config.rule_entity];
-      if (rule) value = rule.state || "";
-      if (!value) {
-        const inc = this._hass.states[this._config.include_entity];
-        const exc = this._hass.states[this._config.exclude_entity];
-        const incList = inc && inc.state ? inc.state.split(",").map((t) => t.trim()).filter(Boolean) : [];
-        const excList = exc && exc.state ? exc.state.split(",").map((t) => t.trim()).filter(Boolean) : [];
-        if (incList.length || excList.length) {
-          value = incList.join("+") + excList.map((t) => `-${t}`).join("");
-        }
-      }
+    const id = this._entities.rotation_rule;
+    const state = id && this._hass ? this._hass.states[id] : null;
+    if (state && !EMPTY_STATES.includes(state.state)) {
+      value = state.state;
+    } else if (this._index && this._index.frame) {
+      value = this._index.frame.rule || "";
     }
     const parsed = this._parseRule(value);
     this._groups = parsed.length
@@ -506,35 +649,8 @@ class FrameArtBrowser extends HTMLElement {
     return `<div class="ruleline"><span class="rl-label">Current Rotation Tags:</span> <b>${this._esc(this._ruleText())}</b>${tail}</div>`;
   }
 
-  _applyMarkerLocally() {
-    if (!this._index) return;
-    const marker = this._config.marker.toLowerCase();
-    const groups = this._groups.filter((group) => group.inc.size || group.fav);
-    if (!groups.length) return;
-    let count = 0;
-    for (const item of this._index.items) {
-      const base = item.tags.filter((tag) => tag.toLowerCase() !== marker);
-      const lower = base.map((tag) => tag.toLowerCase());
-      const hit = groups.some((group) => this._groupMatches(group, lower, !!item.fav));
-      const has = item.tags.some((tag) => tag.toLowerCase() === marker);
-      if (hit) {
-        count++;
-        if (!has) item.tags.push(marker);
-      } else if (has) {
-        item.tags = item.tags.filter((tag) => tag.toLowerCase() !== marker);
-      }
-    }
-    const existing = this._index.tags.find((tag) => tag.tag === marker);
-    if (count >= 3) {
-      if (existing) existing.count = count;
-      else this._index.tags.push({ tag: marker, count });
-      this._index.tags.sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-    } else if (existing) {
-      this._index.tags = this._index.tags.filter((tag) => tag.tag !== marker);
-    }
-    this._render();
-  }
-
+  // Writes the rule to the frame's rule entity; the playlist follows it at
+  // once. Without a resolved rule entity, the set_rule action does the same.
   async _applyBuilder() {
     this._applyError = "";
     this._applyOk = "";
@@ -544,74 +660,63 @@ class FrameArtBrowser extends HTMLElement {
       this._render();
       return;
     }
-    const first = this._groups[0];
-    const include = [...first.inc].join(",");
-    const exclude = [...first.exc].join(",");
     const rule = this._ruleText();
     if (rule.length > 255) {
       this._applyError = "The rule is longer than 255 characters";
       this._render();
       return;
     }
+    if (!this._hass || !this._frame) {
+      this._applyError = "Not connected to Home Assistant";
+      this._render();
+      return;
+    }
     this._applying = true;
     this._status = "Applying selection…";
     this._render();
+    const previousWritten = this._lastWrittenRule;
+    this._lastWrittenRule = rule;
+    let error = null;
+    let count = null;
+    const ruleEntity = this._entities.rotation_rule;
     try {
-      if (this._hass) {
-        const result = await this._hass.callService(
-          "frameart_media",
-          "apply_selection",
-          { rule, include, exclude, tag: this._config.marker },
-          {},
-          true,
-          true
-        );
-        const response = result && result.response ? result.response : null;
-        if (response && response.error) {
-          this._applying = false;
-          this._applyError = String(response.error);
-          this._status = String(response.error);
-          this._render();
-          clearTimeout(this._statusTimer);
-          this._statusTimer = setTimeout(() => { this._status = ""; this._render(); }, 4000);
-          return;
-        }
-        this._lastWrittenRule = rule;
-        await this._hass.callService("input_text", "set_value", { value: rule }, { entity_id: this._config.rule_entity });
-        await this._hass.callService("input_text", "set_value", { value: include }, { entity_id: this._config.include_entity });
-        await this._hass.callService("input_text", "set_value", { value: exclude }, { entity_id: this._config.exclude_entity });
-        await this._hass.callService("text", "set_value", { value: this._config.marker }, { entity_id: this._config.filter_entity });
-        this._rotationOverride = this._config.marker;
-        this._builder = false;
-        this._builderLoaded = false;
-        const matched = response ? response.matched : null;
-        this._applying = false;
-        this._applyOk = matched === null ? "Selection applied" : `Applied: ${matched} artworks marked`;
-        this._status = this._applyOk;
-        if (matched !== null) this._applyMarkerLocally();
-        this._render();
-        await this._rebuildIndex();
+      if (ruleEntity) {
+        await this._hass.callService(
+          "text", "set_value", { value: rule }, { entity_id: ruleEntity }, false);
       } else {
-        this._applying = false;
-        this._applyError = "Not connected to Home Assistant";
-        this._render();
+        const result = await this._hass.callService(
+          DOMAIN, "set_rule", { rule }, { entity_id: this._frameEntity() }, false, true);
+        const response = result && result.response ? result.response : null;
+        if (response && response.error) error = String(response.error);
+        else if (response && Number.isFinite(response.count)) count = response.count;
       }
     } catch (err) {
-      this._applying = false;
-      this._status = `Apply failed: ${err}`;
-      this._applyError = this._status;
+      // The rule entity raises the same text set_rule would return.
+      error = this._errorText(err);
     }
-    this._render();
-    clearTimeout(this._statusTimer);
-    this._statusTimer = setTimeout(() => { this._status = ""; this._render(); }, 4000);
+    if (error) {
+      this._lastWrittenRule = previousWritten;
+      this._applying = false;
+      this._applyError = error;
+      this._flasher(error, 4000);
+      return;
+    }
+    this._builder = false;
+    this._builderLoaded = false;
+    await this._load();
+    if (count === null && !this._error && this._index) count = this._playlist().length;
+    this._applying = false;
+    this._applyOk = count === null ? "Rotation rule applied" : `Applied: ${count} artworks in the rotation`;
+    this._flasher(this._applyOk, 4000);
   }
 
   _tile(item) {
-    return `<div class="tile" data-id="${item.id}">
-      <img loading="lazy" src="${item.thumb}" alt="${this._esc(item.name)}">
-      <button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${item.id}"
+    const id = this._esc(item.id);
+    return `<div class="tile" data-id="${id}">
+      <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
+      <button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
         title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
-      <button class="ov tv" data-act="tv" data-id="${item.id}" title="Send to the Frame">▣</button>
+      <button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>
     </div>`;
   }
 
@@ -628,7 +733,22 @@ class FrameArtBrowser extends HTMLElement {
     return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  _escText(value) {
+    return String(value ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  }
+
   _render() {
+    if (this._configError) {
+      // A config error replaces the whole card.
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host { display: block; }
+          ha-card { padding: 12px; }
+          .warn { color: #e0695f; font-size: 13px; }
+        </style>
+        <ha-card><div class="warn">${this._escText(this._configError)}</div></ha-card>`;
+      return;
+    }
     const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
     const prevBuilder = this.shadowRoot.querySelector(".bgrid.scroll");
     const prevLight = this.shadowRoot.querySelector(".panel.light");
@@ -641,18 +761,15 @@ class FrameArtBrowser extends HTMLElement {
     }
     const total = this._index ? this._index.items.length : 0;
     const favCount = this._index ? this._index.items.filter((i) => i.fav).length : 0;
-    const allTags = this._index
+    const rotationCount = this._playlist().length;
+    const tags = this._index
       ? [...this._index.tags].sort((a, b) => a.tag.localeCompare(b.tag))
       : [];
-    const markerTag = allTags.find((t) => t.tag === this._config.marker);
-    const tags = allTags.filter((t) => t.tag !== this._config.marker);
 
     const pills = [
-      `<button class="chip ${this._view === "all" ? "active" : ""}" data-act="all">All <span class="c">${total}</span></button>`,
-      `<button class="chip ${this._view === "fav" ? "active" : ""}" data-act="favs">Favorites <span class="c">${favCount}</span></button>`,
-      markerTag
-        ? `<button class="chip marker ${this._view === this._config.marker ? "active" : ""}" data-act="tag" data-tag="${this._esc(this._config.marker)}">Current Rotation <span class="c">${markerTag.count}</span></button>`
-        : "",
+      `<button class="chip ${this._view === FrameArtBrowser.ALL_VIEW ? "active" : ""}" data-act="all">All <span class="c">${total}</span></button>`,
+      `<button class="chip ${this._view === FrameArtBrowser.FAV_VIEW ? "active" : ""}" data-act="favs">Favorites <span class="c">${favCount}</span></button>`,
+      `<button class="chip marker ${this._view === FrameArtBrowser.ROTATION_VIEW ? "active" : ""}" data-act="rotation">Current Rotation <span class="c">${rotationCount}</span></button>`,
     ].join("");
     const searchInput = `<input class="search" type="search" placeholder="Filter tags" aria-label="Filter tags">`;
     const tagChips = tags
@@ -719,7 +836,7 @@ class FrameArtBrowser extends HTMLElement {
             <button class="pill" data-act="apply" ${this._applying ? "disabled" : ""}>${this._applying ? "Applying…" : "Apply"}</button>
             <button class="pill" data-act="clear">Clear group</button>
           </div>
-          <div class="muted">Groups are joined with OR. Inside a group + requires a tag and − excludes it. Comma separates groups. Apply marks the matches and sets the rotation to Current rotation.</div>
+          <div class="muted">Groups are joined with OR. Inside a group + requires a tag and − excludes it. Comma separates groups. Apply sets this Frame's rotation rule; its playlist follows the rule.</div>
         </div>
       </div>`;
     }
@@ -833,7 +950,7 @@ class FrameArtBrowser extends HTMLElement {
           <h3>${this._esc(this._config.title)}</h3>
           ${ready ? searchInput : ""}
           ${ready ? `<button class="close" data-act="builder" title="Build rotation">⚙</button>
-          <button class="close" data-act="refresh" title="Rebuild index">⟳</button>` : ""}
+          <button class="close" data-act="refresh" title="Refresh">⟳</button>` : ""}
         </div>
         ${ready ? `<div class="chips">${pills}</div>
         <div class="chips">${tagChips}</div>` : ""}
@@ -884,10 +1001,10 @@ class FrameArtBrowser extends HTMLElement {
           <strong class="ttl">${this._esc(item.name)}</strong>
           <button class="close round" data-act="close-light" title="Close">✕</button>
         </div>
-        <img class="big" src="${item.full || item.thumb}" alt="${this._esc(item.name)}">
+        <img class="big" src="${this._esc(item.full || item.thumb)}" alt="${this._esc(item.name)}">
         <div class="row">
-          <button class="pill" data-act="fav" data-id="${item.id}">${item.fav ? "♥ Unfavorite" : "♡ Favorite"}</button>
-          <button class="pill" data-act="tv" data-id="${item.id}">▣ Send to Frame</button>
+          <button class="pill" data-act="fav" data-id="${this._esc(item.id)}">${item.fav ? "♥ Unfavorite" : "♡ Favorite"}</button>
+          <button class="pill" data-act="tv" data-id="${this._esc(item.id)}">▣ Send to Frame</button>
         </div>
         <div class="groups light-groups">
           ${groupChips}
@@ -896,7 +1013,7 @@ class FrameArtBrowser extends HTMLElement {
         </div>
         <div class="tags">
           <span class="tchip ${cur.fav ? "inc" : ""} ${cur.favExc ? "exc" : ""}">favorites<button class="tb" data-act="fav-inc" title="Only favorites in this group">+</button><button class="tb" data-act="fav-exc" title="Exclude favorites from this group">−</button></span>
-          ${item.tags.filter((t) => t !== this._config.marker).map((t) => {
+          ${item.tags.map((t) => {
             const group = this._cur();
             const inc = group.inc.has(t);
             const exc = group.exc.has(t);
@@ -947,12 +1064,13 @@ class FrameArtBrowser extends HTMLElement {
         this._applyError = "";
         this._applyOk = "";
       }
-      if (act === "all") { this._view = "all"; this._visible = this._config.page_size; this._render(); return; }
-      if (act === "favs") { this._view = "fav"; this._visible = this._config.page_size; this._render(); return; }
+      if (act === "all") { this._view = FrameArtBrowser.ALL_VIEW; this._visible = this._config.page_size; this._render(); return; }
+      if (act === "favs") { this._view = FrameArtBrowser.FAV_VIEW; this._visible = this._config.page_size; this._render(); return; }
+      if (act === "rotation") { this._view = FrameArtBrowser.ROTATION_VIEW; this._visible = this._config.page_size; this._render(); return; }
       if (act === "tag") { this._view = button.dataset.tag; this._visible = this._config.page_size; this._render(); return; }
       if (act === "close-panel") { this._view = null; this._render(); return; }
       if (act === "close-light") { this._closeLightbox(); return; }
-      if (act === "refresh") { this._rebuildIndex(); return; }
+      if (act === "refresh") { this._load(); return; }
       if (act === "retry") { this._load(); return; }
       if (act === "more") { this._visible += this._config.page_size; this._render(); return; }
       if (act === "builder") { this._openBuilder(); return; }
@@ -1074,7 +1192,7 @@ customElements.define("frame-art-browser", FrameArtBrowser);
 window.customCards = window.customCards || [];
 window.customCards.push({
   type: "frame-art-browser",
-  name: "Frame Art Browser",
-  description: "Browse the Frame art library by tag, favourites, send to TV and a rotation builder.",
+  name: "Frame Curator",
+  description: "Browse the art library by tag, keep one Frame's favourites, show art now and build its rotation rule.",
   preview: false,
 });

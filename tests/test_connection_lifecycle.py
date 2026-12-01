@@ -62,14 +62,13 @@ async def test_domain_setup_registers_shared_interfaces(hass):
         for call in hass.http.register_view.call_args_list
     }
     assert registered == {
-        "SamsungFrameThumbnailView",
         "ShareLibraryView",
         "ShareImageView",
         "ShareThumbView",
         "LocalThumbView",
         "LocalImageView",
     }
-    assert hass.http.register_view.call_count == 6
+    assert hass.http.register_view.call_count == 5
     for action in (
         "set_artmode",
         "upload_art",
@@ -97,7 +96,7 @@ async def test_domain_setup_registers_shared_interfaces(hass):
 
 
 async def test_domain_setup_registers_websocket_interface(hass):
-    """The gallery and card index WebSocket commands are owned by domain setup."""
+    """The card index WebSocket commands are owned by domain setup."""
     hass.http = MagicMock(async_register_static_paths=AsyncMock())
 
     with patch(
@@ -108,7 +107,6 @@ async def test_domain_setup_registers_websocket_interface(hass):
     commands = sorted(call.args[1]._ws_command for call in register_command.call_args_list)
     assert commands == [
         f"{DOMAIN}/frames",
-        f"{DOMAIN}/get_library",
         f"{DOMAIN}/index",
     ]
 

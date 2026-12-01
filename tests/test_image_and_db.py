@@ -1176,3 +1176,25 @@ async def test_delete_art_refuses_a_tracked_out_of_root_file(hass, tmp_path):
     assert outside.exists()
     assert str(outside) in await client.async_get_local_art_paths()
 
+async def test_library_hides_a_tracked_symlink_that_escapes_allowed_roots(
+    hass,
+    tmp_path,
+):
+    """Tracking a symlink does not let previews escape the library boundary."""
+    hass.config.config_dir = str(tmp_path / "config")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"outside")
+    link = Path(hass.config.path("www", "escape.png"))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(outside)
+    except OSError as err:
+        pytest.skip(f"symlinks unavailable: {err}")
+
+    frame_client = SamsungFrameClient(hass, "frame.local")
+    frame_client.set_db_path(str(tmp_path / "frame-art.db"))
+    await frame_client.async_add_local_art(
+        str(link), "test", "escape", 1, 1, outside.stat().st_size
+    )
+
+    assert (await frame_client.async_get_library_data())["items"] == []

@@ -5,16 +5,11 @@ identifier is its library name; "playing" it on a frame's
 ``media_player`` entity is Show now on that frame (see
 ``media_player.async_play_media``). Thumbnails come from the local
 thumbnail view (``index.LocalThumbView``).
-
-``signed_thumbnail_url`` still serves the older per-frame gallery command
-(``get_library``) and ``SamsungFrameThumbnailView``.
 """
 from __future__ import annotations
 
 from datetime import timedelta
-from urllib.parse import quote
 
-from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.media_source import (
     BrowseMediaSource,
     MediaSource,
@@ -41,24 +36,6 @@ _BROWSE_SIGN_EXPIRY = timedelta(minutes=5)
 async def async_get_media_source(hass: HomeAssistant) -> ArtLibraryMediaSource:
     """Set up the Samsung Frame art library media source."""
     return ArtLibraryMediaSource(hass)
-
-
-def signed_thumbnail_url(
-    hass: HomeAssistant,
-    config_entry_id: str,
-    media_id: str,
-) -> str:
-    """Build a TV-library thumbnail URL from an opaque, database-backed media ID."""
-    path = (
-        "/api/samsung_frame_art_director/thumbnail/"
-        f"{quote(config_entry_id, safe='')}/{quote(media_id, safe='')}"
-    )
-    return async_sign_path(
-        hass,
-        path,
-        timedelta(minutes=5),
-        use_content_user=True,
-    )
 
 
 def _browse_thumb(hass: HomeAssistant, name: str) -> str:
