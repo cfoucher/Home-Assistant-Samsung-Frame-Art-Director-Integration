@@ -42,8 +42,10 @@ def recompute(p: Playlist, members_in_processed_order: list[str]) -> Playlist:
     Items still present keep their relative positions; items no longer
     members drop out; new members are appended at the end in the given order.
     The cursor stays on the current item, or, if that item was dropped, on
-    the next surviving item after it in the old order (wrapping). When no old
-    item survives the cursor starts at the first item.
+    the next surviving item after it in the old order; when none survives
+    after it, on the first appended member, else wrapping to the first
+    surviving item. When no old item survives the cursor starts at the
+    first item.
     """
     members: list[str] = []
     seen: set[str] = set()
@@ -58,15 +60,16 @@ def recompute(p: Playlist, members_in_processed_order: list[str]) -> Playlist:
     if not names:
         return Playlist([], -1)
 
+    appended = names[len(kept):]
     target = None
     old = current(p)
     if old is not None:
-        count = len(p.names)
-        for step in range(count):
-            candidate = p.names[(p.cursor + step) % count]
-            if candidate in seen:
-                target = candidate
-                break
+        # The current item, else the next survivor up to the end of the old
+        # list; past that end the appended members come next (they follow the
+        # old items), and only then does the scan wrap to the start.
+        target = next((name for name in p.names[p.cursor:] if name in seen), None)
+        if target is None:
+            target = appended[0] if appended else (kept[0] if kept else None)
     cursor = names.index(target) if target is not None else 0
     return Playlist(names, cursor)
 

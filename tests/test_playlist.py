@@ -37,9 +37,19 @@ def test_recompute_keeps_current_when_still_member():
     assert p.names == ["a", "c", "x"] and current(p) == "c"
 
 
-def test_recompute_current_dropped_wraps_to_first_survivor():
+def test_wrap_prefers_appended_member():
+    """The last item dropped: the appended member is next, not a wrap to the start."""
     p = recompute(Playlist(["a", "b", "c"], 2), ["a", "b", "d"])
-    assert p.names == ["a", "b", "d"] and current(p) == "a"
+    assert p.names == ["a", "b", "d"] and current(p) == "d"
+    # Survivors after the dropped item still come before appended members.
+    p = recompute(Playlist(["a", "b", "c"], 1), ["a", "c", "d"])
+    assert current(p) == "c"
+
+
+def test_recompute_current_dropped_wraps_to_first_survivor():
+    """With nothing appended, the scan still wraps to the first survivor."""
+    p = recompute(Playlist(["a", "b", "c"], 2), ["a", "b"])
+    assert p.names == ["a", "b"] and current(p) == "a"
 
 
 def test_recompute_current_dropped_skips_dropped_followers():
