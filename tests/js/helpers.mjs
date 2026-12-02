@@ -17,9 +17,19 @@ class FakeNode {
   constructor() {
     this.innerHTML = "";
     this.children = [];
+    this.listeners = {};
   }
-  addEventListener() {}
-  removeEventListener() {}
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  removeEventListener(type, fn) {
+    this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn);
+  }
+  // Deliver an event that bubbled up to this root.
+  dispatch(type, event) {
+    for (const fn of this.listeners[type] || []) fn(event);
+    return event;
+  }
   querySelector() {
     return null;
   }
@@ -70,6 +80,8 @@ export function loadCard({ storage = makeStorage() } = {}) {
     window: {},
     document: {
       visibilityState: "visible",
+      documentElement: { style: { overflow: "" } },
+      body: { style: { overflow: "" } },
       addEventListener() {},
       removeEventListener() {},
       createElement() {

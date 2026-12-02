@@ -10,11 +10,13 @@ import asyncio
 import logging
 import os
 from contextlib import contextmanager
+from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from . import frame_store, library_db
+from . import frame_store, io_abort, library_db
 from .cache import CACHE_DIR
+from .cache import check_name as check_cache_name
 from .const import DEFAULT_LIBRARY_DIR, DOMAIN
 from .database import sqlite_connection
 from .file_access import (
@@ -49,6 +51,10 @@ WAKE_WAIT_SECONDS = 45
 WAKE_SETTLE_SECONDS = 5
 WAKE_POLL_SECONDS = 5
 ART_OPERATION_TIMEOUT_SECONDS = 15
+# After a timed-out TV worker's connections are closed, how long its caller
+# (and the Art lock) waits for the thread to return before abandoning it. An
+# operation therefore holds the lock at most its timeout plus this.
+ABORT_DRAIN_SECONDS = ART_OPERATION_TIMEOUT_SECONDS
 ART_PREVIEW_CACHE_SECONDS = 5
 ART_LIBRARY_SCHEMA_VERSION = 1
 
@@ -101,6 +107,26 @@ class AuthenticationRejectedError(Exception):
 
 class DeviceUnavailableError(ConnectionError):
     """Raised when startup validation cannot reach a usable TV endpoint."""
+
+
+class TvOperationAborted(TimeoutError):
+    """A TV operation was stopped by a connection reset or an unload."""
+
+
+class _ActiveOp:
+    """One in-flight TV worker: its connections and its caller's give-up signal."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.abort = io_abort.IoAbort(name)
+        self.giveup = asyncio.Event()
+        self.started = monotonic()
+
+
+def _discard_worker_result(worker: asyncio.Task) -> None:
+    """Retrieve an aborted worker's outcome; its result is never used."""
+    if not worker.cancelled():
+        _LOGGER.debug("Aborted TV worker ended with: %r", worker.exception())
 
 
 # Suffixes of third-party timeout types. ``samsungtvws`` raises
@@ -157,7 +183,11 @@ class SamsungFrameClient:
         # authenticated remote channel on newer Frame firmware.
         self._art_port: int | None = None
         # Serialize art channel operations to avoid contention (upload vs set_artmode, etc.)
-        self._art_lock: asyncio.Lock = asyncio.Lock()
+        # A reset (button or unload) can free it from a stuck holder.
+        self._art_lock = io_abort.RecoverableLock()
+        # In-flight TV workers, so a reset or unload can abort their I/O.
+        self._active_ops: set[_ActiveOp] = set()
+        self._closing = False
         # DB path (set on demand by caller)
         self._db_path: str | None = None
         self._local_db_path: str | None = None
@@ -168,6 +198,12 @@ class SamsungFrameClient:
         # Directories whose uploads are library items (see frame_store.upload_name).
         self._name_dirs: list[str] = [str(CACHE_DIR), DEFAULT_LIBRARY_DIR]
         self._name_roots: tuple[str, ...] | None = None
+        # The frame cache: since 2.0 every library upload comes from here.
+        self._cache_dir: Path = CACHE_DIR
+
+    def set_cache_dir(self, directory: str | os.PathLike[str]) -> None:
+        """Set the frame cache directory that previews read uploaded files from."""
+        self._cache_dir = Path(directory)
 
     def set_name_dirs(self, dirs: list[str]) -> None:
         """Set the frame cache and legacy library directories (library-named uploads)."""
@@ -225,6 +261,13 @@ class SamsungFrameClient:
             kwargs["token"] = self._token
         if timeout is not None:
             kwargs["timeout"] = timeout
+        abort = io_abort.current()
+        if abort is not None:
+            # A late worker of an aborted operation opens nothing new.
+            abort.check()
+            # Reach the websocket during open()'s startup loop too.
+            io_abort.hook_sdk_connect()
+            return abort.track(SamsungTVWS(self._host, **kwargs))
         return SamsungTVWS(self._host, **kwargs)
 
     def _make_art(self, tv, *, port: int | None = None):
@@ -251,26 +294,152 @@ class SamsungFrameClient:
                     self._host,
                     exc_info=True,
                 )
+        abort = io_abort.current()
+        if abort is not None:
+            abort.check()
+            abort.track(art)
+            # Thumbnails arrive on a separate D2D socket; an abort closes it too.
+            open_d2d = getattr(art, "_open_d2d_socket", None)
+            if callable(open_d2d):
+                def _open_tracked(conn_info, _open=open_d2d):
+                    abort.check()
+                    return abort.track(_open(conn_info))
+
+                art._open_d2d_socket = _open_tracked
         return art
 
     @staticmethod
-    async def _async_run_blocking_contained(fn, timeout: float):
-        """Run sync I/O without letting a timed-out worker escape its caller.
-
-        ``asyncio.to_thread`` cannot stop an in-flight socket call. Shielding
-        and draining the worker keeps the surrounding Art lock or port attempt
-        active until that call has actually returned, so the next operation
-        cannot overlap it.
-        """
-        worker = asyncio.create_task(asyncio.to_thread(fn))
+    async def _wait_worker(worker: asyncio.Task, giveup: asyncio.Event, timeout: float) -> bool:
+        """Wait for ``worker`` up to ``timeout``; False on timeout or give-up."""
+        if worker.done():
+            return True
+        if giveup.is_set():
+            return False
+        stop = asyncio.create_task(giveup.wait())
         try:
-            return await asyncio.wait_for(asyncio.shield(worker), timeout=timeout)
-        except (TimeoutError, asyncio.CancelledError):
+            # asyncio.wait never cancels the worker; wait_for only bounds it.
+            await asyncio.wait_for(
+                asyncio.wait({worker, stop}, return_when=asyncio.FIRST_COMPLETED),
+                timeout,
+            )
+        except TimeoutError:
+            pass
+        finally:
+            stop.cancel()
+        return worker.done()
+
+    async def _async_run_blocking_contained(self, fn, timeout: float, *, name: str | None = None):
+        """Run sync TV I/O in a thread; it can never hold its caller forever.
+
+        ``asyncio.to_thread`` cannot stop an in-flight socket call, and socket
+        timeouts bound silence, not total time. On timeout (or cancellation, or
+        a reset) the worker's connections are shut down (``io_abort``), which
+        makes its blocked call return; the worker is then drained for at most
+        ``ABORT_DRAIN_SECONDS`` so the next operation normally does not overlap
+        it. A worker still running after that is abandoned with a warning: the
+        caller raises, its lock is released, and the late result is discarded.
+        """
+        op = _ActiveOp(name or getattr(fn, "__qualname__", "TV operation"))
+        if self._closing:
+            raise TvOperationAborted(f"{op.name}: the TV connection is closed")
+        if self._art_lock.stale():
+            # A reset took the Art lock back from this caller: it may hold the
+            # lock no longer, so it must not start TV I/O beside the new holder.
+            raise TvOperationAborted(f"{op.name}: the TV connection was reset")
+        self._active_ops.add(op)
+        token = io_abort.CURRENT.set(op.abort)
+        try:
+            worker = asyncio.create_task(asyncio.to_thread(fn))
+        finally:
+            io_abort.CURRENT.reset(token)
+        try:
             try:
-                await worker
-            except Exception:  # noqa: BLE001
+                finished = await self._wait_worker(worker, op.giveup, timeout)
+            except asyncio.CancelledError:
+                await self._stop_worker(op, worker, "cancelled")
+                raise
+            if finished:
+                return worker.result()
+            reason = "reset" if op.giveup.is_set() else "timed out"
+            await self._stop_worker(op, worker, reason)
+            if reason == "reset":
+                raise TvOperationAborted(f"{op.name} was aborted by a connection reset")
+            raise TimeoutError(f"{op.name} timed out after {timeout} s")
+        finally:
+            self._active_ops.discard(op)
+
+    async def _stop_worker(self, op: _ActiveOp, worker: asyncio.Task, reason: str) -> None:
+        """Abort the worker's I/O, drain it briefly, then let the caller go."""
+        op.abort.abort()
+        if not worker.done():
+            drain = 0.0 if op.giveup.is_set() else ABORT_DRAIN_SECONDS
+            try:
+                await asyncio.shield(self._wait_worker(worker, op.giveup, drain))
+            except asyncio.CancelledError:
                 pass
-            raise
+        if worker.done():
+            _discard_worker_result(worker)
+            _LOGGER.debug(
+                "TV operation %s on %s %s after %.1f s; its I/O was aborted",
+                op.name,
+                self._host,
+                reason,
+                monotonic() - op.started,
+            )
+            return
+        held_since = self._art_lock.held_since
+        _LOGGER.warning(
+            "TV operation %s on %s %s and did not stop within %.0f s after its "
+            "connections were closed; releasing the Art lock after %.1f s (held "
+            "for %.1f s). Its late result will be discarded",
+            op.name,
+            self._host,
+            reason,
+            ABORT_DRAIN_SECONDS,
+            monotonic() - op.started,
+            monotonic() - held_since if held_since is not None else 0.0,
+        )
+        worker.add_done_callback(_discard_worker_result)
+
+    async def async_reset_connection(self, *, close: bool = False) -> bool:
+        """Abort in-flight TV operations and free the Art lock, without a reload.
+
+        Every running operation's connections are shut down and its caller is
+        released at once. A holder that still has not let go of the Art lock
+        after a short grace period is forced off it. ``close`` (unload) also
+        refuses every later operation. Returns True when anything was aborted.
+        """
+        if close:
+            self._closing = True
+        ops = list(self._active_ops)
+        for op in ops:
+            op.abort.abort()
+            op.giveup.set()
+        self._drop_art_preview_cache()
+        stuck_since = self._art_lock.held_since
+        forced = False
+        if stuck_since is not None:
+            # The current holder may start no further TV I/O, even one its
+            # error handling would otherwise go on to after the aborted call.
+            self._art_lock.revoke()
+            for _ in range(20):
+                if self._art_lock.held_since != stuck_since:
+                    break
+                await asyncio.sleep(0.05)
+            if self._art_lock.held_since == stuck_since and self._art_lock.force_release():
+                forced = True
+                _LOGGER.warning(
+                    "TV connection reset on %s: the Art lock was held for %.1f s; released",
+                    self._host,
+                    monotonic() - stuck_since,
+                )
+        _LOGGER.info(
+            "TV connection reset on %s: %d operation(s) aborted%s",
+            self._host,
+            len(ops),
+            ", lock released" if forced else "",
+        )
+        return bool(ops) or forced
 
     def _capture_token(self, tv) -> None:
         """Capture a token the TV may have (re)issued on this connection and
@@ -397,6 +566,7 @@ class SamsungFrameClient:
                 return await self._async_run_blocking_contained(
                     _call,
                     ART_OPERATION_TIMEOUT_SECONDS,
+                    name=f"art {fn_name}",
                 )
             except Exception as e:  # noqa: BLE001
                 _LOGGER.debug("art %s failed: %r", fn_name, e)
@@ -1423,6 +1593,66 @@ class SamsungFrameClient:
             del self._art_preview_cache
         self._art_preview_cache_time = 0.0
 
+    def _local_preview_bytes(self, content_id: str) -> bytes | None:
+        """Blocking: the uploaded file's bytes for ``content_id``, or None.
+
+        Since 2.0 uploads come from the frame cache, so ``art_library.name``
+        names a file in the cache directory. Legacy rows uploaded straight
+        from the library are matched through ``local_art`` as before.
+        """
+        if not self._db_path or not content_id:
+            return None
+        candidates: list[Path] = []
+        try:
+            with self._get_db() as conn:
+                columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(art_library)")
+                }
+                if "name" in columns:
+                    row = conn.execute(
+                        "SELECT name FROM art_library WHERE content_id = ?",
+                        (content_id,),
+                    ).fetchone()
+                    name = row[0] if row else None
+                    if name and not name.startswith(frame_store.ONEOFF_PREFIX):
+                        try:
+                            candidates.append(self._cache_dir / check_cache_name(name))
+                        except ValueError:
+                            _LOGGER.debug("Art Preview: unsafe cache name %r", name)
+                if "source_file" in columns:
+                    try:
+                        row = conn.execute(
+                            """
+                            SELECT art_library.source_file
+                            FROM art_library
+                            JOIN local_art
+                              ON local_art.file_path = art_library.source_file
+                            WHERE art_library.content_id = ?
+                            """,
+                            (content_id,),
+                        ).fetchone()
+                    except Exception as err:  # noqa: BLE001 - no local_art table
+                        _LOGGER.debug("Art Preview: legacy lookup failed: %r", err)
+                        row = None
+                    if row and row[0]:
+                        try:
+                            candidates.append(ensure_allowed_local_path(self.hass, row[0]))
+                        except Exception as err:  # noqa: BLE001
+                            _LOGGER.debug("Art Preview: legacy path rejected: %r", err)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Art Preview: local lookup failed for %s: %r", content_id, err)
+            return None
+        for path in candidates:
+            try:
+                if path.is_file():
+                    data = path.read_bytes()
+                    if data:
+                        _LOGGER.debug("Art Preview: using local file for %s", content_id)
+                        return data
+            except OSError as err:
+                _LOGGER.debug("Art Preview: cannot read %s: %r", path.name, err)
+        return None
+
     async def async_get_current_art(self) -> dict:
         """Fetch info and thumbnail of currently displayed artwork."""
         # Simple caching to avoid over-polling and connection timeouts
@@ -1436,6 +1666,22 @@ class SamsungFrameClient:
         if known and cached and cached.get("content_id") == known and cached.get("image"):
             self._art_preview_cache_time = monotonic()
             return cached
+
+        # Fill uploads hold the art lock for minutes. When Home Assistant
+        # already knows the content id and the file is local, answer from disk
+        # without queueing behind them or opening a TV socket.
+        if known:
+            try:
+                local = await self.hass.async_add_executor_job(
+                    self._local_preview_bytes, known
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Art Preview: local read failed for %s: %r", known, err)
+                local = None
+            if local:
+                self._art_preview_cache = {"content_id": known, "image": local}
+                self._art_preview_cache_time = monotonic()
+                return self._art_preview_cache
 
         results = {"content_id": None, "image": None}
 
@@ -1455,36 +1701,13 @@ class SamsungFrameClient:
                     results["content_id"] = curr.get("content_id") or curr.get("contentId")
                     _LOGGER.debug("Art Preview: current content_id is %s", results["content_id"])
                     
-                    # NEW: Lookup local file path first for high-res instant preview
-                    if results["content_id"] and self._db_path:
-                        try:
-                            with self._get_db() as conn:
-                                row = conn.execute(
-                                    """
-                                    SELECT art_library.source_file
-                                    FROM art_library
-                                    JOIN local_art
-                                      ON local_art.file_path = art_library.source_file
-                                    WHERE art_library.content_id = ?
-                                    """,
-                                    (results["content_id"],),
-                                ).fetchone()
-                                local_path = (
-                                    ensure_allowed_local_path(self.hass, row[0])
-                                    if row and row[0]
-                                    else None
-                                )
-                                if local_path and local_path.is_file():
-                                    _LOGGER.debug("Art Preview: using local file lookup for %s", results["content_id"])
-                                    with local_path.open("rb") as file_handle:
-                                        results["image"] = file_handle.read()
-                                    if results["image"]:
-                                        return
-                        except Exception as e:
-                            if "no such column: source_file" in str(e):
-                                _LOGGER.debug("Art Preview: source_file column missing, falling back to TV download")
-                            else:
-                                _LOGGER.debug("Art Preview: local lookup failed for %s: %r", results["content_id"], e)
+                    # Local file first (frame cache, then legacy library);
+                    # the TV only when no local file exists.
+                    if results["content_id"]:
+                        local = self._local_preview_bytes(results["content_id"])
+                        if local:
+                            results["image"] = local
+                            return
 
                     # 1. Try get_thumbnail
                     get_thumbnail_fn = getattr(art_client, "get_thumbnail", None)
@@ -1546,15 +1769,18 @@ class SamsungFrameClient:
                 await self._async_run_blocking_contained(
                     _fetch,
                     ART_OPERATION_TIMEOUT_SECONDS,
+                    name="art preview",
                 )
             except TimeoutError:
                 _LOGGER.debug("Art Preview: fetch exceeded the operation timeout")
             except Exception as e:
                 _LOGGER.debug("Art Preview: fetch thread error: %r", e)
-            # The cache lifetime starts at completion, including a slow failure.
-            self._art_preview_cache = results
+            # A snapshot: an abandoned worker that finishes late writes only
+            # into its own dict. The cache lifetime starts at completion,
+            # including a slow failure.
+            self._art_preview_cache = dict(results)
             self._art_preview_cache_time = monotonic()
-        return results
+        return self._art_preview_cache
 
     async def async_set_artmode(self, enabled: bool) -> None:
         """Enable or disable Art Mode using samsungtvws."""
@@ -1909,6 +2135,8 @@ class SamsungFrameClient:
                             ART_OPERATION_TIMEOUT_SECONDS,
                         )
                         await asyncio.sleep(0.3)
+                    except TvOperationAborted:
+                        raise
                     except Exception:
                         pass
 
@@ -1936,6 +2164,8 @@ class SamsungFrameClient:
                                 lambda content_id=uploaded_content_id: _select_once(content_id),
                                 30,
                             )
+                        except TvOperationAborted:
+                            raise
                         except TimeoutError:
                             _LOGGER.warning(
                                 "Upload selection timed out on host=%s for content_id=%s; "
@@ -1958,11 +2188,15 @@ class SamsungFrameClient:
                             max_ids=1
                         )
                         _LOGGER.debug("Upload post-check on %s: current=%s", self._host, diag_ok.get("current"))
+                    except TvOperationAborted:
+                        raise
                     except Exception:
                         pass
                     if res:
                         return str(res)
                     break
+                except TvOperationAborted:
+                    raise
                 except TimeoutError:
                     # asyncio.to_thread cannot cancel the synchronous upload.
                     # Retrying could therefore create a duplicate if the TV

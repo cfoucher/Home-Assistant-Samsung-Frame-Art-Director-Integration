@@ -155,7 +155,9 @@ async def test_buttons_call_runtime(hass, frame):
     for suffix, mock in calls.items():
         await _by_suffix(entities, entry, suffix).async_press()
         mock.assert_awaited_once_with()
-    assert len(entities) == 4
+    # The four playlist buttons plus Reset TV connection.
+    assert len(entities) == 5
+    _by_suffix(entities, entry, "reset_tv_connection")
 
 
 async def test_window_numbers_persist(hass, frame, library):
@@ -402,3 +404,22 @@ async def test_sync_sensor_reports_error(hass):
     await hass.async_block_till_done()
     assert sync_sensor.native_value == "ok"
     sync_sensor._call_on_remove_callbacks()
+
+
+async def test_auto_shuffle_switch(hass, frame):
+    entry = frame.entry
+    entity = _by_suffix(await _entities(switch, hass, entry), entry, "auto_shuffle")
+    entity.hass = hass
+    entity.async_write_ha_state = MagicMock()
+    assert entity.name == "Auto Shuffle"
+    assert entity.is_on is False
+
+    await entity.async_turn_on()
+    assert entity.is_on is True
+    assert frame.auto_shuffle() is True
+    with closing(sqlite3.connect(frame.db_path)) as conn:
+        assert frame_store.get_auto_shuffle(conn) is True
+
+    await entity.async_turn_off()
+    assert entity.is_on is False
+    assert frame.auto_shuffle() is False

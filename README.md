@@ -275,7 +275,7 @@ type: custom:frame-art-browser
 frame: media_player.living_room_frame
 ```
 
-- The frame parts follow that frame: favourites, Send to Frame, the rule editor and **Apply to rotation**, the playlist view (order, current marker, *on TV* and *cached* badges, drag to reorder, Shuffle) and the photo popup's **Play next**, **Move to end** and **Show now**.
+- The frame parts follow that frame: favourites, Send to Frame, the rule editor and **Apply to rotation**, the playlist view (order, *Now* marker, one status chip per tile — *Cached TV* when on the TV, *Cached HA* when only cached on Home Assistant — drag to reorder, Shuffle) and the photo popup's **Play next**, **Move to end** and **Show now**.
 - The library parts (All, tag chips and counts, photo details) are the same on every frame's dashboard.
 - The card finds the frame's rule, window and favourite entities through the frame's device, so `frame:` is the only line that differs between frames.
 - With exactly one frame on the box, `frame:` may be left out. With several, a card without `frame:` shows a configuration error instead of guessing.
@@ -451,7 +451,7 @@ the end.
 | `playlist_move` | `name`, `index` | move an artwork to a position (0 = top) |
 | `playlist_play_next` | `name` | place an artwork right after the current one |
 | `playlist_move_to_end` | `name` | move an artwork to the end |
-| `show_now` | `name` | show one artwork without moving the playlist |
+| `show_now` | `name` | show one artwork now and restart the interval; a playlist item becomes the current item (the next tick shows the one after it), any other artwork leaves the playlist where it is |
 | `trim_tv` | | fill the TV window and trim old uploads now |
 
 An empty rule, or one that matches nothing, leaves the playlist unchanged and
@@ -585,6 +585,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 | `button.samsung_frame_previous` | Show the previous playlist item now. |
 | `button.samsung_frame_shuffle` | Shuffle the playlist once, current item first. |
 | `button.samsung_frame_trim_tv_now` | Fill the TV window and trim old uploads now. |
+| `button.samsung_frame_reset_tv_connection` | Reset TV connection: abort any stuck TV operation, close its connections and free the TV lock, without reloading the integration. TV operations also recover on their own: one that outlives its timeout has its connections closed, and after a further 15 s at most it is abandoned with a warning in the log. |
 
 ### Text
 | Entity | Description |
@@ -595,6 +596,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 | Entity | Description |
 |---|---|
 | `switch.samsung_frame_slideshow_enabled` | Enable/disable automatic advance of the playlist. |
+| `switch.samsung_frame_auto_shuffle` | Auto Shuffle: each time the playlist wraps (a tick or Next from the last item), reshuffle it and start the new order, never with the item just shown. Off (default): wrap in the same order. Previous and the Shuffle button are unchanged. |
 | `switch.samsung_frame_auto_brightness` | Art Mode auto-brightness (the TV's light sensor). |
 
 ### Select entities

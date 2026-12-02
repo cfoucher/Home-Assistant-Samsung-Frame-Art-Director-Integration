@@ -81,14 +81,22 @@ test("playlist view shows play order and current marker", async () => {
   const tiles = [...html.matchAll(/<div class="tile ptile([^"]*)" data-id="([^"]+)" data-pos="(\d+)"/g)];
   assert.deepEqual(tiles.map((m) => [m[2], m[3]]), [["c.jpg", "0"], ["a.jpg", "1"], ["b.jpg", "2"]]);
   assert.deepEqual(tiles.map((m) => m[1].includes("current")), [false, true, false]);
-  // Badges: a.jpg is on the TV, c.jpg and a.jpg are cached, b.jpg is not.
+  // One status chip: a.jpg is on the TV (Cached TV wins over cached), c.jpg
+  // is cached on HA only, b.jpg is neither. Now marks the current item only.
   const tileHtml = Object.fromEntries(
     html.split('<div class="tile ptile').slice(1).map((chunk) => [chunk.match(/data-id="([^"]+)"/)[1], chunk]),
   );
-  assert.match(tileHtml["a.jpg"], /class="badge tv">on TV</);
-  assert.doesNotMatch(tileHtml["b.jpg"], /on TV/);
-  assert.match(tileHtml["c.jpg"], /class="badge cached">cached</);
-  assert.doesNotMatch(tileHtml["b.jpg"], /badge cached/);
+  assert.match(tileHtml["a.jpg"], /class="badge tv"[^>]*>Cached TV</);
+  assert.doesNotMatch(tileHtml["a.jpg"], /Cached HA/);
+  assert.match(tileHtml["c.jpg"], /class="badge cached"[^>]*>Cached HA</);
+  assert.doesNotMatch(tileHtml["c.jpg"], /Cached TV/);
+  assert.doesNotMatch(tileHtml["b.jpg"], /class="badge (tv|cached)"/);
+  assert.doesNotMatch(html, />on TV<|>cached</);
+  assert.match(tileHtml["a.jpg"], /class="badge now">Now</);
+  assert.doesNotMatch(tileHtml["c.jpg"], /badge now/);
+  // Layout: top row pos · Now · handle; bottom row ♡ · chip · ▣.
+  assert.match(tileHtml["a.jpg"], /<div class="thead">\s*<span class="pos">2<\/span>\s*<span class="tmid"><span class="badge now">Now<\/span><\/span>\s*<span class="handle"/);
+  assert.match(tileHtml["a.jpg"], /<div class="tfoot"><button class="ov fav[^]*?<\/button><span class="tmid"><span class="badge tv"[^>]*>Cached TV<\/span><\/span><button class="ov tv"/);
   // Titles are escaped.
   assert.match(html, /c &lt;i&gt;/);
   assert.doesNotMatch(html, /c <i>/);
@@ -96,6 +104,32 @@ test("playlist view shows play order and current marker", async () => {
   assert.match(html, /data-act="pl-previous"/);
   assert.match(html, /data-act="pl-next"/);
   assert.match(html, /data-act="pl-shuffle"/);
+});
+
+test("library views use the same status chips", async () => {
+  const { hass } = oneFrameHass({
+    indexes: {
+      entryA: makeIndex("entryA", {
+        items: PLAYLIST_ITEMS,
+        frame: { playlist: ["c.jpg", "a.jpg"], cursor: 1, on_tv: ["a.jpg", "b.jpg"] },
+      }),
+    },
+  });
+  const { card } = await mountCard(hass);
+  click(card, "all");
+  const html = card.shadowRoot.innerHTML;
+  const tileHtml = Object.fromEntries(
+    html.split('<div class="tile" ').slice(1).map((chunk) => [chunk.match(/data-id="([^"]+)"/)[1], chunk]),
+  );
+  // b.jpg is on the TV though not cached on HA; d.jpg is neither.
+  assert.match(tileHtml["a.jpg"], />Cached TV</);
+  assert.match(tileHtml["b.jpg"], />Cached TV</);
+  assert.match(tileHtml["c.jpg"], />Cached HA</);
+  assert.doesNotMatch(tileHtml["d.jpg"], /class="badge (tv|cached)"/);
+  // Now marks the playlist item at the cursor (a.jpg).
+  assert.match(tileHtml["a.jpg"], /class="badge now">Now</);
+  assert.doesNotMatch(tileHtml["c.jpg"], /badge now/);
+  assert.match(tileHtml["d.jpg"], /<div class="tfoot"><button class="ov fav/);
 });
 
 test("next previous shuffle buttons call services", async () => {

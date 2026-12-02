@@ -472,16 +472,54 @@ async def test_previous_uses_back_buffer(hass, frame, tv):
     frame.restart_timer.assert_awaited_once()
 
 
-async def test_show_now_keeps_cursor(hass, frame, tv, library):
+async def test_show_now_moves_cursor_to_playlist_item(hass, frame, tv, library):
+    """Show now on a playlist item recentres the rotation on it."""
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 0)
+    _mark_uploaded(frame, "c.jpg", "MY_C")
+    _mark_uploaded(frame, "d.jpg", "MY_D")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.show_now("c.jpg") is True
+    await hass.async_block_till_done()
+
+    tv.async_select_content.assert_awaited_once_with("MY_C", "none")
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 2)
+    assert _shown(frame) == ["c.jpg"]
+    frame.restart_timer.assert_awaited_once()
+    frame.fill_and_trim.assert_awaited()
+    frame.library.sync.request_run.assert_called()
+
+    # The next tick shows the item after it.
+    assert await frame.tick() == TICK_DONE
+    tv.async_select_content.assert_awaited_with("MY_D", "none")
+    assert frame.playlist().cursor == 3
+    assert _shown(frame) == ["c.jpg", "d.jpg"]
+
+
+async def test_show_now_outside_playlist_keeps_cursor(hass, frame, tv, library):
     await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
     _cache(library, "d.jpg", b"D")
     frame.fill_and_trim = AsyncMock()
 
     assert await frame.show_now("d.jpg") is True
+    await hass.async_block_till_done()
 
     assert tv.async_upload_image.await_args.args[0] == b"D"
     assert frame.playlist() == Playlist(["a.jpg", "b.jpg"], 0)
     assert _shown(frame) == []
+    # A full interval for the item shown now.
+    frame.restart_timer.assert_awaited_once()
+    frame.fill_and_trim.assert_awaited()
+
+
+async def test_show_now_gated_or_failed_does_not_restart_timer(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    tv.async_get_artmode_status.return_value = "off"
+    assert await frame.show_now("b.jpg") is False
+    tv.async_get_artmode_status.return_value = "on"
+    # b.jpg is neither on the TV nor cached, and the fetch fails.
+    assert await frame.show_now("b.jpg") is False
+    assert frame.playlist().cursor == 0
     frame.restart_timer.assert_not_awaited()
 
 
@@ -849,3 +887,122 @@ async def test_reconcile_clears_rows_missing_from_the_tv(hass, tmp_path):
     rows = _rows(client)
     assert rows["MY_A"][0] == 1
     assert rows["MY_B"][0] == 0
+
+
+# -- Auto Shuffle (2.0.2) -----------------------------------------------------
+
+from custom_components.samsung_frame_art_director.playlist import (  # noqa: E402
+    reshuffle_for_wrap,
+)
+
+_SIX = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"]
+
+
+async def _six_on_tv(frame, cursor):
+    await _set_playlist(frame, _SIX, cursor)
+    for name in _SIX:
+        _mark_uploaded(frame, name, f"MY_{name[0].upper()}")
+    frame.fill_and_trim = AsyncMock()
+
+
+def _saved(frame):
+    with closing(sqlite3.connect(frame.db_path)) as conn:
+        return frame_store.load_playlist(conn)
+
+
+async def test_auto_shuffle_persists_and_restores(hass, frame):
+    assert frame.auto_shuffle() is False
+    await frame.set_auto_shuffle(True)
+    assert frame.auto_shuffle() is True
+    frame._auto_shuffle = False
+    await frame.async_load()
+    assert frame.auto_shuffle() is True
+
+
+async def test_wrap_with_auto_shuffle_reshuffles(hass, frame, tv):
+    await _six_on_tv(frame, 5)
+    await frame.set_auto_shuffle(True)
+    frame._rng = random.Random(7)
+    expected = reshuffle_for_wrap(Playlist(list(_SIX), 5), random.Random(7))
+
+    assert await frame.tick() == TICK_DONE
+    await hass.async_block_till_done()
+
+    assert expected.names != _SIX and expected.names[0] != "f.jpg"
+    assert frame.playlist() == Playlist(expected.names, 0)
+    assert _saved(frame) == Playlist(expected.names, 0)
+    first = expected.names[0]
+    tv.async_select_content.assert_awaited_once_with(f"MY_{first[0].upper()}", "none")
+    assert _shown(frame) == [first]
+
+
+async def test_next_on_the_last_item_reshuffles_too(hass, frame, tv):
+    await _six_on_tv(frame, 5)
+    await frame.set_auto_shuffle(True)
+    frame._rng = random.Random(3)
+    expected = reshuffle_for_wrap(Playlist(list(_SIX), 5), random.Random(3))
+
+    await frame.next()
+
+    assert frame.playlist() == Playlist(expected.names, 0)
+    frame.restart_timer.assert_awaited_once()
+
+
+async def test_wrap_without_auto_shuffle_keeps_order(hass, frame, tv):
+    await _six_on_tv(frame, 5)
+
+    assert await frame.tick() == TICK_DONE
+
+    assert frame.playlist() == Playlist(_SIX, 0)
+    tv.async_select_content.assert_awaited_once_with("MY_A", "none")
+
+
+async def test_auto_shuffle_leaves_non_wrapping_steps_alone(hass, frame, tv):
+    await _six_on_tv(frame, 2)
+    await frame.set_auto_shuffle(True)
+
+    assert await frame.tick() == TICK_DONE
+    assert frame.playlist() == Playlist(_SIX, 3)
+    await frame.next()
+    assert frame.playlist() == Playlist(_SIX, 4)
+
+
+async def test_previous_never_reshuffles(hass, frame, tv):
+    await _six_on_tv(frame, 0)
+    await frame.set_auto_shuffle(True)
+
+    await frame.previous()  # wraps backwards to the last item
+
+    assert frame.playlist() == Playlist(_SIX, 5)
+
+
+async def test_failed_wrap_keeps_the_old_order(hass, frame, tv):
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 2)
+    await frame.set_auto_shuffle(True)
+    # Nothing is on the TV or cached and fetches fail: nothing can be shown.
+
+    assert await frame.tick() == TICK_DONE
+
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg", "c.jpg"], 2)
+    assert _shown(frame) == []
+
+
+async def test_wrap_reshuffle_keeps_new_order_when_the_skip_walk_lands_later(hass, frame, tv):
+    """New position 0 cannot be shown: the walk shows position 1 of the new order."""
+    await _set_playlist(frame, _SIX, 5)
+    expected = reshuffle_for_wrap(Playlist(list(_SIX), 5), random.Random(7))
+    missing = expected.names[0]
+    for name in _SIX:
+        if name != missing:  # not on the TV, not cached, and fetches fail
+            _mark_uploaded(frame, name, f"MY_{name[0].upper()}")
+    frame.fill_and_trim = AsyncMock()
+    await frame.set_auto_shuffle(True)
+    frame._rng = random.Random(7)
+
+    assert await frame.tick() == TICK_DONE
+
+    second = expected.names[1]
+    assert frame.playlist() == Playlist(expected.names, 1)
+    assert _saved(frame) == Playlist(expected.names, 1)
+    assert _shown(frame) == [second]
+    tv.async_select_content.assert_awaited_once_with(f"MY_{second[0].upper()}", "none")

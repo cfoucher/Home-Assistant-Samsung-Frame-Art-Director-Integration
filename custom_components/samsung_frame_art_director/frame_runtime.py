@@ -7,6 +7,13 @@ uploads it no longer needs, and reads image files from the local frame cache
 
 * A tick, Next and Previous display one item. When Art Mode is not on the
   cursor holds and nothing is recorded as shown.
+* Show now on a playlist item moves the cursor to it (the next tick shows
+  the item after it); an item outside the playlist leaves the cursor alone.
+  Next, Previous and Show now restart the slideshow timer.
+* Auto Shuffle (a per-frame switch, stored in ``frame_state``): a forward
+  step (tick or Next) from the last item reshuffles the whole playlist and
+  starts at its first item, which is never the item just shown. Previous
+  and the one-time Shuffle are unchanged.
 * Display selects the item by content ID when it is already on the TV, and
   otherwise uploads it from the cache, fetching the file first when needed.
   A tick or Next whose item cannot be shown skips forward to the next item
@@ -134,6 +141,7 @@ class FrameRuntime:
         self._rng = rng or random.Random()
         self._playlist = Playlist([], -1)
         self._rule = ""
+        self._auto_shuffle = False
         self._windows = WindowConfig()
         # Display operations (tick, next, previous, show now) one at a time.
         self._display_lock = asyncio.Lock()
@@ -231,11 +239,25 @@ class FrameRuntime:
     async def async_load(self) -> None:
         """Create the frame tables and read the playlist and rule."""
 
-        def _load(conn: sqlite3.Connection) -> tuple[Playlist, str]:
+        def _load(conn: sqlite3.Connection) -> tuple[Playlist, str, bool]:
             frame_store.ensure_frame_schema(conn)
-            return frame_store.load_playlist(conn), frame_store.get_rule(conn)
+            return (
+                frame_store.load_playlist(conn),
+                frame_store.get_rule(conn),
+                frame_store.get_auto_shuffle(conn),
+            )
 
-        self._playlist, self._rule = await self._db(_load)
+        self._playlist, self._rule, self._auto_shuffle = await self._db(_load)
+
+    def auto_shuffle(self) -> bool:
+        """Whether a wrapping forward step reshuffles the playlist first."""
+        return self._auto_shuffle
+
+    async def set_auto_shuffle(self, on: bool) -> None:
+        """Store Auto Shuffle; the next wrap follows it."""
+        await self._db(frame_store.set_auto_shuffle, bool(on))
+        self._auto_shuffle = bool(on)
+        self._notify()
 
     async def _persist(self) -> None:
         """Write the current playlist; saves run in order, the last one wins."""
@@ -432,8 +454,18 @@ class FrameRuntime:
             return TICK_DONE
 
     async def _step_forward(self) -> None:
-        shown = await self._display_from(pl.advance(self._playlist))
+        before = self._playlist
+        start = pl.advance(before)
+        # Auto Shuffle: a step that wraps to the start plays a new order. The
+        # skip walk in _display_from never reshuffles; only this step does.
+        if self._auto_shuffle and pl.wraps(before):
+            start = pl.reshuffle_for_wrap(before, self._rng)
+        shown = await self._display_from(start)
         if shown is not None:
+            # Keep the new order only when it was shown and nobody reordered
+            # the playlist meanwhile; a failed wrap keeps the old order.
+            if start.names != before.names and self._playlist.names == before.names:
+                self._playlist = Playlist(list(start.names), start.cursor)
             # Saving the cursor also requests the fill.
             await self._land_on(shown)
             await self._record_shown(shown)
@@ -470,13 +502,25 @@ class FrameRuntime:
         await self._restart_timer()
 
     async def show_now(self, name: str) -> bool:
-        """Show one item now without moving the cursor."""
+        """Show one item now and give it a full interval.
+
+        A playlist item recentres the rotation: the cursor moves to it, it is
+        recorded as shown, and the next tick shows the item after it. An item
+        outside the playlist leaves the cursor alone. Either way a successful
+        display restarts the timer.
+        """
         async with self._display_lock:
             if not await self._gate("Show now"):
                 return False
             shown = await self._display_one(name)
+            if shown and name in self._playlist.names:
+                # Saving the cursor also requests the fill.
+                await self._land_on(name)
+                await self._record_shown(name)
+            elif shown:
+                self.request_fill()
         if shown:
-            self.request_fill()
+            await self._restart_timer()
         return shown
 
     # -- fill and trim --------------------------------------------------------

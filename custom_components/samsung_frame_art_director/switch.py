@@ -15,7 +15,7 @@ from .const import (
     DEFAULT_ENABLE_ART_SETTINGS,
     DOMAIN,
 )
-from .runtime import SamsungFrameConfigEntry
+from .runtime import SamsungFrameConfigEntry, frame_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,7 +28,10 @@ async def async_setup_entry(
     """Set up the switch platform."""
     _LOGGER.debug("Setting up switch platform for entry: %s", entry.entry_id)
     client = entry.runtime_data.client
-    entities = [SamsungFrameSlideshowSwitch(entry)]
+    entities: list[SwitchEntity] = [SamsungFrameSlideshowSwitch(entry)]
+    frame = getattr(entry.runtime_data, "frame", None)
+    if frame is not None:
+        entities.append(FrameAutoShuffleSwitch(entry, frame))
     if entry.options.get(CONF_ENABLE_ART_SETTINGS, DEFAULT_ENABLE_ART_SETTINGS):
         entities.append(SamsungFrameBrightnessSensorSwitch(entry, client))
     async_add_entities(entities, True)
@@ -78,6 +81,37 @@ class SamsungFrameSlideshowSwitch(SwitchEntity):
         self.hass.config_entries.async_update_entry(
             self._entry, options=new_data
         )
+        self.async_write_ha_state()
+
+
+class FrameAutoShuffleSwitch(SwitchEntity):
+    """Reshuffle the playlist each time it wraps to the start (stored in the frame DB)."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_name = "Auto Shuffle"
+    _attr_icon = "mdi:shuffle"
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry, frame) -> None:
+        self._frame = frame
+        self._attr_unique_id = f"{entry.entry_id}_auto_shuffle"
+        self._attr_device_info = frame_device_info(entry)
+
+    @property
+    def is_on(self) -> bool:
+        return self._frame.auto_shuffle()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._frame.async_add_listener(self.async_write_ha_state))
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._frame.set_auto_shuffle(True)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._frame.set_auto_shuffle(False)
         self.async_write_ha_state()
 
 

@@ -71,6 +71,8 @@ class FrameArtBrowser extends HTMLElement {
   static FAV_VIEW = "fav";
   // Not a possible tag name (tags never contain a NUL).
   static ROTATION_VIEW = "\u0000rotation";
+  // Page scroll lock shared by every card on the page (see _syncScrollLock).
+  static _scroll = { count: 0, saved: null };
 
   constructor() {
     super();
@@ -139,6 +141,7 @@ class FrameArtBrowser extends HTMLElement {
     this._index = null;
     this._view = null;
     this._lightbox = null;
+    this._syncScrollLock();
     this._builder = false;
     this._builderLoaded = false;
     this._lastRule = null;
@@ -163,6 +166,7 @@ class FrameArtBrowser extends HTMLElement {
 
   connectedCallback() {
     this._detached = false;
+    this._syncScrollLock();
     if (!this._index && !this._loading) this._load();
     if (!this._visBound) {
       this._visBound = true;
@@ -178,6 +182,7 @@ class FrameArtBrowser extends HTMLElement {
 
   disconnectedCallback() {
     this._detached = true;
+    this._syncScrollLock();
     clearTimeout(this._refreshTimer);
     if (this._visBound && this._onVisible) {
       document.removeEventListener("visibilitychange", this._onVisible);
@@ -209,7 +214,7 @@ class FrameArtBrowser extends HTMLElement {
     const signatures = {
       playlist: (s) => {
         const a = s.attributes || {};
-        // The counts move the playlist view's "on TV" and "cached" badges.
+        // The counts move the tiles' "Cached TV" and "Cached HA" chips.
         return [s.state, a.cursor, a.current, a.rule, a.on_tv_count, a.cached_count].join("|");
       },
       library_sync: (s) => {
@@ -914,27 +919,51 @@ class FrameArtBrowser extends HTMLElement {
 
   // ---- playlist view ----
 
+  // One status chip per tile: on the TV wins over cached on Home Assistant.
+  _statusChip(item, onTv) {
+    if (onTv) return `<span class="badge tv" title="Uploaded to the TV">Cached TV</span>`;
+    if (item && item.cached) return `<span class="badge cached" title="Cached on Home Assistant">Cached HA</span>`;
+    return "";
+  }
+
+  // Bottom row of a tile: ♡ (left), status chip, ▣ (right).
+  _tileFoot(item, id, onTv) {
+    const fav = item
+      ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
+        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>`
+      : `<span></span>`;
+    const send = item
+      ? `<button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>`
+      : `<span></span>`;
+    return `<div class="tfoot">${fav}<span class="tmid">${this._statusChip(item, onTv)}</span>${send}</div>`;
+  }
+
+  // The playlist item at the cursor (the one showing now), or null.
+  _currentName() {
+    const frame = this._index && this._index.frame;
+    if (!frame || !Number.isInteger(frame.cursor)) return null;
+    const playlist = Array.isArray(frame.playlist) ? frame.playlist : [];
+    return frame.cursor >= 0 && frame.cursor < playlist.length ? playlist[frame.cursor] : null;
+  }
+
+  _onTvSet() {
+    const frame = this._index && this._index.frame ? this._index.frame : {};
+    return new Set(frame.on_tv || []);
+  }
+
   _playlistTile(name, pos, item, current, onTv) {
     const n = this._esc(name);
-    const badges = [
-      current ? `<span class="badge now">now</span>` : "",
-      onTv ? `<span class="badge tv">on TV</span>` : "",
-      item && item.cached ? `<span class="badge cached">cached</span>` : "",
-    ].join("");
     const picture = item
       ? `<img loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
       : `<div class="missing">${n}</div>`;
-    const actions = item
-      ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${n}"
-        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
-      <button class="ov tv" data-act="tv" data-id="${n}" title="Show now on the Frame">▣</button>`
-      : "";
     return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
       ${picture}
-      <span class="pos">${pos + 1}</span>
-      <span class="handle" title="Drag to reorder">⠿</span>
-      <div class="badges">${badges}</div>
-      ${actions}
+      <div class="thead">
+        <span class="pos">${pos + 1}</span>
+        <span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span>
+        <span class="handle" title="Drag to reorder">⠿</span>
+      </div>
+      ${this._tileFoot(item, n, onTv)}
     </div>`;
   }
 
@@ -942,7 +971,7 @@ class FrameArtBrowser extends HTMLElement {
     const playlist = this._playlist();
     const frame = this._index && this._index.frame ? this._index.frame : {};
     const byId = new Map((this._index ? this._index.items : []).map((i) => [i.id, i]));
-    const onTv = new Set(frame.on_tv || []);
+    const onTv = this._onTvSet();
     const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
     // Pages of `_visible`; data-pos is the absolute playlist position.
     const shown = playlist.slice(0, this._visible);
@@ -978,26 +1007,51 @@ class FrameArtBrowser extends HTMLElement {
   _onDragStart(event) {
     const tile = this._dragTile(event);
     if (!tile) return;
-    this._drag = { name: tile.dataset.name };
+    this._drag = { name: tile.dataset.name, at: Date.now() };
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = "move";
+      // Firefox starts no drag without data.
       try { event.dataTransfer.setData("text/plain", tile.dataset.name); } catch (err) { /* ignore */ }
     }
   }
 
+  // dragenter and dragover must both be cancelled over a tile, or the
+  // browser shows "no drop" and never fires drop.
   _onDragOver(event) {
-    if (!this._drag || !this._dragTile(event)) return;
+    if (!this._drag || this._drag.pointer || !this._dragTile(event)) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
   }
 
   _onDrop(event) {
     const drag = this._drag;
-    this._drag = null;
     const tile = this._dragTile(event);
-    if (!drag || !tile) return;
+    if (!drag || drag.pointer || !tile) return;
     event.preventDefault();
+    this._endDrag();
     this._movePlaylist(drag.name, Number(tile.dataset.pos));
+  }
+
+  // Ends any drag and runs a render that was held back while it was active.
+  _endDrag() {
+    this._drag = null;
+    if (this._renderHeld) {
+      this._renderHeld = false;
+      this._render();
+    }
+  }
+
+  // A render replaces the shadow DOM; during a drag that would remove the
+  // drag source and the tiles under the pointer. Hold it until the drop,
+  // but never for longer than a minute (a lost dragend must not freeze it).
+  _holdRender() {
+    if (!this._drag) return false;
+    if (Date.now() - (this._drag.at || 0) > 60000) {
+      this._drag = null;
+      return false;
+    }
+    this._renderHeld = true;
+    return true;
   }
 
   // Touch: HTML5 drag does not start from a finger, so the ⠿ handle starts a
@@ -1008,29 +1062,36 @@ class FrameArtBrowser extends HTMLElement {
     if (!target || !target.closest || !target.closest(".handle")) return;
     const tile = target.closest(".ptile");
     if (!tile) return;
-    this._drag = { name: tile.dataset.name, pointer: true };
+    this._drag = { name: tile.dataset.name, pointer: true, at: Date.now() };
     if (event.preventDefault) event.preventDefault();
   }
 
   _onPointerUp(event) {
     const drag = this._drag;
     if (!drag || !drag.pointer) return;
-    this._drag = null;
     const root = this.shadowRoot;
     const el = root && root.elementFromPoint ? root.elementFromPoint(event.clientX, event.clientY) : null;
     const tile = el && el.closest ? el.closest(".ptile") : null;
+    this._endDrag();
     if (!tile) return;
     if (event.preventDefault) event.preventDefault();
     this._movePlaylist(drag.name, Number(tile.dataset.pos));
   }
 
-  _tile(item) {
+  // Starting an HTML5 drag fires pointercancel at the source (HTML drag and
+  // drop processing model, step 10). Only a pointer (touch) drag ends here;
+  // clearing a mouse drag here made every dragover refuse the drop.
+  _onPointerCancel() {
+    if (this._drag && this._drag.pointer) this._endDrag();
+  }
+
+  _tile(item, onTv = this._onTvSet()) {
     const id = this._esc(item.id);
+    const current = this._currentName() === item.id;
     return `<div class="tile" data-id="${id}">
       <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
-      <button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
-        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
-      <button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>
+      ${current ? `<div class="thead"><span></span><span class="tmid"><span class="badge now">Now</span></span><span></span></div>` : ""}
+      ${this._tileFoot(item, id, onTv.has(item.id))}
     </div>`;
   }
 
@@ -1038,8 +1099,9 @@ class FrameArtBrowser extends HTMLElement {
     if (!items.length) return `<div class="muted pad">Nothing here yet.</div>`;
     const shown = cap ? items.slice(0, cap) : items;
     const more = cap && items.length > cap;
+    const onTv = this._onTvSet();
     return `
-      <div class="grid">${shown.map((i) => this._tile(i)).join("")}</div>
+      <div class="grid">${shown.map((i) => this._tile(i, onTv)).join("")}</div>
       ${more ? `<button class="more" data-act="more">Show more (${items.length - shown.length} left)</button>` : ""}`;
   }
 
@@ -1059,6 +1121,8 @@ class FrameArtBrowser extends HTMLElement {
         <ha-card><div class="warn">${this._esc(this._configError)}</div></ha-card>`;
       return;
     }
+    this._syncScrollLock();
+    if (this._holdRender()) return;
     const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
     const prevBuilder = this.shadowRoot.querySelector(".bgrid.scroll");
     const prevLight = this.shadowRoot.querySelector(".panel.light");
@@ -1171,9 +1235,14 @@ class FrameArtBrowser extends HTMLElement {
       <style>
         :host { display: block; }
         ha-card { padding: 12px; }
-        .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-        .head h3 { margin: 0; font-size: 16px; flex: 1; }
-        .head .search { flex: 0 1 260px; min-width: 150px; }
+        .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 10px; }
+        .head h3 { margin: 0; font-size: 18px; flex: 0 0 auto; }
+        .head .views { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 auto; }
+        .head .tools { display: flex; align-items: center; gap: 4px; flex: 0 1 300px; min-width: 200px; margin-left: auto; }
+        .head .search { flex: 1 1 auto; min-width: 120px; }
+        .head .tools .close { min-width: 40px; min-height: 40px; }
+        .views .chip { font-size: 1rem; padding: 8px 16px; min-height: 40px; font-weight: 500; }
+        .views .chip .c { font-size: .85rem; }
         .muted { color: var(--secondary-text-color); font-size: 12px; }
         .pad { padding: 18px 4px; }
         .loading { display: flex; align-items: center; justify-content: center; gap: 10px;
@@ -1193,15 +1262,25 @@ class FrameArtBrowser extends HTMLElement {
         .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
         .tile { position: relative; border-radius: 8px; overflow: hidden; background: var(--secondary-background-color); cursor: zoom-in; }
         .tile img { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; }
-        .ov { position: absolute; bottom: 4px; width: 26px; height: 26px; border-radius: 50%;
+        .ov { flex: 0 0 auto; width: 26px; height: 26px; border-radius: 50%; padding: 0;
           border: 0; background: rgba(0,0,0,.55); color: #fff; font-size: 15px; line-height: 1; cursor: pointer; }
-        .ov.fav { left: 4px; }
         .ov.fav.on { color: #ff5a7a; }
-        .ov.tv { right: 4px; }
+        .thead, .tfoot { position: absolute; left: 4px; right: 4px; display: flex; align-items: center;
+          justify-content: space-between; gap: 3px; pointer-events: none; }
+        .thead { top: 4px; }
+        .tfoot { bottom: 4px; }
+        .thead > *, .tfoot > * { pointer-events: auto; }
+        .tmid { flex: 1 1 auto; min-width: 0; display: flex; justify-content: center; pointer-events: none; }
+        .badge { padding: 1px 5px; border-radius: 999px; font-size: 10px; line-height: 14px; white-space: nowrap;
+          overflow: hidden; text-overflow: ellipsis; max-width: 100%; background: rgba(0,0,0,.6); color: #fff; }
+        .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
+        .badge.tv { background: #2e7d32; }
         .more { margin-top: 10px; width: 100%; padding: 8px; border-radius: 8px; cursor: pointer;
           border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
         .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 9999;
-          display: flex; align-items: center; justify-content: center; padding: 16px; }
+          display: flex; align-items: center; justify-content: center; padding: 16px;
+          overscroll-behavior: contain; }
+        .overlay .panel, .overlay .scroll { overscroll-behavior: contain; }
         .overlay.behind { visibility: hidden; }
         .panel { background: var(--card-background-color); color: var(--primary-text-color);
           border-radius: 12px; padding: 12px; width: min(1100px, 96vw); max-height: 90vh; overflow: auto; }
@@ -1259,15 +1338,11 @@ class FrameArtBrowser extends HTMLElement {
         .b.exc { background: #b3261e; color: #fff; border-color: #b3261e; }
         .ptile { cursor: grab; }
         .ptile.current { outline: 3px solid var(--primary-color); outline-offset: -3px; }
-        .ptile .pos { position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 999px;
+        .ptile .pos { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px;
           background: rgba(0,0,0,.55); color: #fff; font-size: 11px; }
-        .ptile .handle { position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%;
+        .ptile .handle { flex: 0 0 auto; width: 26px; height: 26px; border-radius: 50%;
           background: rgba(0,0,0,.55); color: #fff; font-size: 15px; line-height: 26px; text-align: center;
           cursor: grab; touch-action: none; user-select: none; }
-        .ptile .badges { position: absolute; left: 4px; right: 4px; bottom: 34px; display: flex; flex-wrap: wrap; gap: 3px; }
-        .badge { padding: 1px 6px; border-radius: 999px; font-size: 10px; background: rgba(0,0,0,.6); color: #fff; }
-        .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
-        .badge.tv { background: #2e7d32; }
         .missing { aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center;
           padding: 6px; font-size: 11px; word-break: break-all; color: var(--secondary-text-color); }
         .pad-s { padding: 8px 2px 0; }
@@ -1282,12 +1357,12 @@ class FrameArtBrowser extends HTMLElement {
       <ha-card>
         <div class="head">
           <h3>${this._esc(this._config.title)}</h3>
-          ${ready ? searchInput : ""}
-          ${ready ? `<button class="close" data-act="builder" title="Build rotation">⚙</button>
-          <button class="close" data-act="refresh" title="Refresh">⟳</button>` : ""}
+          ${ready ? `<div class="views">${pills}</div>` : ""}
+          ${ready ? `<div class="tools">${searchInput}
+            <button class="close" data-act="builder" title="Build rotation">⚙</button>
+            <button class="close" data-act="refresh" title="Refresh">⟳</button></div>` : ""}
         </div>
-        ${ready ? `<div class="chips">${pills}</div>
-        <div class="chips">${tagChips}</div>` : ""}
+        ${ready ? `<div class="chips">${tagChips}</div>` : ""}
         ${body}
         ${this._status ? `<div class="status">${this._esc(this._status)}</div>` : ""}
       </ha-card>
@@ -1314,12 +1389,13 @@ class FrameArtBrowser extends HTMLElement {
       });
       root.addEventListener("focusout", (event) => this._settingsEditDone(event));
       root.addEventListener("dragstart", (event) => this._onDragStart(event));
+      root.addEventListener("dragenter", (event) => this._onDragOver(event));
       root.addEventListener("dragover", (event) => this._onDragOver(event));
       root.addEventListener("drop", (event) => this._onDrop(event));
-      root.addEventListener("dragend", () => { this._drag = null; });
+      root.addEventListener("dragend", () => { if (this._drag && !this._drag.pointer) this._endDrag(); });
       root.addEventListener("pointerdown", (event) => this._onPointerDown(event));
       root.addEventListener("pointerup", (event) => this._onPointerUp(event));
-      root.addEventListener("pointercancel", () => { this._drag = null; });
+      root.addEventListener("pointercancel", () => this._onPointerCancel());
     }
     this._settingsSig = this._builder ? this._settingsSignature() : null;
     if (this._view) {
@@ -1380,6 +1456,7 @@ class FrameArtBrowser extends HTMLElement {
 
   _openLightbox(item) {
     this._lightbox = item;
+    this._syncScrollLock();
     this._applyOk = "";
     this._applyError = "";
     const viewer = this.shadowRoot.querySelector('[data-panel="viewer"]');
@@ -1392,8 +1469,35 @@ class FrameArtBrowser extends HTMLElement {
     if (node) this.shadowRoot.appendChild(node);
   }
 
+  // The page behind the photo popup must not scroll. Home Assistant scrolls
+  // the document, so lock <html> and <body> while the popup is open and put
+  // their previous inline values back when it closes or the card goes away.
+  // Several cards share one page: a count of open popups, with the page's
+  // own values saved at 0 -> 1 and put back only at 1 -> 0.
+  _syncScrollLock() {
+    const want = !!this._lightbox && !this._detached;
+    const shared = FrameArtBrowser._scroll;
+    if (want && !this._scrollLock) {
+      this._scrollLock = true;
+      shared.count += 1;
+      if (shared.count === 1) {
+        const targets = [document.documentElement, document.body].filter((el) => el && el.style);
+        shared.saved = targets.map((el) => [el, el.style.overflow]);
+        for (const el of targets) el.style.overflow = "hidden";
+      }
+    } else if (!want && this._scrollLock) {
+      this._scrollLock = false;
+      shared.count = Math.max(0, shared.count - 1);
+      if (shared.count === 0 && shared.saved) {
+        for (const [el, previous] of shared.saved) el.style.overflow = previous;
+        shared.saved = null;
+      }
+    }
+  }
+
   _closeLightbox() {
     this._lightbox = null;
+    this._syncScrollLock();
     this._applyOk = "";
     this._applyError = "";
     const node = this.shadowRoot.querySelector('[data-panel="lightbox"]');

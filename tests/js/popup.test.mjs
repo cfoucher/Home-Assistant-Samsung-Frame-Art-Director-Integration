@@ -1,0 +1,148 @@
+// The photo popup locks the page behind it and always gives the scroll back.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { FRAME_A, flush, frameRegistry, loadCard, makeHass, makeIndex, mountCard } from "./helpers.mjs";
+
+async function card() {
+  const a = frameRegistry(FRAME_A, "living_room_frame", "devA");
+  const hass = makeHass({ display: a.display, full: a.full, indexes: { entryA: makeIndex("entryA") } });
+  const mounted = await mountCard(hass);
+  const { documentElement: html, body } = mounted.env.document;
+  // Inline values the page had before; the card must put these back.
+  html.style.overflow = "auto";
+  body.style.overflow = "";
+  return { ...mounted, html, body };
+}
+
+function tileClick(c, id) {
+  c._onClick({
+    target: {
+      closest: (s) => (s === ".tile" ? { dataset: { id } } : null),
+      classList: { contains: () => false },
+      dataset: {},
+    },
+  });
+}
+
+function overlayClick(c, panel) {
+  c._onClick({
+    target: { closest: () => null, classList: { contains: (k) => k === "overlay" }, dataset: { panel } },
+  });
+}
+
+test("open locks the page; close restores the previous values", async () => {
+  const { card: c, html, body } = await card();
+
+  tileClick(c, "a.jpg");
+  assert.ok(c._lightbox);
+  assert.equal(html.style.overflow, "hidden");
+  assert.equal(body.style.overflow, "hidden");
+
+  // A re-render while open keeps the lock and does not re-save "hidden".
+  c._render();
+  assert.equal(html.style.overflow, "hidden");
+
+  c._onClick({
+    target: {
+      closest: (s) => (s === "button[data-act]" ? { dataset: { act: "close-light" } } : null),
+      classList: { contains: () => false },
+      dataset: {},
+    },
+  });
+  assert.equal(c._lightbox, null);
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+});
+
+test("closing by the backdrop and by the panel backdrop restores", async () => {
+  const { card: c, html, body } = await card();
+  tileClick(c, "b.jpg");
+  overlayClick(c, "lightbox");
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+
+  tileClick(c, "b.jpg");
+  assert.equal(body.style.overflow, "hidden");
+  // A click on another overlay closes everything through a render.
+  overlayClick(c, "viewer");
+  assert.equal(c._lightbox, null);
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+});
+
+test("header: view chips sit on the title row, larger; tools stay", async () => {
+  const { card: c } = await card();
+  const html = c.shadowRoot.innerHTML;
+  const head = html.match(/<div class="head">([^]*?)<\/div>\s*<div class="chips">/);
+  assert.ok(head, "the head is followed by the tag chip row");
+  // Title, then the three view chips, then search, ⚙ and refresh, in one row.
+  assert.match(
+    head[1],
+    /<h3>[^<]*<\/h3>\s*<div class="views"><button class="chip [^"]*" data-act="all">All[^]*data-act="favs">Favorites[^]*data-act="rotation">Current Rotation[^]*?<\/div>\s*<div class="tools"><input class="search"[^]*data-act="builder"[^]*data-act="refresh"/,
+  );
+  // The tag chip row no longer holds the view chips.
+  const tagRow = html.slice(html.indexOf('<div class="chips">'));
+  assert.doesNotMatch(tagRow.slice(0, tagRow.indexOf("</div>")), /data-act="(all|favs|rotation)"/);
+  // Larger tap targets, wrapping head.
+  assert.match(html, /\.views \.chip \{ font-size: 1rem; padding: 8px 16px; min-height: 40px;/);
+  assert.match(html, /\.head \{ display: flex; flex-wrap: wrap;/);
+});
+
+test("disconnect while open restores; reconnect locks again", async () => {
+  const { card: c, html, body } = await card();
+  tileClick(c, "c.jpg");
+  assert.equal(html.style.overflow, "hidden");
+
+  c.disconnectedCallback();
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+
+  c.connectedCallback();
+  assert.equal(html.style.overflow, "hidden");
+  c._closeLightbox();
+  assert.equal(html.style.overflow, "auto");
+});
+
+test("two cards share one scroll lock: closing A keeps B locked", async () => {
+  const a = frameRegistry(FRAME_A, "living_room_frame", "devA");
+  const hass = makeHass({ display: a.display, full: a.full, indexes: { entryA: makeIndex("entryA") } });
+  // One page: both cards come from the same loaded module and share a document.
+  const { Card, env } = loadCard();
+  const make = async () => {
+    const c = new Card();
+    c.setConfig({ type: "custom:frame-art-browser" });
+    c.hass = hass;
+    c.connectedCallback();
+    await flush();
+    return c;
+  };
+  const cardA = await make();
+  const cardB = await make();
+  const { documentElement: html, body } = env.document;
+  html.style.overflow = "auto";
+  body.style.overflow = "";
+
+  tileClick(cardA, "a.jpg");
+  tileClick(cardB, "b.jpg");
+  assert.equal(html.style.overflow, "hidden");
+
+  cardA._closeLightbox();
+  assert.equal(html.style.overflow, "hidden", "B's popup is still open");
+  assert.equal(body.style.overflow, "hidden");
+
+  cardB._closeLightbox();
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+
+  // Disconnect while open releases that card's share only once.
+  tileClick(cardA, "a.jpg");
+  cardA.disconnectedCallback();
+  cardA.disconnectedCallback();
+  assert.equal(html.style.overflow, "auto");
+  tileClick(cardB, "b.jpg");
+  assert.equal(html.style.overflow, "hidden");
+  cardB._closeLightbox();
+  assert.equal(html.style.overflow, "auto");
+});

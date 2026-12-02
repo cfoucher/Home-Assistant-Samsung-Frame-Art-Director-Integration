@@ -178,3 +178,200 @@ async def test_newer_fetch_replaces_the_cache(client, monkeypatch):
     assert second == {"content_id": "MY_F0013", "image": b"preview-MY_F0013"}
     assert client._art_preview_cache["content_id"] == "MY_F0013"
     assert client._art_preview_cache["image"] == b"preview-MY_F0013"
+
+
+# -- 2.0.2: the preview reads the frame cache, not the TV ---------------------
+
+import sqlite3 as _sqlite3
+from contextlib import closing as _closing
+
+
+def _frame_db(path, content_id, name, source_file):
+    """A frame DB whose art_library row names a frame-cache upload."""
+    with _closing(_sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE art_library (content_id TEXT PRIMARY KEY, source_file TEXT, "
+            "on_tv INTEGER, created_at TEXT, name TEXT)"
+        )
+        conn.execute("CREATE TABLE local_art (file_path TEXT PRIMARY KEY)")
+        # Since 2.0 the library file lives elsewhere; the join never matches.
+        conn.execute(
+            "INSERT INTO local_art (file_path) VALUES (?)", (f"/media/FrameArt/library/{name}",)
+        )
+        conn.execute(
+            "INSERT INTO art_library (content_id, source_file, on_tv, name) VALUES (?, ?, 1, ?)",
+            (content_id, source_file, name),
+        )
+
+
+class _ThumbArt:
+    def __init__(self, content_id, thumbnail=b"tv-thumb"):
+        self.content_id = content_id
+        self.thumbnail = thumbnail
+        self.thumbnail_calls = []
+
+    def get_current(self):
+        return {"content_id": self.content_id}
+
+    def get_thumbnail(self, content_id):
+        self.thumbnail_calls.append(content_id)
+        return self.thumbnail
+
+    def close(self):
+        return None
+
+
+class _ThumbTV:
+    def __init__(self, art):
+        self._art = art
+
+    def art(self):
+        return self._art
+
+    def close(self):
+        return None
+
+
+async def test_preview_uses_frame_cache_file(hass, tmp_path, monkeypatch):
+    """A frame-cache upload previews from the cached file, with no TV thumbnail."""
+    cache_dir = tmp_path / "frameart_cache"
+    cache_dir.mkdir()
+    (cache_dir / "sunset.jpg").write_bytes(b"cached-sunset")
+    db = tmp_path / "art_library_x.db"
+    _frame_db(db, "MY_F0001", "sunset.jpg", str(cache_dir / "sunset.jpg"))
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(db))
+    client.set_cache_dir(cache_dir)
+    art = _ThumbArt("MY_F0001")
+    monkeypatch.setattr(client, "_make_tv", lambda *a, **k: _ThumbTV(art))
+
+    result = await client.async_get_current_art()
+
+    assert result == {"content_id": "MY_F0001", "image": b"cached-sunset"}
+    assert art.thumbnail_calls == []
+
+
+async def test_preview_falls_back_to_tv_without_cache_file(hass, tmp_path, monkeypatch):
+    """No cached file (evicted, or a one-off upload): the TV thumbnail is used."""
+    cache_dir = tmp_path / "frameart_cache"
+    cache_dir.mkdir()
+    db = tmp_path / "art_library_x.db"
+    _frame_db(db, "MY_F0001", "sunset.jpg", str(cache_dir / "sunset.jpg"))
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(db))
+    client.set_cache_dir(cache_dir)
+    art = _ThumbArt("MY_F0001")
+    monkeypatch.setattr(client, "_make_tv", lambda *a, **k: _ThumbTV(art))
+
+    result = await client.async_get_current_art()
+
+    assert result == {"content_id": "MY_F0001", "image": b"tv-thumb"}
+    assert art.thumbnail_calls == ["MY_F0001"]
+
+
+async def test_preview_does_not_wait_behind_fill_uploads(hass, tmp_path, monkeypatch):
+    """The live hang: fill uploads hold the art lock, the preview must not queue.
+
+    When the media player already reports the content id and the file is in
+    the frame cache, the preview answers without the art lock or the TV.
+    """
+    cache_dir = tmp_path / "frameart_cache"
+    cache_dir.mkdir()
+    (cache_dir / "sunset.jpg").write_bytes(b"cached-sunset")
+    db = tmp_path / "art_library_x.db"
+    _frame_db(db, "MY_F0001", "sunset.jpg", str(cache_dir / "sunset.jpg"))
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(db))
+    client.set_cache_dir(cache_dir)
+    monkeypatch.setattr(client, "_known_art_content_id", lambda: "MY_F0001")
+
+    def fail(*args, **kwargs):
+        raise AssertionError("TV must not be touched")
+
+    monkeypatch.setattr(client, "_make_tv", fail)
+    await client._art_lock.acquire()  # a fill upload in progress
+    try:
+        result = await asyncio.wait_for(client.async_get_current_art(), timeout=5)
+    finally:
+        client._art_lock.release()
+    assert result == {"content_id": "MY_F0001", "image": b"cached-sunset"}
+
+
+async def test_preview_keeps_legacy_local_art_join(hass, tmp_path, monkeypatch):
+    """Pre-2.0 rows uploaded straight from the library still preview locally."""
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "old.jpg").write_bytes(b"legacy-bytes")
+    db = tmp_path / "art_library_x.db"
+    with _closing(_sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE art_library (content_id TEXT PRIMARY KEY, source_file TEXT, name TEXT)"
+        )
+        conn.execute("CREATE TABLE local_art (file_path TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO local_art VALUES (?)", (str(library / "old.jpg"),))
+        conn.execute(
+            "INSERT INTO art_library VALUES (?, ?, NULL)", ("MY_F0002", str(library / "old.jpg"))
+        )
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(db))
+    client.set_cache_dir(tmp_path / "empty_cache")
+    monkeypatch.setattr(
+        "custom_components.samsung_frame_art_director.api.ensure_allowed_local_path",
+        lambda _hass, path: __import__("pathlib").Path(path),
+    )
+    art = _ThumbArt("MY_F0002")
+    monkeypatch.setattr(client, "_make_tv", lambda *a, **k: _ThumbTV(art))
+
+    result = await client.async_get_current_art()
+
+    assert result == {"content_id": "MY_F0002", "image": b"legacy-bytes"}
+    assert art.thumbnail_calls == []
+
+
+def test_preview_deadline_bounds_a_trickling_websocket_frame():
+    """The deadline holds inside one websocket recv, not only between SDK reads.
+
+    websocket-client reads one frame in chunks (``frame_buffer.recv``) and
+    loops over ping frames inside a single ``recv()``; each chunk is bounded
+    only by the socket's silence timeout. A TV that trickles bytes kept one
+    preview read alive for 45 minutes in the field.
+    """
+    import time as _time
+
+    from custom_components.samsung_frame_art_director.preview_deadline import (
+        bound_preview_reads,
+    )
+
+    class FrameBuffer:
+        def __init__(self, recv_fn):
+            self.recv = recv_fn
+
+    class TricklingConnection:
+        def __init__(self):
+            self.timeouts = []
+            self.frame_buffer = FrameBuffer(self._recv)
+
+        def settimeout(self, seconds):
+            self.timeouts.append(seconds)
+
+        def _recv(self, size):
+            _time.sleep(0.01)  # never silent long enough to hit a socket timeout
+            return b"x"
+
+        def recv(self):
+            # One message of 1000 bytes, read chunk by chunk like recv_strict.
+            return b"".join(self.frame_buffer.recv(1) for _ in range(1000))
+
+    class Art:
+        def __init__(self):
+            self.connection = TricklingConnection()
+
+        def _recv_frame(self):
+            return "event", {"data": self.connection.recv()}
+
+    art = Art()
+    bound_preview_reads(art, 0.2)
+    started = _time.monotonic()
+    with pytest.raises(TimeoutError, match="deadline"):
+        art._recv_frame()
+    assert _time.monotonic() - started < 2

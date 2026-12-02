@@ -1,6 +1,7 @@
 """Per-frame playlist state stored in the frame DB (``art_library_<entry>.db``).
 
-Tables: ``playlist`` (dense positions), ``frame_state`` (``cursor``, ``rule``),
+Tables: ``playlist`` (dense positions), ``frame_state`` (``cursor``, ``rule``,
+``auto_shuffle``),
 ``frame_favorite`` and ``shown``. ``art_library`` gains a ``name`` column so
 uploads can be matched to library names (see ``upload_name``).
 Callers own the connection and commit; ``save_playlist`` uses a savepoint so
@@ -144,6 +145,16 @@ def get_rule(conn: sqlite3.Connection) -> str:
 def set_rule(conn: sqlite3.Connection, rule: str) -> None:
     """Store the frame's rotation rule."""
     _set_state(conn, "rule", rule)
+
+
+def get_auto_shuffle(conn: sqlite3.Connection) -> bool:
+    """Whether the playlist reshuffles each time it wraps (default off)."""
+    return _state(conn, "auto_shuffle") == "1"
+
+
+def set_auto_shuffle(conn: sqlite3.Connection, on: bool) -> None:
+    """Store the frame's Auto Shuffle setting."""
+    _set_state(conn, "auto_shuffle", "1" if on else "0")
 
 
 def favorites(conn: sqlite3.Connection) -> set[str]:
