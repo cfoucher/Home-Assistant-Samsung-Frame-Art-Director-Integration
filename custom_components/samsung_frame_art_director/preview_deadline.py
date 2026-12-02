@@ -21,6 +21,28 @@ def bound_preview_reads(art, timeout: float) -> None:
             raise TimeoutError("Art preview receive deadline exceeded")
         return seconds
 
+    def bound_wire(connection) -> None:
+        """Check the deadline on every chunk one websocket ``recv`` reads.
+
+        websocket-client reads a frame in chunks through
+        ``frame_buffer.recv`` and loops over ping and continuation frames
+        inside a single ``recv()``; each chunk is bounded only by the socket's
+        silence timeout. A TV that trickles bytes or keeps pinging held one
+        preview read for 45 minutes. Each chunk now re-checks the deadline
+        and shrinks the socket timeout to what is left.
+        """
+        buffer = getattr(connection, "frame_buffer", None)
+        chunk = getattr(buffer, "recv", None)
+        if not callable(chunk) or getattr(chunk, "_preview_deadline", False):
+            return
+
+        def receive_chunk(size):
+            connection.settimeout(remaining())
+            return chunk(size)
+
+        receive_chunk._preview_deadline = True
+        buffer.recv = receive_chunk
+
     receive = getattr(art, "_recv_frame", None)
     if callable(receive):
         def receive_frame():
@@ -28,6 +50,7 @@ def bound_preview_reads(art, timeout: float) -> None:
             connection = getattr(art, "connection", None)
             if connection is not None:
                 connection.settimeout(seconds)
+                bound_wire(connection)
             return receive()
 
         art._recv_frame = receive_frame

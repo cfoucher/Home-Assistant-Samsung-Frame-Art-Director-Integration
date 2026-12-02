@@ -316,9 +316,13 @@ class SamsungFrameClient:
             return False
         stop = asyncio.create_task(giveup.wait())
         try:
-            await asyncio.wait(
-                {worker, stop}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            # asyncio.wait never cancels the worker; wait_for only bounds it.
+            await asyncio.wait_for(
+                asyncio.wait({worker, stop}, return_when=asyncio.FIRST_COMPLETED),
+                timeout,
             )
+        except TimeoutError:
+            pass
         finally:
             stop.cancel()
         return worker.done()

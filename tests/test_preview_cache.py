@@ -326,3 +326,52 @@ async def test_preview_keeps_legacy_local_art_join(hass, tmp_path, monkeypatch):
 
     assert result == {"content_id": "MY_F0002", "image": b"legacy-bytes"}
     assert art.thumbnail_calls == []
+
+
+def test_preview_deadline_bounds_a_trickling_websocket_frame():
+    """The deadline holds inside one websocket recv, not only between SDK reads.
+
+    websocket-client reads one frame in chunks (``frame_buffer.recv``) and
+    loops over ping frames inside a single ``recv()``; each chunk is bounded
+    only by the socket's silence timeout. A TV that trickles bytes kept one
+    preview read alive for 45 minutes in the field.
+    """
+    import time as _time
+
+    from custom_components.samsung_frame_art_director.preview_deadline import (
+        bound_preview_reads,
+    )
+
+    class FrameBuffer:
+        def __init__(self, recv_fn):
+            self.recv = recv_fn
+
+    class TricklingConnection:
+        def __init__(self):
+            self.timeouts = []
+            self.frame_buffer = FrameBuffer(self._recv)
+
+        def settimeout(self, seconds):
+            self.timeouts.append(seconds)
+
+        def _recv(self, size):
+            _time.sleep(0.01)  # never silent long enough to hit a socket timeout
+            return b"x"
+
+        def recv(self):
+            # One message of 1000 bytes, read chunk by chunk like recv_strict.
+            return b"".join(self.frame_buffer.recv(1) for _ in range(1000))
+
+    class Art:
+        def __init__(self):
+            self.connection = TricklingConnection()
+
+        def _recv_frame(self):
+            return "event", {"data": self.connection.recv()}
+
+    art = Art()
+    bound_preview_reads(art, 0.2)
+    started = _time.monotonic()
+    with pytest.raises(TimeoutError, match="deadline"):
+        art._recv_frame()
+    assert _time.monotonic() - started < 2
