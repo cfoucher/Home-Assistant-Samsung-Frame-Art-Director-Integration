@@ -472,16 +472,54 @@ async def test_previous_uses_back_buffer(hass, frame, tv):
     frame.restart_timer.assert_awaited_once()
 
 
-async def test_show_now_keeps_cursor(hass, frame, tv, library):
+async def test_show_now_moves_cursor_to_playlist_item(hass, frame, tv, library):
+    """Show now on a playlist item recentres the rotation on it."""
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 0)
+    _mark_uploaded(frame, "c.jpg", "MY_C")
+    _mark_uploaded(frame, "d.jpg", "MY_D")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.show_now("c.jpg") is True
+    await hass.async_block_till_done()
+
+    tv.async_select_content.assert_awaited_once_with("MY_C", "none")
+    assert frame.playlist() == Playlist(["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 2)
+    assert _shown(frame) == ["c.jpg"]
+    frame.restart_timer.assert_awaited_once()
+    frame.fill_and_trim.assert_awaited()
+    frame.library.sync.request_run.assert_called()
+
+    # The next tick shows the item after it.
+    assert await frame.tick() == TICK_DONE
+    tv.async_select_content.assert_awaited_with("MY_D", "none")
+    assert frame.playlist().cursor == 3
+    assert _shown(frame) == ["c.jpg", "d.jpg"]
+
+
+async def test_show_now_outside_playlist_keeps_cursor(hass, frame, tv, library):
     await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
     _cache(library, "d.jpg", b"D")
     frame.fill_and_trim = AsyncMock()
 
     assert await frame.show_now("d.jpg") is True
+    await hass.async_block_till_done()
 
     assert tv.async_upload_image.await_args.args[0] == b"D"
     assert frame.playlist() == Playlist(["a.jpg", "b.jpg"], 0)
     assert _shown(frame) == []
+    # A full interval for the item shown now.
+    frame.restart_timer.assert_awaited_once()
+    frame.fill_and_trim.assert_awaited()
+
+
+async def test_show_now_gated_or_failed_does_not_restart_timer(hass, frame, tv, library):
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    tv.async_get_artmode_status.return_value = "off"
+    assert await frame.show_now("b.jpg") is False
+    tv.async_get_artmode_status.return_value = "on"
+    # b.jpg is neither on the TV nor cached, and the fetch fails.
+    assert await frame.show_now("b.jpg") is False
+    assert frame.playlist().cursor == 0
     frame.restart_timer.assert_not_awaited()
 
 

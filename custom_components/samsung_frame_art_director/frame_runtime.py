@@ -7,6 +7,9 @@ uploads it no longer needs, and reads image files from the local frame cache
 
 * A tick, Next and Previous display one item. When Art Mode is not on the
   cursor holds and nothing is recorded as shown.
+* Show now on a playlist item moves the cursor to it (the next tick shows
+  the item after it); an item outside the playlist leaves the cursor alone.
+  Next, Previous and Show now restart the slideshow timer.
 * Display selects the item by content ID when it is already on the TV, and
   otherwise uploads it from the cache, fetching the file first when needed.
   A tick or Next whose item cannot be shown skips forward to the next item
@@ -470,13 +473,25 @@ class FrameRuntime:
         await self._restart_timer()
 
     async def show_now(self, name: str) -> bool:
-        """Show one item now without moving the cursor."""
+        """Show one item now and give it a full interval.
+
+        A playlist item recentres the rotation: the cursor moves to it, it is
+        recorded as shown, and the next tick shows the item after it. An item
+        outside the playlist leaves the cursor alone. Either way a successful
+        display restarts the timer.
+        """
         async with self._display_lock:
             if not await self._gate("Show now"):
                 return False
             shown = await self._display_one(name)
+            if shown and name in self._playlist.names:
+                # Saving the cursor also requests the fill.
+                await self._land_on(name)
+                await self._record_shown(name)
+            elif shown:
+                self.request_fill()
         if shown:
-            self.request_fill()
+            await self._restart_timer()
         return shown
 
     # -- fill and trim --------------------------------------------------------

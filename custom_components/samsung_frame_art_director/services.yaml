@@ -155,8 +155,10 @@ playlist_move_to_end:
 show_now:
   name: Show Now
   description: >-
-    Show one library artwork now without moving the playlist. The next fill
-    trims it from the TV once it is no longer shown.
+    Show one library artwork now and restart the slideshow interval. A
+    playlist item becomes the current item, so the next tick shows the item
+    after it; any other artwork leaves the playlist where it is, and the next
+    fill trims it from the TV once it is no longer shown.
   target:
     entity:
       domain: media_player

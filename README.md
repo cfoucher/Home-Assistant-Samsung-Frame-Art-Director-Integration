@@ -451,7 +451,7 @@ the end.
 | `playlist_move` | `name`, `index` | move an artwork to a position (0 = top) |
 | `playlist_play_next` | `name` | place an artwork right after the current one |
 | `playlist_move_to_end` | `name` | move an artwork to the end |
-| `show_now` | `name` | show one artwork without moving the playlist |
+| `show_now` | `name` | show one artwork now and restart the interval; a playlist item becomes the current item (the next tick shows the one after it), any other artwork leaves the playlist where it is |
 | `trim_tv` | | fill the TV window and trim old uploads now |
 
 An empty rule, or one that matches nothing, leaves the playlist unchanged and
