@@ -1396,6 +1396,10 @@ class FrameArtBrowser extends HTMLElement {
       root.addEventListener("pointerdown", (event) => this._onPointerDown(event));
       root.addEventListener("pointerup", (event) => this._onPointerUp(event));
       root.addEventListener("pointercancel", () => this._onPointerCancel());
+      // One delegated guard for every overlay (they are re-rendered often).
+      root.addEventListener("wheel", (event) => this._onOverlayWheel(event), { passive: false });
+      root.addEventListener("touchstart", (event) => this._onOverlayTouchStart(event), { passive: true });
+      root.addEventListener("touchmove", (event) => this._onOverlayTouchMove(event), { passive: false });
     }
     this._settingsSig = this._builder ? this._settingsSignature() : null;
     if (this._view) {
@@ -1475,7 +1479,9 @@ class FrameArtBrowser extends HTMLElement {
   // Several cards share one page: a count of open popups, with the page's
   // own values saved at 0 -> 1 and put back only at 1 -> 0.
   _syncScrollLock() {
-    const want = !!this._lightbox && !this._detached;
+    // Any overlay: a view (All, Favorites, a tag, Current rotation), the
+    // builder, or the photo popup.
+    const want = (!!this._lightbox || !!this._view || !!this._builder) && !this._detached;
     const shared = FrameArtBrowser._scroll;
     if (want && !this._scrollLock) {
       this._scrollLock = true;
@@ -1493,6 +1499,60 @@ class FrameArtBrowser extends HTMLElement {
         shared.saved = null;
       }
     }
+  }
+
+  // Defence in depth for the page lock: a wheel or touch scroll inside an
+  // overlay must not reach the page. Prevented on the backdrop, and when no
+  // scrollable element between the target and the overlay can still move in
+  // that direction; scrolling inside a panel keeps working.
+  _scrollable(el) {
+    if (!(el.scrollHeight > el.clientHeight + 1)) return false;
+    const getStyle = window.getComputedStyle;
+    if (typeof getStyle === "function") {
+      const overflow = getStyle(el).overflowY;
+      return overflow === "auto" || overflow === "scroll";
+    }
+    const cls = el.classList;
+    return !!cls && (cls.contains("scroll") || cls.contains("panel") || cls.contains("bgrid"));
+  }
+
+  _guardOverlayScroll(event, dy) {
+    const root = this.shadowRoot;
+    const scrollers = [];
+    let el = event.target;
+    let overlay = null;
+    while (el && el !== root) {
+      if (el.classList && el.classList.contains("overlay")) {
+        overlay = el;
+        break;
+      }
+      if (this._scrollable(el)) scrollers.push(el);
+      el = el.parentElement;
+    }
+    if (!overlay) return;
+    const canMove = scrollers.some((s) =>
+      (dy < 0 && s.scrollTop > 0)
+      || (dy > 0 && s.scrollTop + s.clientHeight < s.scrollHeight - 1)
+      || (dy === 0));
+    if (!canMove && event.cancelable !== false) event.preventDefault();
+  }
+
+  _onOverlayWheel(event) {
+    this._guardOverlayScroll(event, event.deltaY || 0);
+  }
+
+  _onOverlayTouchStart(event) {
+    const touch = event.touches && event.touches[0];
+    this._touchY = touch ? touch.clientY : null;
+  }
+
+  _onOverlayTouchMove(event) {
+    const touch = event.touches && event.touches[0];
+    if (!touch || this._touchY === null || this._touchY === undefined) return;
+    // A finger moving up scrolls the content down.
+    const dy = this._touchY - touch.clientY;
+    this._touchY = touch.clientY;
+    this._guardOverlayScroll(event, dy);
   }
 
   _closeLightbox() {
