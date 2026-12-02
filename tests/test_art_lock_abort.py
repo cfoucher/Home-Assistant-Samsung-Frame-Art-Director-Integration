@@ -14,6 +14,7 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.samsung_frame_art_director import api as api_module
@@ -457,3 +458,52 @@ async def test_abort_reaches_a_connection_that_is_still_opening(hass, caplog, so
     assert elapsed < 2.5
     assert "did not stop" not in caplog.text
     assert seen["closed"].wait(3)
+
+
+def test_sdk_hook_installs_on_the_real_samsungtvws(monkeypatch):
+    """Pins the SDK seam: an SDK change that bypasses the hook breaks CI.
+
+    ``SamsungTVArt.open`` must reach ``create_connection`` through the proxy
+    installed in ``samsungtvws.connection``, and the new websocket must be
+    tracked by the current abort.
+    """
+    import samsungtvws.connection as sdk_connection
+    import websocket as real_websocket
+    from samsungtvws.art import SamsungTVArt
+
+    from custom_components.samsung_frame_art_director import io_abort
+
+    io_abort.hook_sdk_connect()
+    assert isinstance(sdk_connection.websocket, io_abort._TrackingWebsocket)
+    assert sdk_connection.websocket._module is real_websocket
+
+    class FakeWS:
+        sock = None
+
+        def recv(self):
+            raise RuntimeError("stop after create_connection")
+
+        def close(self):
+            return None
+
+    calls = []
+    created = FakeWS()
+
+    def fake_create_connection(url, *args, **kwargs):
+        calls.append(url)
+        return created
+
+    # Through the proxy's __setattr__: the write lands on the real module.
+    monkeypatch.setattr(sdk_connection.websocket, "create_connection", fake_create_connection)
+    assert real_websocket.create_connection is fake_create_connection
+
+    abort = io_abort.IoAbort("pin")
+    token = io_abort.CURRENT.set(abort)
+    try:
+        art = SamsungTVArt("127.0.0.1", port=8001, timeout=1, name="pin")
+        with pytest.raises(RuntimeError, match="stop after create_connection"):
+            art.open()
+    finally:
+        io_abort.CURRENT.reset(token)
+    assert len(calls) == 1 and "com.samsung.art-app" in calls[0]
+    assert created in abort._tracked

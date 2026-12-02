@@ -156,10 +156,18 @@ class _TrackingWebsocket:
     """
 
     def __init__(self, module: Any) -> None:
-        self._module = module
+        object.__setattr__(self, "_module", module)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._module, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Writes (e.g. a test patching websocket.create_connection through
+        # samsungtvws) reach the real module, as they would without the proxy.
+        if name == "_module":
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._module, name, value)
 
     def create_connection(self, *args: Any, **kwargs: Any) -> Any:
         ws = self._module.create_connection(*args, **kwargs)
@@ -170,15 +178,25 @@ class _TrackingWebsocket:
         return ws
 
 
+_hook_unavailable_logged = False
+
+
 def hook_sdk_connect() -> None:
     """Install ``_TrackingWebsocket`` in samsungtvws's connection module (once)."""
+    global _hook_unavailable_logged  # noqa: PLW0603
     # A lookup, not an import: free on every call, and a no-op when the SDK
     # is missing or replaced (tests).
     sdk_connection = sys.modules.get("samsungtvws.connection")
-    if sdk_connection is None:
+    module = getattr(sdk_connection, "websocket", None) if sdk_connection else None
+    if module is None:
+        if not _hook_unavailable_logged:
+            _hook_unavailable_logged = True
+            _LOGGER.debug(
+                "samsungtvws.connection.websocket not found; an abort cannot "
+                "reach a connection that is still opening"
+            )
         return
-    module = getattr(sdk_connection, "websocket", None)
-    if module is None or isinstance(module, _TrackingWebsocket):
+    if isinstance(module, _TrackingWebsocket):
         return
     sdk_connection.websocket = _TrackingWebsocket(module)
 
