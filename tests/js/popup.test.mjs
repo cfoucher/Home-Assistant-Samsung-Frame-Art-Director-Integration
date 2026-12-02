@@ -72,6 +72,24 @@ test("closing by the backdrop and by the panel backdrop restores", async () => {
   assert.equal(body.style.overflow, "");
 });
 
+test("header: view chips sit on the title row, larger; tools stay", async () => {
+  const { card: c } = await card();
+  const html = c.shadowRoot.innerHTML;
+  const head = html.match(/<div class="head">([^]*?)<\/div>\s*<div class="chips">/);
+  assert.ok(head, "the head is followed by the tag chip row");
+  // Title, then the three view chips, then search, ⚙ and refresh, in one row.
+  assert.match(
+    head[1],
+    /<h3>[^<]*<\/h3>\s*<div class="views"><button class="chip [^"]*" data-act="all">All[^]*data-act="favs">Favorites[^]*data-act="rotation">Current Rotation[^]*?<\/div>\s*<div class="tools"><input class="search"[^]*data-act="builder"[^]*data-act="refresh"/,
+  );
+  // The tag chip row no longer holds the view chips.
+  const tagRow = html.slice(html.indexOf('<div class="chips">'));
+  assert.doesNotMatch(tagRow.slice(0, tagRow.indexOf("</div>")), /data-act="(all|favs|rotation)"/);
+  // Larger tap targets, wrapping head.
+  assert.match(html, /\.views \.chip \{ font-size: 1rem; padding: 8px 16px; min-height: 40px;/);
+  assert.match(html, /\.head \{ display: flex; flex-wrap: wrap;/);
+});
+
 test("disconnect while open restores; reconnect locks again", async () => {
   const { card: c, html, body } = await card();
   tileClick(c, "c.jpg");

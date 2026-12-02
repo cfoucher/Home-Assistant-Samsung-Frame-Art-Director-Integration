@@ -1233,9 +1233,14 @@ class FrameArtBrowser extends HTMLElement {
       <style>
         :host { display: block; }
         ha-card { padding: 12px; }
-        .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-        .head h3 { margin: 0; font-size: 16px; flex: 1; }
-        .head .search { flex: 0 1 260px; min-width: 150px; }
+        .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 10px; }
+        .head h3 { margin: 0; font-size: 18px; flex: 0 0 auto; }
+        .head .views { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 auto; }
+        .head .tools { display: flex; align-items: center; gap: 4px; flex: 0 1 300px; min-width: 200px; margin-left: auto; }
+        .head .search { flex: 1 1 auto; min-width: 120px; }
+        .head .tools .close { min-width: 40px; min-height: 40px; }
+        .views .chip { font-size: 1rem; padding: 8px 16px; min-height: 40px; font-weight: 500; }
+        .views .chip .c { font-size: .85rem; }
         .muted { color: var(--secondary-text-color); font-size: 12px; }
         .pad { padding: 18px 4px; }
         .loading { display: flex; align-items: center; justify-content: center; gap: 10px;
@@ -1350,12 +1355,12 @@ class FrameArtBrowser extends HTMLElement {
       <ha-card>
         <div class="head">
           <h3>${this._esc(this._config.title)}</h3>
-          ${ready ? searchInput : ""}
-          ${ready ? `<button class="close" data-act="builder" title="Build rotation">⚙</button>
-          <button class="close" data-act="refresh" title="Refresh">⟳</button>` : ""}
+          ${ready ? `<div class="views">${pills}</div>` : ""}
+          ${ready ? `<div class="tools">${searchInput}
+            <button class="close" data-act="builder" title="Build rotation">⚙</button>
+            <button class="close" data-act="refresh" title="Refresh">⟳</button></div>` : ""}
         </div>
-        ${ready ? `<div class="chips">${pills}</div>
-        <div class="chips">${tagChips}</div>` : ""}
+        ${ready ? `<div class="chips">${tagChips}</div>` : ""}
         ${body}
         ${this._status ? `<div class="status">${this._esc(this._status)}</div>` : ""}
       </ha-card>
