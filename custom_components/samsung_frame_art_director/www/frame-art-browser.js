@@ -139,6 +139,7 @@ class FrameArtBrowser extends HTMLElement {
     this._index = null;
     this._view = null;
     this._lightbox = null;
+    this._syncScrollLock();
     this._builder = false;
     this._builderLoaded = false;
     this._lastRule = null;
@@ -163,6 +164,7 @@ class FrameArtBrowser extends HTMLElement {
 
   connectedCallback() {
     this._detached = false;
+    this._syncScrollLock();
     if (!this._index && !this._loading) this._load();
     if (!this._visBound) {
       this._visBound = true;
@@ -178,6 +180,7 @@ class FrameArtBrowser extends HTMLElement {
 
   disconnectedCallback() {
     this._detached = true;
+    this._syncScrollLock();
     clearTimeout(this._refreshTimer);
     if (this._visBound && this._onVisible) {
       document.removeEventListener("visibilitychange", this._onVisible);
@@ -1116,6 +1119,7 @@ class FrameArtBrowser extends HTMLElement {
         <ha-card><div class="warn">${this._esc(this._configError)}</div></ha-card>`;
       return;
     }
+    this._syncScrollLock();
     if (this._holdRender()) return;
     const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
     const prevBuilder = this.shadowRoot.querySelector(".bgrid.scroll");
@@ -1267,7 +1271,9 @@ class FrameArtBrowser extends HTMLElement {
         .more { margin-top: 10px; width: 100%; padding: 8px; border-radius: 8px; cursor: pointer;
           border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
         .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 9999;
-          display: flex; align-items: center; justify-content: center; padding: 16px; }
+          display: flex; align-items: center; justify-content: center; padding: 16px;
+          overscroll-behavior: contain; }
+        .overlay .panel, .overlay .scroll { overscroll-behavior: contain; }
         .overlay.behind { visibility: hidden; }
         .panel { background: var(--card-background-color); color: var(--primary-text-color);
           border-radius: 12px; padding: 12px; width: min(1100px, 96vw); max-height: 90vh; overflow: auto; }
@@ -1443,6 +1449,7 @@ class FrameArtBrowser extends HTMLElement {
 
   _openLightbox(item) {
     this._lightbox = item;
+    this._syncScrollLock();
     this._applyOk = "";
     this._applyError = "";
     const viewer = this.shadowRoot.querySelector('[data-panel="viewer"]');
@@ -1455,8 +1462,24 @@ class FrameArtBrowser extends HTMLElement {
     if (node) this.shadowRoot.appendChild(node);
   }
 
+  // The page behind the photo popup must not scroll. Home Assistant scrolls
+  // the document, so lock <html> and <body> while the popup is open and put
+  // their previous inline values back when it closes or the card goes away.
+  _syncScrollLock() {
+    const want = !!this._lightbox && !this._detached;
+    const targets = [document.documentElement, document.body].filter((el) => el && el.style);
+    if (want && !this._scrollLock) {
+      this._scrollLock = targets.map((el) => [el, el.style.overflow]);
+      for (const el of targets) el.style.overflow = "hidden";
+    } else if (!want && this._scrollLock) {
+      for (const [el, previous] of this._scrollLock) el.style.overflow = previous;
+      this._scrollLock = null;
+    }
+  }
+
   _closeLightbox() {
     this._lightbox = null;
+    this._syncScrollLock();
     this._applyOk = "";
     this._applyError = "";
     const node = this.shadowRoot.querySelector('[data-panel="lightbox"]');

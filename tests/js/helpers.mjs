@@ -80,6 +80,8 @@ export function loadCard({ storage = makeStorage() } = {}) {
     window: {},
     document: {
       visibilityState: "visible",
+      documentElement: { style: { overflow: "" } },
+      body: { style: { overflow: "" } },
       addEventListener() {},
       removeEventListener() {},
       createElement() {

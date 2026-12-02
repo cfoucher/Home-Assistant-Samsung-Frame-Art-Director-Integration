@@ -1,0 +1,88 @@
+// The photo popup locks the page behind it and always gives the scroll back.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { FRAME_A, frameRegistry, makeHass, makeIndex, mountCard } from "./helpers.mjs";
+
+async function card() {
+  const a = frameRegistry(FRAME_A, "living_room_frame", "devA");
+  const hass = makeHass({ display: a.display, full: a.full, indexes: { entryA: makeIndex("entryA") } });
+  const mounted = await mountCard(hass);
+  const { documentElement: html, body } = mounted.env.document;
+  // Inline values the page had before; the card must put these back.
+  html.style.overflow = "auto";
+  body.style.overflow = "";
+  return { ...mounted, html, body };
+}
+
+function tileClick(c, id) {
+  c._onClick({
+    target: {
+      closest: (s) => (s === ".tile" ? { dataset: { id } } : null),
+      classList: { contains: () => false },
+      dataset: {},
+    },
+  });
+}
+
+function overlayClick(c, panel) {
+  c._onClick({
+    target: { closest: () => null, classList: { contains: (k) => k === "overlay" }, dataset: { panel } },
+  });
+}
+
+test("open locks the page; close restores the previous values", async () => {
+  const { card: c, html, body } = await card();
+
+  tileClick(c, "a.jpg");
+  assert.ok(c._lightbox);
+  assert.equal(html.style.overflow, "hidden");
+  assert.equal(body.style.overflow, "hidden");
+
+  // A re-render while open keeps the lock and does not re-save "hidden".
+  c._render();
+  assert.equal(html.style.overflow, "hidden");
+
+  c._onClick({
+    target: {
+      closest: (s) => (s === "button[data-act]" ? { dataset: { act: "close-light" } } : null),
+      classList: { contains: () => false },
+      dataset: {},
+    },
+  });
+  assert.equal(c._lightbox, null);
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+});
+
+test("closing by the backdrop and by the panel backdrop restores", async () => {
+  const { card: c, html, body } = await card();
+  tileClick(c, "b.jpg");
+  overlayClick(c, "lightbox");
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+
+  tileClick(c, "b.jpg");
+  assert.equal(body.style.overflow, "hidden");
+  // A click on another overlay closes everything through a render.
+  overlayClick(c, "viewer");
+  assert.equal(c._lightbox, null);
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+});
+
+test("disconnect while open restores; reconnect locks again", async () => {
+  const { card: c, html, body } = await card();
+  tileClick(c, "c.jpg");
+  assert.equal(html.style.overflow, "hidden");
+
+  c.disconnectedCallback();
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+
+  c.connectedCallback();
+  assert.equal(html.style.overflow, "hidden");
+  c._closeLightbox();
+  assert.equal(html.style.overflow, "auto");
+});
