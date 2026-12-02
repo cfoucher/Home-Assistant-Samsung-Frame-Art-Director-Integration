@@ -62,6 +62,14 @@ its in-flight TV work. After installing, the card resource must read
 `?v=2.0.2`, the preview must answer at once while the TV window fills, and
 the Auto Shuffle switch must exist and be off on every frame.
 
+## 2.0.3: page scroll behind card overlays
+
+The page behind the card no longer scrolls while any card overlay is open
+(All, Favorites, a tag, Current rotation, the rotation builder, the photo
+popup); 2.0.2 locked it only for the photo popup. After installing, the card
+resource must read `?v=2.0.3`; open Current rotation and scroll with the
+wheel and by touch: the list scrolls, the dashboard behind it does not.
+
 ## Steps
 
 1. Bump `version` in

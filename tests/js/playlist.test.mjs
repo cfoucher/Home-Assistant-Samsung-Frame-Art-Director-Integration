@@ -389,7 +389,7 @@ test("config error retries with backoff", async () => {
   await flush();
   assert.equal(card._configError, null);
   assert.ok(card._index);
-  assert.match(card.shadowRoot.innerHTML, /All <span class="c">3<\/span>/);
+  assert.match(card.shadowRoot.innerHTML, /<span class="lbl">All<\/span><span class="c">3<\/span>/);
 });
 
 test("failed favourite reverts", async () => {
@@ -409,7 +409,7 @@ test("failed favourite reverts", async () => {
   assert.equal(item.fav, false);
   assert.deepEqual(card._index.frame.favorites, ["c.jpg"]);
   const html = card.shadowRoot.innerHTML;
-  assert.match(html, /Favorites <span class="c">1<\/span>/);
+  assert.match(html, /<span class="lbl">Favorites<\/span><span class="c">1<\/span>/);
   assert.match(html, /Favorite failed: boom/);
 });
 
