@@ -1,6 +1,7 @@
 """The integration serves the card and registers it as a Lovelace resource."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -13,6 +14,7 @@ from custom_components.samsung_frame_art_director.frontend import (
     CARD_URL_PATH,
     ISSUE_CARD_RESOURCE_MANUAL,
     LEGACY_CARD_URL_PATH,
+    _resource_collection,
     async_ensure_card_resource,
     async_register_frontend,
 )
@@ -33,7 +35,8 @@ async def _expected_url(hass) -> str:
 
 async def _storage_resources(hass):
     assert await async_setup_component(hass, "lovelace", {})
-    resources = hass.data["lovelace"]["resources"]
+    resources = _resource_collection(hass)
+    assert resources is not None
     if not resources.loaded:
         await resources.async_load()
         resources.loaded = True
@@ -75,6 +78,24 @@ async def test_resource_added_once(hass):
     assert len(ours) == 1
     assert ours[0]["url"] == url
     assert ours[0]["type"] == "module"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_CARD_RESOURCE_MANUAL) is None
+
+
+async def test_resource_added_through_resources_attribute(hass):
+    """Newer Home Assistant keeps the collection on ``LovelaceData.resources``."""
+    assert await async_setup_component(hass, "http", {})
+    resources = await _storage_resources(hass)
+    hass.data["lovelace"] = SimpleNamespace(resources=resources)
+    assert _resource_collection(hass) is resources
+    await async_register_frontend(hass)
+    await hass.async_block_till_done()
+    url = await _expected_url(hass)
+
+    await async_ensure_card_resource(hass, url)
+    await hass.async_block_till_done()
+
+    ours = _items_with_path(resources, CARD_URL_PATH)
+    assert [item["url"] for item in ours] == [url]
     assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_CARD_RESOURCE_MANUAL) is None
 
 
@@ -157,7 +178,7 @@ async def test_integration_setup_registers_card(hass, hass_client_no_auth):
     response = await client.get(CARD_URL_PATH)
 
     assert response.status == 200
-    resources = hass.data["lovelace"]["resources"]
+    resources = _resource_collection(hass)
     assert [item["url"] for item in _items_with_path(resources, CARD_URL_PATH)] == [
         await _expected_url(hass)
     ]
