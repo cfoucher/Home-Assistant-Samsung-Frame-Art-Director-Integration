@@ -289,12 +289,11 @@
     },
     "rule_differs": {
       "title": "{frame}: Die alte Regel wählt andere Bilder als die Playlist",
-      "description": "Die Migration hat die aktuelle Auswahl von {frame} als Playlist übernommen ({playlist_count} Bilder). Die aus input_text.frame_art_rule übernommene Regel „{rule}“ würde {rule_count} Bilder wählen. Die Regel ist gespeichert, aber nicht angewendet, daher ändert sich nichts, bis du entscheidest. Wende sie jetzt an, damit die Playlist der Regel folgt, oder ignoriere dies, um die Playlist zu behalten und später eine neue Regel zu setzen.",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Regel jetzt anwenden",
-            "description": "Die Playlist von {frame} folgt dann „{rule}“ ({rule_count} statt {playlist_count} Bilder). Bilder, die weiterhin passen, behalten ihren Platz."
+            "description": "Die Migration hat die aktuelle Auswahl von {frame} als Playlist übernommen ({playlist_count} Bilder). Die aus input_text.frame_art_rule übernommene Regel „{rule}“ würde {rule_count} Bilder wählen. Die Regel ist gespeichert, aber nicht angewendet, daher ändert sich nichts, bis du entscheidest. Sende ab, damit die Playlist von {frame} der Regel folgt ({rule_count} statt {playlist_count} Bilder); Bilder, die weiterhin passen, behalten ihren Platz. Um die Playlist zu behalten, ignoriere diese Reparatur und setze später eine neue Regel."
           }
         },
         "abort": {
