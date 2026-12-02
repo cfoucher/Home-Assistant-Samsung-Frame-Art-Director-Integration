@@ -10,11 +10,13 @@ import asyncio
 import logging
 import os
 from contextlib import contextmanager
+from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
 from . import frame_store, library_db
 from .cache import CACHE_DIR
+from .cache import check_name as check_cache_name
 from .const import DEFAULT_LIBRARY_DIR, DOMAIN
 from .database import sqlite_connection
 from .file_access import (
@@ -168,6 +170,12 @@ class SamsungFrameClient:
         # Directories whose uploads are library items (see frame_store.upload_name).
         self._name_dirs: list[str] = [str(CACHE_DIR), DEFAULT_LIBRARY_DIR]
         self._name_roots: tuple[str, ...] | None = None
+        # The frame cache: since 2.0 every library upload comes from here.
+        self._cache_dir: Path = CACHE_DIR
+
+    def set_cache_dir(self, directory: str | os.PathLike[str]) -> None:
+        """Set the frame cache directory that previews read uploaded files from."""
+        self._cache_dir = Path(directory)
 
     def set_name_dirs(self, dirs: list[str]) -> None:
         """Set the frame cache and legacy library directories (library-named uploads)."""
@@ -1423,6 +1431,66 @@ class SamsungFrameClient:
             del self._art_preview_cache
         self._art_preview_cache_time = 0.0
 
+    def _local_preview_bytes(self, content_id: str) -> bytes | None:
+        """Blocking: the uploaded file's bytes for ``content_id``, or None.
+
+        Since 2.0 uploads come from the frame cache, so ``art_library.name``
+        names a file in the cache directory. Legacy rows uploaded straight
+        from the library are matched through ``local_art`` as before.
+        """
+        if not self._db_path or not content_id:
+            return None
+        candidates: list[Path] = []
+        try:
+            with self._get_db() as conn:
+                columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(art_library)")
+                }
+                if "name" in columns:
+                    row = conn.execute(
+                        "SELECT name FROM art_library WHERE content_id = ?",
+                        (content_id,),
+                    ).fetchone()
+                    name = row[0] if row else None
+                    if name and not name.startswith(frame_store.ONEOFF_PREFIX):
+                        try:
+                            candidates.append(self._cache_dir / check_cache_name(name))
+                        except ValueError:
+                            _LOGGER.debug("Art Preview: unsafe cache name %r", name)
+                if "source_file" in columns:
+                    try:
+                        row = conn.execute(
+                            """
+                            SELECT art_library.source_file
+                            FROM art_library
+                            JOIN local_art
+                              ON local_art.file_path = art_library.source_file
+                            WHERE art_library.content_id = ?
+                            """,
+                            (content_id,),
+                        ).fetchone()
+                    except Exception as err:  # noqa: BLE001 - no local_art table
+                        _LOGGER.debug("Art Preview: legacy lookup failed: %r", err)
+                        row = None
+                    if row and row[0]:
+                        try:
+                            candidates.append(ensure_allowed_local_path(self.hass, row[0]))
+                        except Exception as err:  # noqa: BLE001
+                            _LOGGER.debug("Art Preview: legacy path rejected: %r", err)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Art Preview: local lookup failed for %s: %r", content_id, err)
+            return None
+        for path in candidates:
+            try:
+                if path.is_file():
+                    data = path.read_bytes()
+                    if data:
+                        _LOGGER.debug("Art Preview: using local file for %s", content_id)
+                        return data
+            except OSError as err:
+                _LOGGER.debug("Art Preview: cannot read %s: %r", path.name, err)
+        return None
+
     async def async_get_current_art(self) -> dict:
         """Fetch info and thumbnail of currently displayed artwork."""
         # Simple caching to avoid over-polling and connection timeouts
@@ -1436,6 +1504,22 @@ class SamsungFrameClient:
         if known and cached and cached.get("content_id") == known and cached.get("image"):
             self._art_preview_cache_time = monotonic()
             return cached
+
+        # Fill uploads hold the art lock for minutes. When Home Assistant
+        # already knows the content id and the file is local, answer from disk
+        # without queueing behind them or opening a TV socket.
+        if known:
+            try:
+                local = await self.hass.async_add_executor_job(
+                    self._local_preview_bytes, known
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Art Preview: local read failed for %s: %r", known, err)
+                local = None
+            if local:
+                self._art_preview_cache = {"content_id": known, "image": local}
+                self._art_preview_cache_time = monotonic()
+                return self._art_preview_cache
 
         results = {"content_id": None, "image": None}
 
@@ -1455,36 +1539,13 @@ class SamsungFrameClient:
                     results["content_id"] = curr.get("content_id") or curr.get("contentId")
                     _LOGGER.debug("Art Preview: current content_id is %s", results["content_id"])
                     
-                    # NEW: Lookup local file path first for high-res instant preview
-                    if results["content_id"] and self._db_path:
-                        try:
-                            with self._get_db() as conn:
-                                row = conn.execute(
-                                    """
-                                    SELECT art_library.source_file
-                                    FROM art_library
-                                    JOIN local_art
-                                      ON local_art.file_path = art_library.source_file
-                                    WHERE art_library.content_id = ?
-                                    """,
-                                    (results["content_id"],),
-                                ).fetchone()
-                                local_path = (
-                                    ensure_allowed_local_path(self.hass, row[0])
-                                    if row and row[0]
-                                    else None
-                                )
-                                if local_path and local_path.is_file():
-                                    _LOGGER.debug("Art Preview: using local file lookup for %s", results["content_id"])
-                                    with local_path.open("rb") as file_handle:
-                                        results["image"] = file_handle.read()
-                                    if results["image"]:
-                                        return
-                        except Exception as e:
-                            if "no such column: source_file" in str(e):
-                                _LOGGER.debug("Art Preview: source_file column missing, falling back to TV download")
-                            else:
-                                _LOGGER.debug("Art Preview: local lookup failed for %s: %r", results["content_id"], e)
+                    # Local file first (frame cache, then legacy library);
+                    # the TV only when no local file exists.
+                    if results["content_id"]:
+                        local = self._local_preview_bytes(results["content_id"])
+                        if local:
+                            results["image"] = local
+                            return
 
                     # 1. Try get_thumbnail
                     get_thumbnail_fn = getattr(art_client, "get_thumbnail", None)

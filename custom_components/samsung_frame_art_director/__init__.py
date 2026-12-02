@@ -964,6 +964,8 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
         library_config.options.get(CONF_LIBRARY_DIR) if library_config else None,
     ]
     client.set_name_dirs(name_dirs)
+    # Previews read the uploaded file from the frame cache, not the TV.
+    client.set_cache_dir(library.cache.root if library is not None else CACHE_DIR)
 
     # Provide DB path for cleanup service (directory may not exist yet)
     try:
