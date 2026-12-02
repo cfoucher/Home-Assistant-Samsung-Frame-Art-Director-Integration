@@ -985,3 +985,24 @@ async def test_failed_wrap_keeps_the_old_order(hass, frame, tv):
 
     assert frame.playlist() == Playlist(["a.jpg", "b.jpg", "c.jpg"], 2)
     assert _shown(frame) == []
+
+
+async def test_wrap_reshuffle_keeps_new_order_when_the_skip_walk_lands_later(hass, frame, tv):
+    """New position 0 cannot be shown: the walk shows position 1 of the new order."""
+    await _set_playlist(frame, _SIX, 5)
+    expected = reshuffle_for_wrap(Playlist(list(_SIX), 5), random.Random(7))
+    missing = expected.names[0]
+    for name in _SIX:
+        if name != missing:  # not on the TV, not cached, and fetches fail
+            _mark_uploaded(frame, name, f"MY_{name[0].upper()}")
+    frame.fill_and_trim = AsyncMock()
+    await frame.set_auto_shuffle(True)
+    frame._rng = random.Random(7)
+
+    assert await frame.tick() == TICK_DONE
+
+    second = expected.names[1]
+    assert frame.playlist() == Playlist(expected.names, 1)
+    assert _saved(frame) == Playlist(expected.names, 1)
+    assert _shown(frame) == [second]
+    tv.async_select_content.assert_awaited_once_with(f"MY_{second[0].upper()}", "none")
