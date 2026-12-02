@@ -595,6 +595,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 | Entity | Description |
 |---|---|
 | `switch.samsung_frame_slideshow_enabled` | Enable/disable automatic advance of the playlist. |
+| `switch.samsung_frame_auto_shuffle` | Auto Shuffle: each time the playlist wraps (a tick or Next from the last item), reshuffle it and start the new order, never with the item just shown. Off (default): wrap in the same order. Previous and the Shuffle button are unchanged. |
 | `switch.samsung_frame_auto_brightness` | Art Mode auto-brightness (the TV's light sensor). |
 
 ### Select entities

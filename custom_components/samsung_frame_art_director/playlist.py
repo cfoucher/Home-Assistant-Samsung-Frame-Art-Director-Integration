@@ -123,6 +123,29 @@ def advance(p: Playlist) -> Playlist:
     return Playlist(list(p.names), (p.cursor + 1) % len(p.names))
 
 
+def wraps(p: Playlist) -> bool:
+    """True when a forward step from ``p`` wraps from the last item to the first."""
+    return bool(p.names) and p.cursor == len(p.names) - 1
+
+
+def reshuffle_for_wrap(p: Playlist, rng: random.Random) -> Playlist:
+    """A new order for a wrapping forward step (Auto Shuffle), cursor at 0.
+
+    The whole playlist is shuffled. The item just shown (``p``'s current
+    item) is never first when there is another item, so the wrap does not
+    show it twice in a row; it lands anywhere else.
+    """
+    if not p.names:
+        return Playlist([], -1)
+    names = list(p.names)
+    rng.shuffle(names)
+    head = current(p)
+    if len(names) > 1 and names[0] == head:
+        other = rng.randrange(1, len(names))
+        names[0], names[other] = names[other], names[0]
+    return Playlist(names, 0)
+
+
 def back(p: Playlist) -> Playlist:
     """Step the cursor back one item, wrapping at the start."""
     if not p.names:

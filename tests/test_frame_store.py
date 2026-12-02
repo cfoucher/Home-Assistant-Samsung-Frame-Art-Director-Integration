@@ -193,3 +193,16 @@ def test_uploaded_by_name_only_on_tv(conn):
     )
     ensure_frame_schema(conn, name_roots(["/media/art"]))
     assert uploaded_by_name(conn) == {"a.jpg": "MY_F1", "c.jpg": "MY_F4"}
+
+
+def test_auto_shuffle_round_trip(conn):
+    from custom_components.samsung_frame_art_director.frame_store import (
+        get_auto_shuffle,
+        set_auto_shuffle,
+    )
+
+    assert get_auto_shuffle(conn) is False
+    set_auto_shuffle(conn, True)
+    assert get_auto_shuffle(conn) is True
+    set_auto_shuffle(conn, False)
+    assert get_auto_shuffle(conn) is False

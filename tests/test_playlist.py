@@ -184,3 +184,48 @@ def test_operations_do_not_mutate_argument():
     ahead(original, 3)
     behind(original, 3)
     assert (original.names, original.cursor) == snapshot
+
+
+# -- Auto Shuffle (2.0.2) -----------------------------------------------------
+
+from custom_components.samsung_frame_art_director.playlist import (  # noqa: E402
+    reshuffle_for_wrap,
+    wraps,
+)
+
+
+def test_wraps_only_on_the_last_item():
+    assert wraps(Playlist(["a", "b", "c"], 2)) is True
+    assert wraps(Playlist(["a", "b", "c"], 1)) is False
+    assert wraps(Playlist(["a", "b", "c"], 0)) is False
+    assert wraps(Playlist(["a"], 0)) is True
+    assert wraps(Playlist([], -1)) is False
+
+
+def test_reshuffle_for_wrap_reorders_and_starts_at_zero():
+    p = Playlist(["a", "b", "c", "d", "e", "f"], 5)
+    out = reshuffle_for_wrap(p, random.Random(1))
+    assert sorted(out.names) == sorted(p.names)
+    assert out.cursor == 0
+    assert out.names[0] != "f"
+    assert p == Playlist(["a", "b", "c", "d", "e", "f"], 5), "argument unchanged"
+
+
+def test_reshuffle_for_wrap_never_repeats_the_last_shown_first():
+    p = Playlist(["a", "b", "c"], 2)
+    for seed in range(200):
+        out = reshuffle_for_wrap(p, random.Random(seed))
+        assert out.names[0] != "c"
+        assert sorted(out.names) == ["a", "b", "c"]
+    # Every other item can come first.
+    firsts = {reshuffle_for_wrap(p, random.Random(seed)).names[0] for seed in range(200)}
+    assert firsts == {"a", "b"}
+    # The last shown item still lands somewhere other than position 0.
+    places = {reshuffle_for_wrap(p, random.Random(seed)).names.index("c") for seed in range(200)}
+    assert places == {1, 2}
+
+
+def test_reshuffle_for_wrap_small_lists():
+    assert reshuffle_for_wrap(Playlist(["a"], 0), random.Random(0)) == Playlist(["a"], 0)
+    assert reshuffle_for_wrap(Playlist(["a", "b"], 1), random.Random(0)) == Playlist(["a", "b"], 0)
+    assert reshuffle_for_wrap(Playlist([], -1), random.Random(0)) == Playlist([], -1)
