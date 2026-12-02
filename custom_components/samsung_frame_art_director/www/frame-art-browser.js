@@ -978,26 +978,51 @@ class FrameArtBrowser extends HTMLElement {
   _onDragStart(event) {
     const tile = this._dragTile(event);
     if (!tile) return;
-    this._drag = { name: tile.dataset.name };
+    this._drag = { name: tile.dataset.name, at: Date.now() };
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = "move";
+      // Firefox starts no drag without data.
       try { event.dataTransfer.setData("text/plain", tile.dataset.name); } catch (err) { /* ignore */ }
     }
   }
 
+  // dragenter and dragover must both be cancelled over a tile, or the
+  // browser shows "no drop" and never fires drop.
   _onDragOver(event) {
-    if (!this._drag || !this._dragTile(event)) return;
+    if (!this._drag || this._drag.pointer || !this._dragTile(event)) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
   }
 
   _onDrop(event) {
     const drag = this._drag;
-    this._drag = null;
     const tile = this._dragTile(event);
-    if (!drag || !tile) return;
+    if (!drag || drag.pointer || !tile) return;
     event.preventDefault();
+    this._endDrag();
     this._movePlaylist(drag.name, Number(tile.dataset.pos));
+  }
+
+  // Ends any drag and runs a render that was held back while it was active.
+  _endDrag() {
+    this._drag = null;
+    if (this._renderHeld) {
+      this._renderHeld = false;
+      this._render();
+    }
+  }
+
+  // A render replaces the shadow DOM; during a drag that would remove the
+  // drag source and the tiles under the pointer. Hold it until the drop,
+  // but never for longer than a minute (a lost dragend must not freeze it).
+  _holdRender() {
+    if (!this._drag) return false;
+    if (Date.now() - (this._drag.at || 0) > 60000) {
+      this._drag = null;
+      return false;
+    }
+    this._renderHeld = true;
+    return true;
   }
 
   // Touch: HTML5 drag does not start from a finger, so the ⠿ handle starts a
@@ -1008,20 +1033,27 @@ class FrameArtBrowser extends HTMLElement {
     if (!target || !target.closest || !target.closest(".handle")) return;
     const tile = target.closest(".ptile");
     if (!tile) return;
-    this._drag = { name: tile.dataset.name, pointer: true };
+    this._drag = { name: tile.dataset.name, pointer: true, at: Date.now() };
     if (event.preventDefault) event.preventDefault();
   }
 
   _onPointerUp(event) {
     const drag = this._drag;
     if (!drag || !drag.pointer) return;
-    this._drag = null;
     const root = this.shadowRoot;
     const el = root && root.elementFromPoint ? root.elementFromPoint(event.clientX, event.clientY) : null;
     const tile = el && el.closest ? el.closest(".ptile") : null;
+    this._endDrag();
     if (!tile) return;
     if (event.preventDefault) event.preventDefault();
     this._movePlaylist(drag.name, Number(tile.dataset.pos));
+  }
+
+  // Starting an HTML5 drag fires pointercancel at the source (HTML drag and
+  // drop processing model, step 10). Only a pointer (touch) drag ends here;
+  // clearing a mouse drag here made every dragover refuse the drop.
+  _onPointerCancel() {
+    if (this._drag && this._drag.pointer) this._endDrag();
   }
 
   _tile(item) {
@@ -1059,6 +1091,7 @@ class FrameArtBrowser extends HTMLElement {
         <ha-card><div class="warn">${this._esc(this._configError)}</div></ha-card>`;
       return;
     }
+    if (this._holdRender()) return;
     const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
     const prevBuilder = this.shadowRoot.querySelector(".bgrid.scroll");
     const prevLight = this.shadowRoot.querySelector(".panel.light");
@@ -1314,12 +1347,13 @@ class FrameArtBrowser extends HTMLElement {
       });
       root.addEventListener("focusout", (event) => this._settingsEditDone(event));
       root.addEventListener("dragstart", (event) => this._onDragStart(event));
+      root.addEventListener("dragenter", (event) => this._onDragOver(event));
       root.addEventListener("dragover", (event) => this._onDragOver(event));
       root.addEventListener("drop", (event) => this._onDrop(event));
-      root.addEventListener("dragend", () => { this._drag = null; });
+      root.addEventListener("dragend", () => { if (this._drag && !this._drag.pointer) this._endDrag(); });
       root.addEventListener("pointerdown", (event) => this._onPointerDown(event));
       root.addEventListener("pointerup", (event) => this._onPointerUp(event));
-      root.addEventListener("pointercancel", () => { this._drag = null; });
+      root.addEventListener("pointercancel", () => this._onPointerCancel());
     }
     this._settingsSig = this._builder ? this._settingsSignature() : null;
     if (this._view) {
