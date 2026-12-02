@@ -275,7 +275,7 @@ type: custom:frame-art-browser
 frame: media_player.living_room_frame
 ```
 
-- The frame parts follow that frame: favourites, Send to Frame, the rule editor and **Apply to rotation**, the playlist view (order, current marker, *on TV* and *cached* badges, drag to reorder, Shuffle) and the photo popup's **Play next**, **Move to end** and **Show now**.
+- The frame parts follow that frame: favourites, Send to Frame, the rule editor and **Apply to rotation**, the playlist view (order, *Now* marker, one status chip per tile — *Cached TV* when on the TV, *Cached HA* when only cached on Home Assistant — drag to reorder, Shuffle) and the photo popup's **Play next**, **Move to end** and **Show now**.
 - The library parts (All, tag chips and counts, photo details) are the same on every frame's dashboard.
 - The card finds the frame's rule, window and favourite entities through the frame's device, so `frame:` is the only line that differs between frames.
 - With exactly one frame on the box, `frame:` may be left out. With several, a card without `frame:` shows a configuration error instead of guessing.

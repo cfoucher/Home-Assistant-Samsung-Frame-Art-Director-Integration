@@ -46,6 +46,18 @@ and the example primary URL moved out of `strings.json` into the
 `{example_url}` description placeholder, because hassfest rejects URLs in
 strings. After installing, the card resource must read `?v=2.0.1`.
 
+## 2.0.2: preview, card and playlist fixes
+
+The art preview reads the uploaded file from the frame cache and no longer
+waits behind fill uploads; drag to reorder drops again; tiles show one status
+chip (Cached TV / Cached HA) and a Now chip; the page behind the photo popup
+no longer scrolls; the view chips sit larger on the title row; Show now on a
+playlist item moves the cursor to it and restarts the interval; new
+`switch.<frame>_auto_shuffle` (Auto Shuffle, default off) reshuffles the
+playlist each time it wraps. After installing, the card resource must read
+`?v=2.0.2`, the preview must answer at once while the TV window fills, and
+the Auto Shuffle switch must exist and be off on every frame.
+
 ## Steps
 
 1. Bump `version` in
