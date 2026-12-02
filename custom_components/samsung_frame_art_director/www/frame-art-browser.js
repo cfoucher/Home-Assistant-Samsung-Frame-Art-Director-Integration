@@ -209,7 +209,7 @@ class FrameArtBrowser extends HTMLElement {
     const signatures = {
       playlist: (s) => {
         const a = s.attributes || {};
-        // The counts move the playlist view's "on TV" and "cached" badges.
+        // The counts move the tiles' "Cached TV" and "Cached HA" chips.
         return [s.state, a.cursor, a.current, a.rule, a.on_tv_count, a.cached_count].join("|");
       },
       library_sync: (s) => {
@@ -914,27 +914,51 @@ class FrameArtBrowser extends HTMLElement {
 
   // ---- playlist view ----
 
+  // One status chip per tile: on the TV wins over cached on Home Assistant.
+  _statusChip(item, onTv) {
+    if (onTv) return `<span class="badge tv" title="Uploaded to the TV">Cached TV</span>`;
+    if (item && item.cached) return `<span class="badge cached" title="Cached on Home Assistant">Cached HA</span>`;
+    return "";
+  }
+
+  // Bottom row of a tile: ♡ (left), status chip, ▣ (right).
+  _tileFoot(item, id, onTv) {
+    const fav = item
+      ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
+        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>`
+      : `<span></span>`;
+    const send = item
+      ? `<button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>`
+      : `<span></span>`;
+    return `<div class="tfoot">${fav}<span class="tmid">${this._statusChip(item, onTv)}</span>${send}</div>`;
+  }
+
+  // The playlist item at the cursor (the one showing now), or null.
+  _currentName() {
+    const frame = this._index && this._index.frame;
+    if (!frame || !Number.isInteger(frame.cursor)) return null;
+    const playlist = Array.isArray(frame.playlist) ? frame.playlist : [];
+    return frame.cursor >= 0 && frame.cursor < playlist.length ? playlist[frame.cursor] : null;
+  }
+
+  _onTvSet() {
+    const frame = this._index && this._index.frame ? this._index.frame : {};
+    return new Set(frame.on_tv || []);
+  }
+
   _playlistTile(name, pos, item, current, onTv) {
     const n = this._esc(name);
-    const badges = [
-      current ? `<span class="badge now">now</span>` : "",
-      onTv ? `<span class="badge tv">on TV</span>` : "",
-      item && item.cached ? `<span class="badge cached">cached</span>` : "",
-    ].join("");
     const picture = item
       ? `<img loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
       : `<div class="missing">${n}</div>`;
-    const actions = item
-      ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${n}"
-        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
-      <button class="ov tv" data-act="tv" data-id="${n}" title="Show now on the Frame">▣</button>`
-      : "";
     return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
       ${picture}
-      <span class="pos">${pos + 1}</span>
-      <span class="handle" title="Drag to reorder">⠿</span>
-      <div class="badges">${badges}</div>
-      ${actions}
+      <div class="thead">
+        <span class="pos">${pos + 1}</span>
+        <span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span>
+        <span class="handle" title="Drag to reorder">⠿</span>
+      </div>
+      ${this._tileFoot(item, n, onTv)}
     </div>`;
   }
 
@@ -942,7 +966,7 @@ class FrameArtBrowser extends HTMLElement {
     const playlist = this._playlist();
     const frame = this._index && this._index.frame ? this._index.frame : {};
     const byId = new Map((this._index ? this._index.items : []).map((i) => [i.id, i]));
-    const onTv = new Set(frame.on_tv || []);
+    const onTv = this._onTvSet();
     const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
     // Pages of `_visible`; data-pos is the absolute playlist position.
     const shown = playlist.slice(0, this._visible);
@@ -1056,13 +1080,13 @@ class FrameArtBrowser extends HTMLElement {
     if (this._drag && this._drag.pointer) this._endDrag();
   }
 
-  _tile(item) {
+  _tile(item, onTv = this._onTvSet()) {
     const id = this._esc(item.id);
+    const current = this._currentName() === item.id;
     return `<div class="tile" data-id="${id}">
       <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
-      <button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
-        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
-      <button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>
+      ${current ? `<div class="thead"><span></span><span class="tmid"><span class="badge now">Now</span></span><span></span></div>` : ""}
+      ${this._tileFoot(item, id, onTv.has(item.id))}
     </div>`;
   }
 
@@ -1070,8 +1094,9 @@ class FrameArtBrowser extends HTMLElement {
     if (!items.length) return `<div class="muted pad">Nothing here yet.</div>`;
     const shown = cap ? items.slice(0, cap) : items;
     const more = cap && items.length > cap;
+    const onTv = this._onTvSet();
     return `
-      <div class="grid">${shown.map((i) => this._tile(i)).join("")}</div>
+      <div class="grid">${shown.map((i) => this._tile(i, onTv)).join("")}</div>
       ${more ? `<button class="more" data-act="more">Show more (${items.length - shown.length} left)</button>` : ""}`;
   }
 
@@ -1226,11 +1251,19 @@ class FrameArtBrowser extends HTMLElement {
         .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
         .tile { position: relative; border-radius: 8px; overflow: hidden; background: var(--secondary-background-color); cursor: zoom-in; }
         .tile img { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; }
-        .ov { position: absolute; bottom: 4px; width: 26px; height: 26px; border-radius: 50%;
+        .ov { flex: 0 0 auto; width: 26px; height: 26px; border-radius: 50%; padding: 0;
           border: 0; background: rgba(0,0,0,.55); color: #fff; font-size: 15px; line-height: 1; cursor: pointer; }
-        .ov.fav { left: 4px; }
         .ov.fav.on { color: #ff5a7a; }
-        .ov.tv { right: 4px; }
+        .thead, .tfoot { position: absolute; left: 4px; right: 4px; display: flex; align-items: center;
+          justify-content: space-between; gap: 3px; pointer-events: none; }
+        .thead { top: 4px; }
+        .tfoot { bottom: 4px; }
+        .thead > *, .tfoot > * { pointer-events: auto; }
+        .tmid { flex: 1 1 auto; min-width: 0; display: flex; justify-content: center; pointer-events: none; }
+        .badge { padding: 1px 5px; border-radius: 999px; font-size: 10px; line-height: 14px; white-space: nowrap;
+          overflow: hidden; text-overflow: ellipsis; max-width: 100%; background: rgba(0,0,0,.6); color: #fff; }
+        .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
+        .badge.tv { background: #2e7d32; }
         .more { margin-top: 10px; width: 100%; padding: 8px; border-radius: 8px; cursor: pointer;
           border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
         .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 9999;
@@ -1292,15 +1325,11 @@ class FrameArtBrowser extends HTMLElement {
         .b.exc { background: #b3261e; color: #fff; border-color: #b3261e; }
         .ptile { cursor: grab; }
         .ptile.current { outline: 3px solid var(--primary-color); outline-offset: -3px; }
-        .ptile .pos { position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 999px;
+        .ptile .pos { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px;
           background: rgba(0,0,0,.55); color: #fff; font-size: 11px; }
-        .ptile .handle { position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%;
+        .ptile .handle { flex: 0 0 auto; width: 26px; height: 26px; border-radius: 50%;
           background: rgba(0,0,0,.55); color: #fff; font-size: 15px; line-height: 26px; text-align: center;
           cursor: grab; touch-action: none; user-select: none; }
-        .ptile .badges { position: absolute; left: 4px; right: 4px; bottom: 34px; display: flex; flex-wrap: wrap; gap: 3px; }
-        .badge { padding: 1px 6px; border-radius: 999px; font-size: 10px; background: rgba(0,0,0,.6); color: #fff; }
-        .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
-        .badge.tv { background: #2e7d32; }
         .missing { aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center;
           padding: 6px; font-size: 11px; word-break: break-all; color: var(--secondary-text-color); }
         .pad-s { padding: 8px 2px 0; }
