@@ -38,6 +38,14 @@ After installing 2.0.0 on the primary, also verify:
 - a client (if any) syncs through the reverse proxy, and other paths on the
   proxy host return 404.
 
+## 2.0.1: CI hotfix
+
+No runtime change for users. The tests read Lovelace resources through
+`_resource_collection` (Home Assistant 2026.8 keeps `LovelaceData.resources`),
+and the example primary URL moved out of `strings.json` into the
+`{example_url}` description placeholder, because hassfest rejects URLs in
+strings. After installing, the card resource must read `?v=2.0.1`.
+
 ## Steps
 
 1. Bump `version` in

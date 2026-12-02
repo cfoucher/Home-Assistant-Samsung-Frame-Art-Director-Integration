@@ -22,7 +22,7 @@
   "requirements": [
     "samsungtvws[async,encrypted]>=3.0.5"
   ],
-  "version": "2.0.0",
+  "version": "2.0.1",
   "zeroconf": [
     "_samsungmsf._tcp.local."
   ]

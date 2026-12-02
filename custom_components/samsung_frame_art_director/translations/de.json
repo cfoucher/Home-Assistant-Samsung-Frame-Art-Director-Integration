@@ -41,7 +41,7 @@
           "source_key": "Client key"
         },
         "data_description": {
-          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_url": "The primary's public address, for example {example_url}.",
           "source_key": "The key created in the primary's library options (Add a client key)."
         }
       },
@@ -112,7 +112,7 @@
       "ip_control_unavailable": "IP Control ist im aktuellen Zustand des TVs nicht verfügbar. Aktiviere IP Remote, verlasse den Art Mode und versuche es erneut.",
       "ip_control_pairing_failed": "Der TV hat eine unerwartete IP-Control-Antwort gesendet. Es wurde kein Token gespeichert.",
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "invalid_url": "Enter an address that starts with http or https, without a user name or password.",
       "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online."
     },
     "abort": {
@@ -231,7 +231,7 @@
           "source_key": "Client key"
         },
         "data_description": {
-          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_url": "The primary's public address, for example {example_url}.",
           "source_key": "The key created in the primary's library options (Add a client key)."
         }
       },
@@ -249,7 +249,7 @@
     },
     "error": {
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "invalid_url": "Enter an address that starts with http or https, without a user name or password.",
       "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online.",
       "name_required": "Enter a name.",
       "name_in_use": "A key with this name already exists."
@@ -289,12 +289,11 @@
     },
     "rule_differs": {
       "title": "{frame}: Die alte Regel wählt andere Bilder als die Playlist",
-      "description": "Die Migration hat die aktuelle Auswahl von {frame} als Playlist übernommen ({playlist_count} Bilder). Die aus input_text.frame_art_rule übernommene Regel „{rule}“ würde {rule_count} Bilder wählen. Die Regel ist gespeichert, aber nicht angewendet, daher ändert sich nichts, bis du entscheidest. Wende sie jetzt an, damit die Playlist der Regel folgt, oder ignoriere dies, um die Playlist zu behalten und später eine neue Regel zu setzen.",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Regel jetzt anwenden",
-            "description": "Die Playlist von {frame} folgt dann „{rule}“ ({rule_count} statt {playlist_count} Bilder). Bilder, die weiterhin passen, behalten ihren Platz."
+            "description": "Die Migration hat die aktuelle Auswahl von {frame} als Playlist übernommen ({playlist_count} Bilder). Die aus input_text.frame_art_rule übernommene Regel „{rule}“ würde {rule_count} Bilder wählen. Die Regel ist gespeichert, aber nicht angewendet, daher ändert sich nichts, bis du entscheidest. Sende ab, damit die Playlist von {frame} der Regel folgt ({rule_count} statt {playlist_count} Bilder); Bilder, die weiterhin passen, behalten ihren Platz. Um die Playlist zu behalten, ignoriere diese Reparatur und setze später eine neue Regel."
           }
         },
         "abort": {

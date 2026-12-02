@@ -41,7 +41,7 @@
           "source_key": "Client key"
         },
         "data_description": {
-          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_url": "The primary's public address, for example {example_url}.",
           "source_key": "The key created in the primary's library options (Add a client key)."
         }
       },
@@ -113,7 +113,7 @@
       "ip_control_pairing_failed": "The TV returned an unexpected IP Control response. No token was saved.",
       "ip_control_cannot_connect": "Cannot reach Samsung IP Control on ports 1516 or 1515. Enable IP Remote on the TV, keep normal TV viewing active, and check access from Home Assistant to these ports. Art/remote control can still work on ports 8001/8002. Existing credentials have not been changed.",
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "invalid_url": "Enter an address that starts with http or https, without a user name or password.",
       "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online."
     },
     "abort": {
@@ -232,7 +232,7 @@
           "source_key": "Client key"
         },
         "data_description": {
-          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_url": "The primary's public address, for example {example_url}.",
           "source_key": "The key created in the primary's library options (Add a client key)."
         }
       },
@@ -250,7 +250,7 @@
     },
     "error": {
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "invalid_url": "Enter an address that starts with http or https, without a user name or password.",
       "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online.",
       "name_required": "Enter a name.",
       "name_in_use": "A key with this name already exists."
@@ -290,12 +290,11 @@
     },
     "rule_differs": {
       "title": "{frame}: the old rule selects different art than the playlist",
-      "description": "The migration kept {frame}'s current selection as its playlist ({playlist_count} images). The rule copied from input_text.frame_art_rule, \"{rule}\", would select {rule_count} images. The rule is stored but not applied, so nothing changes until you decide. Apply it now to make the playlist follow the rule, or ignore this to keep the playlist and set a new rule later.",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Apply the rule now",
-            "description": "Make {frame}'s playlist follow \"{rule}\" ({rule_count} images instead of {playlist_count}). Images that still match keep their place."
+            "description": "The migration kept {frame}'s current selection as its playlist ({playlist_count} images). The rule copied from input_text.frame_art_rule, \"{rule}\", would select {rule_count} images. The rule is stored but not applied, so nothing changes until you decide. Submit to make {frame}'s playlist follow the rule ({rule_count} images instead of {playlist_count}); images that still match keep their place. To keep the playlist, ignore this repair and set a new rule later."
           }
         },
         "abort": {

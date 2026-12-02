@@ -150,6 +150,9 @@ async def test_client_validates_source(hass, aioclient_mock):
         result["flow_id"], {"next_step_id": "library_client"}
     )
     assert result["step_id"] == "library_client"
+    assert result["description_placeholders"] == {
+        "example_url": "https://frameart.example.com"
+    }
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_SOURCE_URL: url, CONF_SOURCE_KEY: "WRONG"}
     )
@@ -329,6 +332,10 @@ async def test_client_options_menu(hass, aioclient_mock):
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"next_step_id": "source"}
     )
+    assert result["step_id"] == "source"
+    assert result["description_placeholders"] == {
+        "example_url": "https://frameart.example.com"
+    }
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_SOURCE_URL: "https://b.example", CONF_SOURCE_KEY: "NEW"}
     )
