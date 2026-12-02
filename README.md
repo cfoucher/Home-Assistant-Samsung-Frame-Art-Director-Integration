@@ -585,6 +585,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 | `button.samsung_frame_previous` | Show the previous playlist item now. |
 | `button.samsung_frame_shuffle` | Shuffle the playlist once, current item first. |
 | `button.samsung_frame_trim_tv_now` | Fill the TV window and trim old uploads now. |
+| `button.samsung_frame_reset_tv_connection` | Reset TV connection: abort any stuck TV operation, close its connections and free the TV lock, without reloading the integration. TV operations also recover on their own: one that outlives its timeout has its connections closed, and after a further 15 s at most it is abandoned with a warning in the log. |
 
 ### Text
 | Entity | Description |

@@ -14,7 +14,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from . import frame_store, library_db
+from . import frame_store, io_abort, library_db
 from .cache import CACHE_DIR
 from .cache import check_name as check_cache_name
 from .const import DEFAULT_LIBRARY_DIR, DOMAIN
@@ -51,6 +51,10 @@ WAKE_WAIT_SECONDS = 45
 WAKE_SETTLE_SECONDS = 5
 WAKE_POLL_SECONDS = 5
 ART_OPERATION_TIMEOUT_SECONDS = 15
+# After a timed-out TV worker's connections are closed, how long its caller
+# (and the Art lock) waits for the thread to return before abandoning it. An
+# operation therefore holds the lock at most its timeout plus this.
+ABORT_DRAIN_SECONDS = ART_OPERATION_TIMEOUT_SECONDS
 ART_PREVIEW_CACHE_SECONDS = 5
 ART_LIBRARY_SCHEMA_VERSION = 1
 
@@ -103,6 +107,27 @@ class AuthenticationRejectedError(Exception):
 
 class DeviceUnavailableError(ConnectionError):
     """Raised when startup validation cannot reach a usable TV endpoint."""
+
+
+class TvOperationAborted(TimeoutError):
+    """A TV operation was stopped by a connection reset or an unload."""
+
+
+class _ActiveOp:
+    """One in-flight TV worker: its connections and its caller's give-up signal."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.abort = io_abort.IoAbort(name)
+        self.giveup = asyncio.Event()
+        self.started = monotonic()
+
+
+def _discard_worker_result(worker: asyncio.Task) -> None:
+    """Retrieve an abandoned worker's outcome so nothing is logged or reused."""
+    if not worker.cancelled():
+        err = worker.exception()
+        _LOGGER.debug("Abandoned TV worker finished late: %r", err)
 
 
 # Suffixes of third-party timeout types. ``samsungtvws`` raises
@@ -159,7 +184,11 @@ class SamsungFrameClient:
         # authenticated remote channel on newer Frame firmware.
         self._art_port: int | None = None
         # Serialize art channel operations to avoid contention (upload vs set_artmode, etc.)
-        self._art_lock: asyncio.Lock = asyncio.Lock()
+        # A reset (button or unload) can free it from a stuck holder.
+        self._art_lock = io_abort.RecoverableLock()
+        # In-flight TV workers, so a reset or unload can abort their I/O.
+        self._active_ops: set[_ActiveOp] = set()
+        self._closing = False
         # DB path (set on demand by caller)
         self._db_path: str | None = None
         self._local_db_path: str | None = None
@@ -233,6 +262,11 @@ class SamsungFrameClient:
             kwargs["token"] = self._token
         if timeout is not None:
             kwargs["timeout"] = timeout
+        abort = io_abort.current()
+        if abort is not None:
+            # A late worker of an aborted operation opens nothing new.
+            abort.check()
+            return abort.track(SamsungTVWS(self._host, **kwargs))
         return SamsungTVWS(self._host, **kwargs)
 
     def _make_art(self, tv, *, port: int | None = None):
@@ -259,26 +293,142 @@ class SamsungFrameClient:
                     self._host,
                     exc_info=True,
                 )
+        abort = io_abort.current()
+        if abort is not None:
+            abort.check()
+            abort.track(art)
+            # Thumbnails arrive on a separate D2D socket; an abort closes it too.
+            open_d2d = getattr(art, "_open_d2d_socket", None)
+            if callable(open_d2d):
+                def _open_tracked(conn_info, _open=open_d2d):
+                    abort.check()
+                    return abort.track(_open(conn_info))
+
+                art._open_d2d_socket = _open_tracked
         return art
 
     @staticmethod
-    async def _async_run_blocking_contained(fn, timeout: float):
-        """Run sync I/O without letting a timed-out worker escape its caller.
-
-        ``asyncio.to_thread`` cannot stop an in-flight socket call. Shielding
-        and draining the worker keeps the surrounding Art lock or port attempt
-        active until that call has actually returned, so the next operation
-        cannot overlap it.
-        """
-        worker = asyncio.create_task(asyncio.to_thread(fn))
+    async def _wait_worker(worker: asyncio.Task, giveup: asyncio.Event, timeout: float) -> bool:
+        """Wait for ``worker`` up to ``timeout``; False on timeout or give-up."""
+        if worker.done():
+            return True
+        if giveup.is_set():
+            return False
+        stop = asyncio.create_task(giveup.wait())
         try:
-            return await asyncio.wait_for(asyncio.shield(worker), timeout=timeout)
-        except (TimeoutError, asyncio.CancelledError):
+            await asyncio.wait(
+                {worker, stop}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            stop.cancel()
+        return worker.done()
+
+    async def _async_run_blocking_contained(self, fn, timeout: float, *, name: str | None = None):
+        """Run sync TV I/O in a thread; it can never hold its caller forever.
+
+        ``asyncio.to_thread`` cannot stop an in-flight socket call, and socket
+        timeouts bound silence, not total time. On timeout (or cancellation, or
+        a reset) the worker's connections are shut down (``io_abort``), which
+        makes its blocked call return; the worker is then drained for at most
+        ``ABORT_DRAIN_SECONDS`` so the next operation normally does not overlap
+        it. A worker still running after that is abandoned with a warning: the
+        caller raises, its lock is released, and the late result is discarded.
+        """
+        op = _ActiveOp(name or getattr(fn, "__qualname__", "TV operation"))
+        if self._closing:
+            raise TvOperationAborted(f"{op.name}: the TV connection is closed")
+        self._active_ops.add(op)
+        token = io_abort.CURRENT.set(op.abort)
+        try:
+            worker = asyncio.create_task(asyncio.to_thread(fn))
+        finally:
+            io_abort.CURRENT.reset(token)
+        try:
             try:
-                await worker
-            except Exception:  # noqa: BLE001
+                finished = await self._wait_worker(worker, op.giveup, timeout)
+            except asyncio.CancelledError:
+                await self._stop_worker(op, worker, "cancelled")
+                raise
+            if finished:
+                return worker.result()
+            reason = "reset" if op.giveup.is_set() else "timed out"
+            await self._stop_worker(op, worker, reason)
+            if reason == "reset":
+                raise TvOperationAborted(f"{op.name} was aborted by a connection reset")
+            raise TimeoutError(f"{op.name} timed out after {timeout} s")
+        finally:
+            self._active_ops.discard(op)
+
+    async def _stop_worker(self, op: _ActiveOp, worker: asyncio.Task, reason: str) -> None:
+        """Abort the worker's I/O, drain it briefly, then let the caller go."""
+        op.abort.abort()
+        if not worker.done():
+            drain = 0.0 if op.giveup.is_set() else ABORT_DRAIN_SECONDS
+            try:
+                await asyncio.shield(self._wait_worker(worker, op.giveup, drain))
+            except asyncio.CancelledError:
                 pass
-            raise
+        if worker.done():
+            if not worker.cancelled():
+                worker.exception()  # retrieved: a failure after the abort is expected
+            _LOGGER.debug(
+                "TV operation %s on %s %s after %.1f s; its I/O was aborted",
+                op.name,
+                self._host,
+                reason,
+                monotonic() - op.started,
+            )
+            return
+        held_since = self._art_lock.held_since
+        _LOGGER.warning(
+            "TV operation %s on %s %s and did not stop within %.0f s after its "
+            "connections were closed; releasing the Art lock after %.1f s (held "
+            "for %.1f s). Its late result will be discarded",
+            op.name,
+            self._host,
+            reason,
+            ABORT_DRAIN_SECONDS,
+            monotonic() - op.started,
+            monotonic() - held_since if held_since is not None else 0.0,
+        )
+        worker.add_done_callback(_discard_worker_result)
+
+    async def async_reset_connection(self, *, close: bool = False) -> bool:
+        """Abort in-flight TV operations and free the Art lock, without a reload.
+
+        Every running operation's connections are shut down and its caller is
+        released at once. A holder that still has not let go of the Art lock
+        after a short grace period is forced off it. ``close`` (unload) also
+        refuses every later operation. Returns True when anything was aborted.
+        """
+        if close:
+            self._closing = True
+        ops = list(self._active_ops)
+        for op in ops:
+            op.abort.abort()
+            op.giveup.set()
+        self._drop_art_preview_cache()
+        stuck_since = self._art_lock.held_since
+        forced = False
+        if stuck_since is not None:
+            for _ in range(20):
+                if self._art_lock.held_since != stuck_since:
+                    break
+                await asyncio.sleep(0.05)
+            if self._art_lock.held_since == stuck_since and self._art_lock.force_release():
+                forced = True
+                _LOGGER.warning(
+                    "TV connection reset on %s: the Art lock was held for %.1f s; released",
+                    self._host,
+                    monotonic() - stuck_since,
+                )
+        _LOGGER.info(
+            "TV connection reset on %s: %d operation(s) aborted%s",
+            self._host,
+            len(ops),
+            ", lock released" if forced else "",
+        )
+        return bool(ops) or forced
 
     def _capture_token(self, tv) -> None:
         """Capture a token the TV may have (re)issued on this connection and
@@ -405,6 +555,7 @@ class SamsungFrameClient:
                 return await self._async_run_blocking_contained(
                     _call,
                     ART_OPERATION_TIMEOUT_SECONDS,
+                    name=f"art {fn_name}",
                 )
             except Exception as e:  # noqa: BLE001
                 _LOGGER.debug("art %s failed: %r", fn_name, e)
@@ -1607,15 +1758,18 @@ class SamsungFrameClient:
                 await self._async_run_blocking_contained(
                     _fetch,
                     ART_OPERATION_TIMEOUT_SECONDS,
+                    name="art preview",
                 )
             except TimeoutError:
                 _LOGGER.debug("Art Preview: fetch exceeded the operation timeout")
             except Exception as e:
                 _LOGGER.debug("Art Preview: fetch thread error: %r", e)
-            # The cache lifetime starts at completion, including a slow failure.
-            self._art_preview_cache = results
+            # A snapshot: an abandoned worker that finishes late writes only
+            # into its own dict. The cache lifetime starts at completion,
+            # including a slow failure.
+            self._art_preview_cache = dict(results)
             self._art_preview_cache_time = monotonic()
-        return results
+        return self._art_preview_cache
 
     async def async_set_artmode(self, enabled: bool) -> None:
         """Enable or disable Art Mode using samsungtvws."""

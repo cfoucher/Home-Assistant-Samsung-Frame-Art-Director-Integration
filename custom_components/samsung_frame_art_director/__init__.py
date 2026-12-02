@@ -1138,6 +1138,17 @@ async def _do_slideshow_rotation(hass: HomeAssistant, entry: ConfigEntry, client
         runtime.slideshow_retries = 0
 
 
+async def _async_reset_tv(client, *, close: bool) -> None:
+    """Abort the client's in-flight TV operations; never fails an unload."""
+    reset = getattr(client, "async_reset_connection", None)
+    if not callable(reset):
+        return
+    try:
+        await reset(close=close)
+    except Exception:  # noqa: BLE001 - unload must go on
+        _LOGGER.debug("TV connection reset during unload failed", exc_info=True)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
     """Unload a library entry or a frame entry."""
     if roles.entry_kind(entry) == KIND_LIBRARY:
@@ -1154,9 +1165,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     if runtime.retry_unsub:
         runtime.retry_unsub()
         runtime.retry_unsub = None
-
+    # A stuck TV worker must not hang the unload (or a reload): abort every
+    # in-flight operation first (bounded, about 1 s) ...
+    await _async_reset_tv(runtime.client, close=False)
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        # ... and once the entities are gone, refuse new operations too.
+        await _async_reset_tv(runtime.client, close=True)
         try:
             frame = runtime.frame
             if frame is not None:

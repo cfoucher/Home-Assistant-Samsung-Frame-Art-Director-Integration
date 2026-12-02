@@ -1,10 +1,11 @@
-"""Button platform: Next, Previous, Shuffle and Trim TV now."""
+"""Button platform: Next, Previous, Shuffle, Trim TV now and Reset TV connection."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
 from homeassistant.components.button import ButtonEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -25,14 +26,32 @@ async def async_setup_entry(
     entry: SamsungFrameConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the playlist buttons."""
+    """Set up the playlist buttons and the TV connection reset."""
+    entities: list[ButtonEntity] = [FrameResetConnectionButton(entry)]
     frame = entry.runtime_data.frame
-    if frame is None:
-        return
-    async_add_entities(
-        FramePlaylistButton(entry, frame, suffix, name, icon, method)
-        for suffix, name, icon, method in _BUTTONS
-    )
+    if frame is not None:
+        entities.extend(
+            FramePlaylistButton(entry, frame, suffix, name, icon, method)
+            for suffix, name, icon, method in _BUTTONS
+        )
+    async_add_entities(entities)
+
+
+class FrameResetConnectionButton(ButtonEntity):
+    """Abort stuck TV operations and free the Art lock without a reload."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_name = "Reset TV connection"
+    _attr_icon = "mdi:lan-disconnect"
+
+    def __init__(self, entry: SamsungFrameConfigEntry) -> None:
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_reset_tv_connection"
+        self._attr_device_info = frame_device_info(entry)
+
+    async def async_press(self) -> None:
+        await self._entry.runtime_data.client.async_reset_connection()
 
 
 class FramePlaylistButton(ButtonEntity):
