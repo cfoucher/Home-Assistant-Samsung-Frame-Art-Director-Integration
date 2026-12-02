@@ -13,7 +13,9 @@ from contextlib import contextmanager
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from .const import DOMAIN
+from . import frame_store, library_db
+from .cache import CACHE_DIR
+from .const import DEFAULT_LIBRARY_DIR, DOMAIN
 from .database import sqlite_connection
 from .file_access import (
     UnsafeLocalPathError,
@@ -89,6 +91,10 @@ def _canonical_source_identity(hass: HomeAssistant, source: str) -> str:
         return os.path.realpath(os.path.expanduser(source))
 
 
+class ArtworkDecodeError(ValueError):
+    """An image could not be decoded or preprocessed (a local file problem)."""
+
+
 class AuthenticationRejectedError(Exception):
     """Raised when the TV explicitly rejects the persisted identity."""
 
@@ -159,6 +165,20 @@ class SamsungFrameClient:
         self._token_persister = None
         # Image preprocessing preference: "crop" (center-crop) or "fit" (letterbox)
         self._resize_mode = "crop"
+        # Directories whose uploads are library items (see frame_store.upload_name).
+        self._name_dirs: list[str] = [str(CACHE_DIR), DEFAULT_LIBRARY_DIR]
+        self._name_roots: tuple[str, ...] | None = None
+
+    def set_name_dirs(self, dirs: list[str]) -> None:
+        """Set the frame cache and legacy library directories (library-named uploads)."""
+        self._name_dirs = [str(directory) for directory in dirs if directory]
+        self._name_roots = None
+
+    def _roots(self) -> tuple[str, ...]:
+        """Blocking: the resolved name roots, computed once."""
+        if self._name_roots is None:
+            self._name_roots = frame_store.name_roots(self._name_dirs)
+        return self._name_roots
 
     def set_db_path(self, path: str) -> None:
         self._db_path = path
@@ -491,30 +511,9 @@ class SamsungFrameClient:
             return
             
         def _init_db():
-            def _ensure_local_art_schema(conn) -> None:
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS local_art (
-                        file_path TEXT PRIMARY KEY,
-                        tags TEXT,
-                        description TEXT,
-                        processed_at TIMESTAMP,
-                        width INTEGER,
-                        height INTEGER,
-                        file_size INTEGER
-                    )
-                """)
-                local_cols = [
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(local_art)")
-                ]
-                if "is_favorite" not in local_cols:
-                    _LOGGER.info(
-                        "DB Sync: adding 'is_favorite' column to local_art"
-                    )
-                    conn.execute(
-                        "ALTER TABLE local_art "
-                        "ADD COLUMN is_favorite INTEGER DEFAULT 0"
-                    )
+            # One initialiser for the shared tables; the library primary
+            # calls the same function.
+            _ensure_local_art_schema = library_db.ensure_library_schema
 
             try:
                 os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
@@ -632,6 +631,8 @@ class SamsungFrameClient:
                             f"PRAGMA user_version = {ART_LIBRARY_SCHEMA_VERSION}"
                         )
 
+                    # Playlist, favourites, history and art_library.name.
+                    frame_store.ensure_frame_schema(conn, self._roots())
                     conn.commit()
             except Exception as e:
                 _LOGGER.error("DB Init failed: %s", e)
@@ -663,18 +664,23 @@ class SamsungFrameClient:
             try:
                 with self._get_db() as conn:
                     now_ts = datetime.now().isoformat()
+                    # The library name matches uploads to playlist items;
+                    # URLs and other one-offs get a name no item can have.
+                    name = frame_store.upload_name(content_id, source_file, self._roots())
                     # Upsert: if exists, just update last_displayed, on_tv, tags, and source_file
                     conn.execute(
                         """
-                        INSERT INTO art_library (content_id, created_at, last_displayed_at, on_tv, tags, source_file)
-                        VALUES (?, ?, ?, 1, ?, ?)
+                        INSERT INTO art_library (content_id, created_at, last_displayed_at, on_tv, tags, source_file, name)
+                        VALUES (?, ?, ?, 1, ?, ?, ?)
                         ON CONFLICT(content_id) DO UPDATE SET
                             last_displayed_at = excluded.last_displayed_at,
                             on_tv = 1,
+                            deleted_at = NULL,
                             tags = COALESCE(excluded.tags, art_library.tags),
-                            source_file = COALESCE(excluded.source_file, art_library.source_file)
+                            source_file = COALESCE(excluded.source_file, art_library.source_file),
+                            name = COALESCE(excluded.name, art_library.name)
                         """,
-                        (content_id, now_ts, now_ts, tags, source_file),
+                        (content_id, now_ts, now_ts, tags, source_file, name),
                     )
                     conn.commit()
             except Exception as e:
@@ -858,168 +864,18 @@ class SamsungFrameClient:
         
         return await asyncio.to_thread(_fetch)
 
-    async def async_rotate_art(self, tags: list[str] | None = None, negative_tags: list[str] | None = None, match_all: bool = False, matte: str = "none", source: str = "library") -> bool:
-        """Rotate art by selecting from DB (TV or Local), filtering by tags (fuzzy match)."""
-        if not self._db_path:
-            return False
-
-        await self._ensure_db()
-
-        # 1. Gather Candidates from both tables
-        def _get_candidates():
-            candidates = [] 
-            # Format: {'id': str, 'type': 'tv'|'local', 'tags': str, 'path': str|None}
-            
-            try:
-                with self._get_db() as conn:
-                    cursor = conn.cursor()
-                    
-                    # 1a. TV Candidates (Already uploaded)
-                    rows_tv = cursor.execute("SELECT content_id, tags FROM art_library WHERE on_tv = 1").fetchall()
-                    for r_id, r_tags in rows_tv:
-                        candidates.append({'id': r_id, 'type': 'tv', 'tags': r_tags or "", 'path': None})
-                        
-                    # 1b. Local Candidates (On disk, AI tagged)
-                    rows_local = cursor.execute("SELECT file_path, tags FROM local_art").fetchall()
-                    for r_path, r_tags in rows_local:
-                        candidates.append({'id': None, 'type': 'local', 'tags': r_tags or "", 'path': r_path})
-                        
-            except Exception as e:
-                _LOGGER.error("Rotate: failed to fetch candidates: %s", e)
-                return []
-            return candidates
-
-        all_candidates = await asyncio.to_thread(_get_candidates)
-        
-        if not all_candidates:
-            _LOGGER.warning("Rotate: No art found in library (TV or Local).")
-            return False
-
-        # 2. Filter Candidates (Fuzzy Match)
-        filtered = []
-        
-        # Prepare targets
-        targets = [t.strip().lower() for t in tags] if tags else []
-        negatives = [t.strip().lower() for t in negative_tags] if negative_tags else []
-
-        # If no specific filters, start with all
-        if not targets and not negatives:
-            filtered = all_candidates
-        else:
-            for c in all_candidates:
-                c_tags_str = c['tags'].lower()
-                
-                # A. Check Negatives (Must NOT match)
-                excluded = False
-                for neg in negatives:
-                    if neg in c_tags_str:
-                        excluded = True
-                        break
-                if excluded:
-                    continue
-
-                # B. Check Positives (Must match)
-                # If no positive tags provided, we match everything that passed exclusion
-                if not targets:
-                    filtered.append(c)
-                    continue
-
-                # Loose matching: check if target substring exists in the tag string
-                matches = []
-                for target in targets:
-                    if target in c_tags_str:
-                        matches.append(True)
-                    else:
-                        matches.append(False)
-                
-                if match_all:
-                    if all(matches): filtered.append(c)
-                else:
-                    if any(matches): filtered.append(c)
-            
-        # Replaced "filtered" with new list for favorite filtering
-        if source == "favorites":
-            # Filter down to only favorites
-            fav_filtered = []
-            try:
-                with self._get_db() as conn:
-                    cursor = conn.cursor()
-                    # Get all favorite content_ids or paths
-                    rows_fav = cursor.execute("SELECT content_id FROM art_library WHERE is_favorite=1").fetchall()
-                    fav_ids = {r[0] for r in rows_fav}
-                    rows_local_fav = cursor.execute("SELECT file_path FROM local_art WHERE is_favorite=1").fetchall()
-                    fav_paths = {r[0] for r in rows_local_fav}
-                    
-                    for f in filtered:
-                        if f['type'] == 'tv' and f['id'] in fav_ids:
-                            fav_filtered.append(f)
-                        elif f['type'] == 'local' and f['path'] in fav_paths:
-                            fav_filtered.append(f)
-                filtered = fav_filtered
-            except Exception as e:
-                _LOGGER.warning("Rotate(favorites): error filtering: %s", e)
-
-        if not filtered:
-             _LOGGER.info("Rotate: no art matches tags: %s (checked %s items)", tags, len(all_candidates))
-             return False
-
-        # 3. Select Winner (with retry for stale local entries)
-        import random
-        max_attempts = min(10, len(filtered))
-        for _attempt in range(max_attempts):
-            winner = random.choice(filtered)
-            _LOGGER.info("Rotate: selected %s (%s)", winner.get('path') or winner.get('id'), winner['type'])
-
-            # 4. Act (Select or Upload+Select)
-            try:
-                if winner['type'] == 'tv':
-                    async with self._art_lock:
-                        await self._async_select_image_id(winner['id'], matte=matte)
-                    return True
-                
-                elif winner['type'] == 'local':
-                    media_id = await asyncio.to_thread(
-                        media_identifier,
-                        winner["path"],
-                    )
-                    artwork = await self.async_read_local_art(
-                        media_id
-                    )
-                    if not artwork:
-                        _LOGGER.warning(
-                            "Rotate: local item is stale or outside the trusted roots"
-                        )
-                        filtered.remove(winner)
-                        if not filtered:
-                            _LOGGER.warning("Rotate: No valid candidates left after removing stale entries")
-                            return False
-                        continue
-
-                    await self.async_upload_image(
-                        artwork["data"],
-                        matte=matte,
-                        source_file=artwork["path"],
-                    )
-                    
-                    # Note: async_upload_image does not return ID easily in all paths, 
-                    # but it DOES select the image after upload.
-                    # So we are done!
-                    return True
-                    
-            except Exception as e:
-                _LOGGER.error("Rotate: Action failed: %s", e)
-                return False
-        
-        _LOGGER.warning("Rotate: Could not find a valid image after %d attempts", max_attempts)
-        return False
-        
     async def _async_select_image_id(
         self,
         content_ids: str | list[str],
         matte: str = "none",
         require_available: bool = False,
+        select: bool = True,
     ) -> str | None:
-        """Select the first matching image ID (best effort)."""
+        """Select the first matching image ID (best effort).
+
+        With ``select=False`` (only with ``require_available``) the first ID
+        still on the TV is returned without being shown.
+        """
         candidate_ids = (
             [content_ids] if isinstance(content_ids, str) else content_ids
         )
@@ -1049,6 +905,8 @@ class SamsungFrameClient:
                     )
                     if selected_content_id is None:
                         return None
+                    if not select:
+                        return selected_content_id
                 else:
                     selected_content_id = candidate_ids[0] if candidate_ids else None
                     if selected_content_id is None:
@@ -1098,71 +956,145 @@ class SamsungFrameClient:
                 pass
             raise
         if selected_content_id:
-            self._fire_art_changed(selected_content_id)
+            if select:
+                self._fire_art_changed(selected_content_id)
             return str(selected_content_id)
         return None
 
-    async def async_rotate_from_folder(self, source_dir: str, matte: str = "none") -> bool:
-        """Rotate art by picking a random file from a folder and uploading it."""
-        if not source_dir:
+    async def async_select_content(self, content_id: str, matte: str = "none") -> bool:
+        """Show an image that is already on the TV; False when it is not there.
+
+        Raises ``OSError`` (timeouts, refused connections) when the TV cannot
+        be reached, so callers can stop instead of trying further items.
+        """
+        try:
+            async with self._art_lock:
+                selected = await self._async_select_image_id(
+                    [content_id], matte=matte, require_available=True
+                )
+        except OSError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Select %s failed on %s: %r", content_id, self._host, err)
             return False
-
-        def _pick_and_read():
-            import random
-
-            requested = os.path.expanduser(source_dir)
-            if not os.path.isabs(requested):
-                requested = os.path.join("/media/frame/library", requested)
-            try:
-                path = ensure_allowed_local_path(self.hass, requested)
-            except UnsafeLocalPathError:
-                _LOGGER.error("Rotate(folder): source is outside the trusted roots")
-                return None, None
-
-            if not path.is_dir():
-                _LOGGER.warning("Rotate(folder): path %s does not exist", path)
-                return None, None
-
-            exts = {".jpg", ".jpeg", ".png", ".webp"}
-            files = []
-            try:
-                with os.scandir(str(path)) as it:
-                    for entry in it:
-                        if not entry.is_file() or os.path.splitext(entry.name)[1].lower() not in exts:
-                            continue
-                        try:
-                            files.append(ensure_allowed_local_path(self.hass, entry.path))
-                        except UnsafeLocalPathError:
-                            _LOGGER.warning("Rotate(folder): skipping out-of-root file")
-            except Exception as e:
-                _LOGGER.warning("Rotate(folder): error scanning %s: %s", path, e)
-                return None, None
-
-            if not files:
-                 _LOGGER.warning("Rotate(folder): no images in %s", path)
-                 return None, None
-            
-            file_path = random.choice(files)
-            try:
-                with file_path.open("rb") as file_handle:
-                    return str(file_path), file_handle.read()
-            except Exception as e:
-                _LOGGER.warning("Rotate(folder): read error %s: %s", file_path, e)
-                return None, None
-
-        file_path, image_bytes = await asyncio.to_thread(_pick_and_read)
-        if not file_path or not image_bytes:
+        if not selected:
             return False
+        await self.async_track_art(selected)
+        return True
+
+    def _read_tv_contents(self) -> tuple[str | None, list[str] | None]:
+        """Blocking: (current content ID, available IDs); None where unreadable."""
+        tv = self._make_tv(timeout=ART_OPERATION_TIMEOUT_SECONDS)
+        art = None
+        current_id = None
+        available: list[str] | None = None
+        try:
+            art = self._make_art(tv)
+            try:
+                current = art.get_current()
+                if isinstance(current, dict):
+                    current_id = current.get("content_id") or current.get("contentId")
+            except Exception:  # noqa: BLE001
+                current_id = None
+            try:
+                ids = []
+                for item in art.available() or []:
+                    if isinstance(item, dict):
+                        cid = item.get("id") or item.get("content_id") or item.get("contentId")
+                    else:
+                        cid = item
+                    if cid:
+                        ids.append(str(cid))
+                available = list(dict.fromkeys(ids))
+            except Exception:  # noqa: BLE001
+                available = None
+        finally:
+            self._close_art_connection(tv, art)
+        return (str(current_id) if current_id else None), available
+
+    def _mark_off_tv(self, deleted: list[str], available: list[str] | None) -> None:
+        """Blocking: clear ``on_tv`` for deleted IDs and for IDs gone from the TV."""
+        from datetime import datetime
 
         try:
-            _LOGGER.debug("Rotate(folder): uploading %s", file_path)
-            await self.async_upload_image(image_bytes, matte=matte, source_file=file_path)
-            return True
-        except Exception as e:
-            _LOGGER.error("Rotate(folder): failed to set art from %s: %s", file_path, e)
-            return False
+            with self._get_db() as conn:
+                now_iso = datetime.now().isoformat()
+                conn.executemany(
+                    "UPDATE art_library SET on_tv=0, deleted_at=? WHERE content_id=?",
+                    [(now_iso, cid) for cid in deleted],
+                )
+                # An empty list is more likely a failed read than an empty TV.
+                if available:
+                    placeholders = ",".join("?" * len(available))
+                    conn.execute(
+                        "UPDATE art_library SET on_tv=0 WHERE on_tv=1 "
+                        f"AND content_id NOT IN ({placeholders})",
+                        available,
+                    )
+                conn.commit()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("TV contents: DB update failed: %r", err)
 
+    async def async_reconcile_on_tv(self) -> None:
+        """Clear ``on_tv`` for tracked uploads that are no longer on the TV."""
+        if not self._db_path:
+            return
+        async with self._art_lock:
+            _current, available = await self._async_run_blocking_contained(
+                self._read_tv_contents, ART_OPERATION_TIMEOUT_SECONDS
+            )
+        if available:
+            await asyncio.to_thread(self._mark_off_tv, [], available)
 
+    async def async_delete_content(self, content_ids: list[str]) -> list[str]:
+        """Delete uploads from the TV in one call; never the image shown now.
+
+        When the current image cannot be read nothing is deleted. Returns the
+        deleted IDs and updates their ``art_library`` rows.
+        """
+        if not content_ids:
+            return []
+
+        def _delete() -> tuple[list[str], list[str] | None]:
+            current_id, available = self._read_tv_contents()
+            if not current_id:
+                _LOGGER.warning(
+                    "Trim: current artwork unknown on %s; nothing deleted", self._host
+                )
+                return [], available
+            ids = [cid for cid in dict.fromkeys(content_ids) if cid != current_id]
+            if available is not None:
+                ids = [cid for cid in ids if cid in available]
+            if not ids:
+                return [], available
+            tv = self._make_tv(timeout=ART_OPERATION_TIMEOUT_SECONDS)
+            art = None
+            deleted: list[str] = []
+            try:
+                art = self._make_art(tv)
+                try:
+                    art.delete_list(ids)
+                    deleted = list(ids)
+                except Exception:  # noqa: BLE001
+                    for cid in ids:
+                        try:
+                            art.delete(cid)
+                            deleted.append(cid)
+                        except Exception as err:  # noqa: BLE001
+                            _LOGGER.debug("Trim: delete %s failed: %r", cid, err)
+            finally:
+                self._close_art_connection(tv, art)
+            if available is not None:
+                available = [cid for cid in available if cid not in deleted]
+            return deleted, available
+
+        async with self._art_lock:
+            deleted, available = await self._async_run_blocking_contained(
+                _delete, 2 * ART_OPERATION_TIMEOUT_SECONDS
+            )
+        if self._db_path:
+            await asyncio.to_thread(self._mark_off_tv, deleted, available)
+        return deleted
 
     @property
     def is_connected(self) -> bool:
@@ -1802,8 +1734,13 @@ class SamsungFrameClient:
         matte: str = "none",
         source_file: str | None = None,
         tags: str | None = None,
+        select: bool = True,
     ) -> str | None:
-        """Upload an image, select it, and return the TV content ID."""
+        """Upload an image, select it, and return the TV content ID.
+
+        With ``select=False`` (prefetch) the image is uploaded or reused but
+        the TV keeps showing what it shows now.
+        """
         if source_file:
             source_file = await asyncio.to_thread(
                 _canonical_source_identity,
@@ -1849,6 +1786,7 @@ class SamsungFrameClient:
                 existing_content_ids,
                 matte=matte,
                 require_available=True,
+                select=select,
             )
             if selected_content_id:
                 await self.async_track_art(
@@ -1877,7 +1815,12 @@ class SamsungFrameClient:
             if existing_content_id:
                 return existing_content_id
 
-        processed = await self.async_preprocess_image(image_bytes)
+        try:
+            processed = await self.async_preprocess_image(image_bytes)
+        except Exception as err:  # noqa: BLE001 - local decode, never the TV
+            # Pillow's UnidentifiedImageError is an OSError; callers must not
+            # mistake a bad file for a TV that stopped answering.
+            raise ArtworkDecodeError(f"cannot decode image: {err}") from err
         _LOGGER.debug("Upload: processed image size=%s bytes for host=%s", len(processed), self._host)
 
         # Optional preflight removed to reduce chatter; rely on upload errors for feedback
@@ -1974,6 +1917,13 @@ class SamsungFrameClient:
                         120,
                     )
                     _LOGGER.info("Upload success on host=%s (attempt %s, content_id=%s)", self._host, attempt, res)
+                    if res and not select:
+                        await self.async_track_art(
+                            res,
+                            tags=tags,
+                            source_file=source_file,
+                        )
+                        return str(res)
                     if res:
                         await self.async_track_art(
                             res,
@@ -2100,310 +2050,6 @@ class SamsungFrameClient:
         )
         _LOGGER.info("Diagnostics(Art): %s", data)
         return data
-
-    async def async_cleanup_storage(self, max_items=50, only_integration_managed=True, max_age_days=None, preserve_current=True, dry_run=False):
-        """Perform storage cleanup."""
-        # Read TV state and available list
-        try:
-            from samsungtvws import SamsungTVWS  # type: ignore
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Cleanup: samsungtvws unavailable: %s", err)
-            return {"error": str(err)}
-
-        def _fetch_tv_state():
-            tv = self._make_tv(timeout=ART_OPERATION_TIMEOUT_SECONDS)
-            art = None
-            current_id = None
-            available: list = []
-            try:
-                art = self._make_art(tv)
-                cur = art.get_current()
-                if isinstance(cur, dict):
-                    current_id = cur.get("content_id") or cur.get("contentId")
-            except Exception:
-                current_id = None
-            try:
-                if art is not None:
-                    available = art.available() or []
-            except Exception:
-                available = []
-            finally:
-                self._close_art_connection(tv, art)
-            normalized_ids: list[str] = []
-            for item in available:
-                if isinstance(item, dict):
-                    cid = item.get("id") or item.get("content_id") or item.get("contentId")
-                else:
-                    cid = str(item)
-                if cid:
-                    normalized_ids.append(str(cid))
-            # Deduplicate to prevent double-counting or errors
-            return current_id, list(dict.fromkeys(normalized_ids))
-
-        async with self._art_lock:
-            current_id, on_tv_ids = await self._async_run_blocking_contained(
-                _fetch_tv_state,
-                ART_OPERATION_TIMEOUT_SECONDS,
-            )
-
-        if preserve_current and not current_id:
-            return {
-                "current": None,
-                "on_tv": len(on_tv_ids),
-                "candidates": 0,
-                "to_delete": [],
-                "deleted": [],
-                "skipped_current": [],
-                "skipped_favorites": [],
-                "errors": [
-                    "Current artwork could not be determined; deletion aborted"
-                ],
-                "dry_run": bool(dry_run),
-            }
-
-        # Destructive cleanup is always provenance-gated. DB sync also records
-        # manually uploaded TV art, so mere DB presence is not proof that this
-        # integration owns an item. Only a non-empty source_file marks an image
-        # uploaded by this integration. If provenance cannot be read, fail
-        # closed and delete nothing.
-        candidates: list[str] = list(on_tv_ids)
-        skipped_favorites: list[str] = []
-        db_rows: dict[str, dict] = {}
-
-        if not only_integration_managed:
-            _LOGGER.debug(
-                "Cleanup: ignoring only_integration_managed=False; "
-                "manual TV art is never deletion-eligible"
-            )
-
-        if self._db_path:
-            def _db_fetch(ids: list[str]) -> dict[str, dict]:
-                if not ids:
-                    return {}
-                placeholders = ",".join(["?"] * len(ids))
-                q = (
-                    "SELECT content_id, is_favorite, created_at, "
-                    "last_displayed_at, on_tv, source_file FROM art_library "
-                    f"WHERE content_id IN ({placeholders}) "
-                    "AND source_file IS NOT NULL AND TRIM(source_file) != ''"
-                )
-                out: dict[str, dict] = {}
-                try:
-                    with self._get_db() as conn:
-                        cur = conn.cursor()
-                        for row in cur.execute(q, ids):
-                            out[str(row[0])] = {
-                                "is_favorite": bool(row[1]),
-                                "created_at": row[2],
-                                "last_displayed_at": row[3],
-                                "on_tv": bool(row[4]),
-                                "source_file": row[5],
-                            }
-                except Exception as e:  # noqa: BLE001
-                    _LOGGER.debug("Cleanup: DB fetch failed: %r", e)
-                return out
-            db_rows = await asyncio.to_thread(_db_fetch, candidates)
-
-        candidates = [cid for cid in candidates if cid in db_rows]
-
-        # Filter favorites and optionally current
-        if db_rows:
-            for cid, meta in db_rows.items():
-                if meta.get("is_favorite"):
-                    skipped_favorites.append(cid)
-        to_consider = [cid for cid in candidates if cid not in skipped_favorites]
-        if preserve_current and current_id:
-            to_consider = [cid for cid in to_consider if cid != current_id]
-
-        # Apply age filter if available and DB has timestamps
-        if max_age_days is not None and db_rows:
-            import datetime as dt
-            def _older_than_days(cid: str) -> bool:
-                created = db_rows.get(cid, {}).get("created_at")
-                if not created:
-                    return False
-                try:
-                    # Expect ISO8601 string
-                    created_dt = dt.datetime.fromisoformat(str(created))
-                    return (dt.datetime.now(created_dt.tzinfo) - created_dt).days >= int(max_age_days)
-                except Exception:
-                    return False
-            aged = [cid for cid in to_consider if _older_than_days(cid)]
-        else:
-            aged = list(to_consider)
-
-        # Apply max_items: keep the most recently displayed/created
-        ordered = list(aged)
-        if max_items is not None and db_rows:
-            def _sort_key(cid: str):
-                meta = db_rows.get(cid, {})
-                return meta.get("last_displayed_at") or meta.get("created_at") or ""
-            ordered = sorted(aged, key=_sort_key)  # oldest first
-            # Determine how many to delete to reach the limit
-            excess = max(0, len(to_consider) - int(max_items))
-            if excess > 0:
-                ordered = ordered[:excess]
-            else:
-                ordered = []
-
-        to_delete = ordered
-        # Dedupe while preserving order
-        seen = set()
-        deduped: list[str] = []
-        for cid in to_delete:
-            if cid in seen:
-                continue
-            seen.add(cid)
-            deduped.append(cid)
-        to_delete = deduped
-        summary = {
-            "current": current_id,
-            "on_tv": len(on_tv_ids),
-            "candidates": len(candidates),
-            "to_delete": to_delete,
-            "deleted": [],
-            "skipped_current": [current_id] if preserve_current and current_id else [],
-            "skipped_favorites": skipped_favorites,
-            "errors": [],
-            "dry_run": bool(dry_run),
-        }
-
-        if not to_delete:
-            _LOGGER.info("Cleanup(dry_run=%s): would delete %s ids on %s (sample=%s)", dry_run, len(to_delete), self._host, to_delete[:10])
-            return summary
-
-        # Execute deletion in batches under art lock
-        async with self._art_lock:
-            if preserve_current:
-                def _read_current_id() -> str | None:
-                    tv = self._make_tv(
-                        timeout=ART_OPERATION_TIMEOUT_SECONDS
-                    )
-                    art = None
-                    try:
-                        art = self._make_art(tv)
-                        current = art.get_current()
-                        if isinstance(current, dict):
-                            return current.get("content_id") or current.get(
-                                "contentId"
-                            )
-                        return None
-                    finally:
-                        self._close_art_connection(tv, art)
-
-                try:
-                    latest_current = await self._async_run_blocking_contained(
-                        _read_current_id,
-                        ART_OPERATION_TIMEOUT_SECONDS,
-                    )
-                except Exception:  # noqa: BLE001
-                    summary["errors"].append(
-                        "Current artwork could not be revalidated; deletion aborted"
-                    )
-                    summary["to_delete"] = []
-                    return summary
-                if not latest_current:
-                    summary["errors"].append(
-                        "Current artwork could not be revalidated; deletion aborted"
-                    )
-                    summary["to_delete"] = []
-                    return summary
-                summary["current"] = latest_current
-                if latest_current in to_delete:
-                    to_delete = [
-                        content_id
-                        for content_id in to_delete
-                        if content_id != latest_current
-                    ]
-                    summary["to_delete"] = to_delete
-                    if latest_current not in summary["skipped_current"]:
-                        summary["skipped_current"].append(latest_current)
-                if not to_delete:
-                    return summary
-
-            if dry_run:
-                _LOGGER.info(
-                    "Cleanup(dry_run=True): would delete %s ids on %s (sample=%s)",
-                    len(to_delete),
-                    self._host,
-                    to_delete[:10],
-                )
-                return summary
-
-            try:
-                from samsungtvws import SamsungTVWS  # type: ignore  # noqa: F401
-            except Exception as err:  # noqa: BLE001
-                summary["errors"].append(str(err))
-                return summary
-
-            def _delete(ids: list[str]) -> tuple[list[str], list[str]]:
-                deleted: list[str] = []
-                errors: list[str] = []
-                if not ids:
-                    return deleted, errors
-                tv = self._make_tv(timeout=ART_OPERATION_TIMEOUT_SECONDS)
-                art = None
-                try:
-                    art = self._make_art(tv)
-                    batch = list(ids)
-                    # Prefer delete_list if present
-                    try:
-                        art.delete_list(batch)
-                        deleted = batch
-                    except Exception:
-                        # Fallback: delete one by one
-                        for cid in batch:
-                            try:
-                                art.delete(cid)
-                                deleted.append(cid)
-                            except Exception as e:  # noqa: BLE001
-                                errors.append(f"{cid}: {e!r}")
-                finally:
-                    self._close_art_connection(tv, art)
-                return deleted, errors
-
-            deleted, errs = await self._async_run_blocking_contained(
-                lambda: _delete(to_delete),
-                ART_OPERATION_TIMEOUT_SECONDS,
-            )
-            summary["deleted"] = deleted
-            summary["errors"] = errs
-
-        # 5. Update DB flags if we have a DB
-        if self._db_path:
-            def _sync_db_with_tv(deleted_ids: list[str], current_ids: list[str]) -> None:
-                try:
-                    with self._get_db() as conn:
-                        cur = conn.cursor()
-                        now_iso = __import__("datetime").datetime.now().isoformat()
-                        
-                        # Mark specifically deleted items
-                        for cid in deleted_ids:
-                            cur.execute(
-                                "UPDATE art_library SET on_tv=0, deleted_at=? WHERE content_id=?",
-                                (now_iso, cid),
-                            )
-                        
-                        # Prune ANY item in our DB that is no longer on the TV hardware
-                        # and wasn't just marked as deleted.
-                        if current_ids:
-                            placeholders = ",".join(["?"] * len(current_ids))
-                            cur.execute(
-                                f"UPDATE art_library SET on_tv=0 WHERE on_tv=1 AND content_id NOT IN ({placeholders})",
-                                current_ids
-                            )
-                        
-                        conn.commit()
-                except Exception as e:  # noqa: BLE001
-                    _LOGGER.debug("Cleanup: DB sync failed: %r", e)
-            
-            await asyncio.to_thread(_sync_db_with_tv, summary["deleted"], list(on_tv_ids))
-
-        _LOGGER.info(
-            "Cleanup(done): deleted=%s skipped_current=%s skipped_favorites=%s errors=%s on %s",
-            len(summary["deleted"]), len(summary["skipped_current"]), len(summary["skipped_favorites"]), len(summary["errors"]), self._host,
-        )
-        return summary
 
     async def async_add_local_art(self, file_path, tags, description, width, height, file_size):
         """Add -local only- art to the database."""

@@ -1,0 +1,1574 @@
+// Frame Curator dashboard card.
+//
+// Each card is pinned to one frame (`frame: media_player.<frame>`; optional
+// when exactly one frame is loaded). It reads the integration's index over
+// the websocket (`samsung_frame_art_director/index`), sets the rotation rule
+// with the `set_rule` action (its response carries the error or the count),
+// and calls the integration's services for favourites and Show now.
+//
+// The frame's own entities are found through the entity registry: the
+// display registry (`hass.entities`) lists this integration's entities, and
+// one `config/entity_registry/get_entries` call returns their unique IDs
+// (`<entry_id>_<suffix>`), which pin each entity to the frame's config entry.
+// Neither `hass.entities` nor `config/entity_registry/list_for_display`
+// carries unique IDs. If that lookup fails, entities on the media player's
+// device are matched by their default entity-ID endings.
+
+const DOMAIN = "samsung_frame_art_director";
+
+// Unique-ID suffixes (after "<entry_id>_") of the frame entities the card uses.
+const FRAME_ENTITY_SUFFIXES = [
+  "rotation_rule",
+  "next",
+  "previous",
+  "shuffle",
+  "trim_tv",
+  "tv_window",
+  "ha_window",
+  "playlist",
+  "slideshow_enabled",
+  "interval_preset",
+  "slideshow_interval",
+  "matte_style",
+  "matte_color",
+  "art_brightness",
+];
+const LIBRARY_SYNC_SUFFIX = "_library_sync";
+
+// Keys of the helper-based card (v40 and earlier); ignored without a warning.
+const LEGACY_CONFIG_KEYS = [
+  "rule_entity",
+  "include_entity",
+  "exclude_entity",
+  "filter_entity",
+  "marker",
+  "tv_entity",
+  "index_url",
+  "index_service",
+  "view_button",
+  "library_entity",
+];
+
+const EMPTY_STATES = ["", "unknown", "unavailable", "none"];
+// A failed load (config error or index error) retries on later hass updates
+// after these delays; the last one repeats.
+const RETRY_DELAYS = [2000, 5000, 15000, 30000, 60000];
+// ⚙ panel controls: unique-ID suffix, label and kind, in display order.
+const SETTINGS = [
+  ["slideshow_enabled", "Slideshow", "switch"],
+  ["interval_preset", "Interval", "select"],
+  ["slideshow_interval", "Interval (minutes)", "number"],
+  ["matte_style", "Matte style", "select"],
+  ["matte_color", "Matte colour", "select"],
+  ["art_brightness", "Brightness", "number"],
+  ["tv_window", "TV window", "number"],
+  ["ha_window", "HA window", "number"],
+];
+const FAV_WORDS = ["favorites", "favourites", "favorite", "favourite", "faves"];
+
+class FrameArtBrowser extends HTMLElement {
+  static ALL_VIEW = "all";
+  static FAV_VIEW = "fav";
+  // Not a possible tag name (tags never contain a NUL).
+  static ROTATION_VIEW = "\u0000rotation";
+
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = {};
+    this._hass = null;
+    this._index = null;
+    this._error = null;
+    this._configError = null;
+    this._frames = null;      // the integration's frame list, once fetched
+    this._frame = null;       // { entry_id, title, media_player } this card is pinned to
+    this._entities = {};      // unique-ID suffix -> entity_id, plus library_sync
+    this._entitiesFor = null; // entry_id the entities were resolved for
+    this._view = null;        // null | "all" | "fav" | ROTATION_VIEW | tag name
+    this._builder = false;
+    this._groups = [{ inc: new Set(), exc: new Set(), fav: false, favExc: false }];
+    this._group = 0;
+    this._retryStep = 0;
+    this._retryAt = 0;
+    this._builderLoaded = false;
+    this._lightbox = null;
+    this._scroll = { view: 0, builder: 0, light: 0 };
+    this._scrollView = null;
+    this._visible = 60;
+    this._loadedAt = 0;
+    this._applying = false;
+    this._applyError = "";
+    this._applyOk = "";
+    this._detached = false;
+    this._refreshTimer = null;
+    this._refreshDelay = 1500;
+    this._status = "";
+    this._loading = false;
+    this._loadAgain = false;
+    this._loadPromise = null;
+    this._lastRule = null;
+    this._lastWrittenRule = null;
+    this._watched = {};       // watched entity key -> last state signature
+    this._settingsSig = null; // ⚙ panel state signature at the last render
+    this._settingsStale = false; // a re-render waits for the edited control
+    this._drag = null;        // { name } while a playlist tile is dragged
+  }
+
+  static getStubConfig() {
+    return { type: "custom:frame-art-browser" };
+  }
+
+  setConfig(config) {
+    const clean = { ...(config || {}) };
+    for (const key of LEGACY_CONFIG_KEYS) delete clean[key];
+    const next = { title: "Frame Curator", page_size: 60, ...clean };
+    if (next.frame !== this._config.frame) this._resetFrame();
+    this._config = next;
+    this._configError = null;
+    this._retryStep = 0;
+    this._retryAt = 0;
+    this._load();
+  }
+
+  _resetFrame() {
+    clearTimeout(this._refreshTimer);
+    this._frames = null;
+    this._frame = null;
+    this._entities = {};
+    this._entitiesFor = null;
+    this._index = null;
+    this._view = null;
+    this._lightbox = null;
+    this._builder = false;
+    this._builderLoaded = false;
+    this._lastRule = null;
+    this._lastWrittenRule = null;
+    this._watched = {};
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    if (first) this._load();
+    this._followRule(hass);
+    this._watchFreshness(hass);
+    this._followSettings();
+    // After an HA restart the frame may load after the card: keep retrying,
+    // backing off (RETRY_DELAYS) between attempts.
+    if (!first && !this._loading && (this._error || this._configError)
+        && Date.now() >= this._retryAt) {
+      this._load();
+    }
+  }
+
+  connectedCallback() {
+    this._detached = false;
+    if (!this._index && !this._loading) this._load();
+    if (!this._visBound) {
+      this._visBound = true;
+      this._onVisible = () => {
+        if (document.visibilityState === "visible"
+            && Date.now() - this._loadedAt > 60000 && !this._loading) {
+          this._load();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVisible);
+    }
+  }
+
+  disconnectedCallback() {
+    this._detached = true;
+    clearTimeout(this._refreshTimer);
+    if (this._visBound && this._onVisible) {
+      document.removeEventListener("visibilitychange", this._onVisible);
+      this._visBound = false;
+    }
+  }
+
+  // An outside edit of the rule entity reloads the builder's selection and
+  // the index; the first sighting and the card's own write do not.
+  _followRule(hass) {
+    const id = this._entities.rotation_rule;
+    const rule = id && hass ? hass.states[id] : null;
+    if (!rule || rule.state === this._lastRule) return;
+    const firstRule = this._lastRule === null;
+    this._lastRule = rule.state;
+    if (rule.state === this._lastWrittenRule) return;
+    this._builderLoaded = false;
+    if (!firstRule && !EMPTY_STATES.includes(rule.state)) this._scheduleRefresh();
+    if (this._builder || this._lightbox) {
+      this._ensureSelection();
+      this._render();
+    }
+  }
+
+  // The playlist sensor moves on every tick, rule or order change; the
+  // library sync sensor after every sync. Either refreshes the index.
+  _watchFreshness(hass) {
+    if (!hass) return;
+    const signatures = {
+      playlist: (s) => {
+        const a = s.attributes || {};
+        // The counts move the playlist view's "on TV" and "cached" badges.
+        return [s.state, a.cursor, a.current, a.rule, a.on_tv_count, a.cached_count].join("|");
+      },
+      library_sync: (s) => {
+        const a = s.attributes || {};
+        return [s.state, a.last_run, a.items].join("|");
+      },
+    };
+    let changed = false;
+    for (const [key, signature] of Object.entries(signatures)) {
+      const id = this._entities[key];
+      const state = id ? hass.states[id] : null;
+      if (!state) continue;
+      const value = signature(state);
+      if (this._watched[key] === undefined) {
+        this._watched[key] = value;
+      } else if (this._watched[key] !== value) {
+        this._watched[key] = value;
+        changed = true;
+      }
+    }
+    if (changed) this._scheduleRefresh();
+  }
+
+  _scheduleRefresh() {
+    clearTimeout(this._refreshTimer);
+    this._refreshTimer = setTimeout(() => {
+      this._refreshTimer = null;
+      if (!this._detached) this._load();
+    }, this._refreshDelay);
+  }
+
+  _flasher(message, ms = 2500) {
+    this._status = message;
+    this._render();
+    clearTimeout(this._statusTimer);
+    this._statusTimer = setTimeout(() => { this._status = ""; this._render(); }, ms);
+  }
+
+  _cur() {
+    if (!this._groups.length) {
+      this._groups = [{ inc: new Set(), exc: new Set(), fav: false, favExc: false }];
+      this._group = 0;
+    }
+    if (this._group >= this._groups.length) this._group = this._groups.length - 1;
+    return this._groups[this._group];
+  }
+
+  _withTimeout(promise, ms, message) {
+    let timer = null;
+    const timeout = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(message || "timeout")), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  _errorText(err) {
+    if (err && typeof err === "object" && err.message) return String(err.message);
+    return String(err);
+  }
+
+  _frameEntity() {
+    return (this._frame && this._frame.media_player) || this._config.frame;
+  }
+
+  _cacheKey() {
+    return `frameart.index.v2:${this._frame ? this._frame.entry_id : ""}`;
+  }
+
+  _readCache() {
+    if (!this._frame) return null;
+    try {
+      const raw = localStorage.getItem(this._cacheKey());
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || !Array.isArray(data.items) || !data.items.length) return null;
+      if (!data.frame || data.frame.entry_id !== this._frame.entry_id) return null;
+      return this._prepare(data);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  _writeCache(data) {
+    try {
+      localStorage.setItem(this._cacheKey(), JSON.stringify(data));
+    } catch (err) {
+      /* storage full or disabled */
+    }
+  }
+
+  _load() {
+    if (!this._hass) {
+      this._render();
+      return Promise.resolve();
+    }
+    if (this._loading) {
+      this._loadAgain = true;
+      return this._loadPromise;
+    }
+    this._loadPromise = this._loadLoop();
+    return this._loadPromise;
+  }
+
+  async _loadLoop() {
+    this._loading = true;
+    try {
+      do {
+        this._loadAgain = false;
+        await this._loadOnce();
+      } while (this._loadAgain && !this._detached);
+    } finally {
+      this._loading = false;
+      if (this._error || this._configError) {
+        const step = Math.min(this._retryStep, RETRY_DELAYS.length - 1);
+        this._retryAt = Date.now() + RETRY_DELAYS[step];
+        this._retryStep += 1;
+      } else {
+        this._retryStep = 0;
+        this._retryAt = 0;
+      }
+      this._render();
+    }
+  }
+
+  async _loadOnce() {
+    this._error = null;
+    this._render();
+    try {
+      const frame = await this._resolveFrame();
+      if (!frame) return;
+      if (!this._index) {
+        const cached = this._readCache();
+        if (cached) {
+          this._index = cached;
+          this._render();
+        }
+      }
+      await this._resolveEntities();
+      const data = await this._fetchIndex();
+      // A config change re-pinned the card meanwhile; the next pass loads it.
+      if (this._frame !== frame) return;
+      this._setIndex(data);
+    } catch (err) {
+      this._error = this._errorText(err);
+      // The pinned frame's entry is gone (removed, or re-added under a new
+      // entry): resolve the frame and its entities again on the next load.
+      if (err && err.code === "not_found") {
+        this._frame = null;
+        this._frames = null;
+        this._entitiesFor = null;
+        this._entities = {};
+      }
+    }
+  }
+
+  async _resolveFrame() {
+    if (this._frame) return this._frame;
+    this._configError = null;
+    if (!this._frames) {
+      this._frames = await this._withTimeout(
+        this._hass.callWS({ type: `${DOMAIN}/frames` }), 15000, "frame list timeout");
+    }
+    const frames = Array.isArray(this._frames) ? this._frames : [];
+    const names = frames.map((f) => f.media_player || f.title || f.entry_id).join(", ");
+    const wanted = this._config.frame;
+    let frame = null;
+    if (wanted) {
+      frame = frames.find((f) => f.media_player === wanted) || null;
+      if (!frame) {
+        this._configError = frames.length
+          ? `Frame "${wanted}" is not loaded. Set "frame:" to one of: ${names}`
+          : `Frame "${wanted}" is not loaded, and no Frame Curator frame is.`;
+      }
+    } else if (frames.length === 1) {
+      frame = frames[0];
+    } else if (frames.length > 1) {
+      this._configError = `Set "frame:" to one of: ${names}`;
+    } else {
+      this._configError = "No Frame Curator frame is loaded.";
+    }
+    if (!frame) {
+      this._frames = null;
+      return null;
+    }
+    this._frame = frame;
+    return frame;
+  }
+
+  async _resolveEntities() {
+    const entryId = this._frame.entry_id;
+    if (this._entitiesFor === entryId) return;
+    const hass = this._hass;
+    let display;
+    if (hass.entities && Object.keys(hass.entities).length) {
+      display = Object.entries(hass.entities).map(([id, e]) => ({
+        id, platform: e.platform, device: e.device_id,
+      }));
+    } else {
+      try {
+        const result = await hass.callWS({ type: "config/entity_registry/list_for_display" });
+        display = ((result && result.entities) || []).map((e) => ({
+          id: e.ei, platform: e.pl, device: e.di,
+        }));
+      } catch (err) {
+        display = [];
+      }
+    }
+    const ours = display.filter((e) => e.platform === DOMAIN);
+    const found = {};
+    if (ours.length) {
+      try {
+        const entries = await hass.callWS({
+          type: "config/entity_registry/get_entries",
+          entity_ids: ours.map((e) => e.id),
+        });
+        const prefix = `${entryId}_`;
+        for (const [id, entry] of Object.entries(entries || {})) {
+          const uid = entry && entry.unique_id;
+          if (typeof uid !== "string") continue;
+          if (uid.endsWith(LIBRARY_SYNC_SUFFIX)) {
+            if (!found.library_sync) found.library_sync = id;
+          } else if (uid.startsWith(prefix)) {
+            const suffix = uid.slice(prefix.length);
+            if (FRAME_ENTITY_SUFFIXES.includes(suffix)) found[suffix] = id;
+          }
+        }
+      } catch (err) {
+        // No unique IDs: the media player's device and default entity IDs.
+        const player = ours.find((e) => e.id === this._frameEntity());
+        const device = player && player.device;
+        for (const e of ours) {
+          if (e.id.startsWith("sensor.") && e.id.endsWith(LIBRARY_SYNC_SUFFIX)) {
+            if (!found.library_sync) found.library_sync = e.id;
+          }
+          if (!device || e.device !== device) continue;
+          for (const suffix of FRAME_ENTITY_SUFFIXES) {
+            if (!found[suffix] && e.id.endsWith(`_${suffix}`)) found[suffix] = e.id;
+          }
+        }
+      }
+    }
+    if (!this._frame || this._frame.entry_id !== entryId) return;
+    this._entities = found;
+    this._entitiesFor = entryId;
+    this._lastRule = null;
+    this._watched = {};
+    this._followRule(hass);
+    this._watchFreshness(hass);
+  }
+
+  async _fetchIndex() {
+    const data = await this._withTimeout(
+      this._hass.callWS({ type: `${DOMAIN}/index`, entry_id: this._frame.entry_id }),
+      20000,
+      "index timeout",
+    );
+    if (!data || !Array.isArray(data.items)) {
+      throw new Error("index payload has no items");
+    }
+    return data;
+  }
+
+  // Card-side fields: item.name, item.fav (this frame's favourite).
+  _prepare(data) {
+    const frame = data.frame && typeof data.frame === "object" ? data.frame : {};
+    frame.playlist = Array.isArray(frame.playlist) ? frame.playlist : [];
+    frame.favorites = Array.isArray(frame.favorites) ? frame.favorites : [];
+    frame.on_tv = Array.isArray(frame.on_tv) ? frame.on_tv : [];
+    data.frame = frame;
+    data.tags = Array.isArray(data.tags) ? data.tags : [];
+    const favorites = new Set(frame.favorites);
+    for (const item of data.items) {
+      item.tags = Array.isArray(item.tags) ? item.tags : [];
+      item.name = item.title || item.id;
+      item.fav = favorites.has(item.id);
+    }
+    return data;
+  }
+
+  _setIndex(data) {
+    this._index = this._prepare(data);
+    this._writeCache(data);
+    this._loadedAt = Date.now();
+    this._error = null;
+    if (this._lightbox) {
+      const id = this._lightbox.id;
+      this._lightbox = data.items.find((i) => i.id === id) || this._lightbox;
+    }
+  }
+
+  _playlist() {
+    return this._index && this._index.frame ? this._index.frame.playlist : [];
+  }
+
+  _viewItems() {
+    if (!this._index || !this._view) return [];
+    const items = this._index.items;
+    if (this._view === FrameArtBrowser.ALL_VIEW) return items;
+    if (this._view === FrameArtBrowser.FAV_VIEW) return items.filter((i) => i.fav);
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      const byId = new Map(items.map((i) => [i.id, i]));
+      return this._playlist().map((name) => byId.get(name)).filter(Boolean);
+    }
+    return items.filter((i) => i.tags.includes(this._view));
+  }
+
+  _viewTitle() {
+    if (this._view === FrameArtBrowser.ALL_VIEW) return "All art";
+    if (this._view === FrameArtBrowser.FAV_VIEW) return "Favorites";
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) return "Current rotation";
+    return this._view || "";
+  }
+
+  _call(service, data) {
+    if (!this._hass || !this._frame) return Promise.resolve();
+    return Promise.resolve(
+      this._hass.callService(DOMAIN, service, data, { entity_id: this._frameEntity() }),
+    );
+  }
+
+  _setFav(item, fav) {
+    item.fav = fav;
+    if (this._index && this._index.frame) {
+      const favorites = this._index.frame.favorites.filter((name) => name !== item.id);
+      if (fav) favorites.push(item.id);
+      this._index.frame.favorites = favorites;
+    }
+  }
+
+  // Optimistic: the heart flips at once and flips back if the call fails.
+  _toggleFav(item) {
+    const wanted = !item.fav;
+    this._setFav(item, wanted);
+    this._call("toggle_favorite", { name: item.id }).catch((err) => {
+      if (item.fav === wanted) this._setFav(item, !wanted);
+      this._flasher(`Favorite failed: ${this._errorText(err)}`, 4000);
+    });
+    this._flasher(wanted ? "Added to favorites" : "Removed from favorites");
+  }
+
+  _inPlaylist(name) {
+    return this._playlist().includes(name);
+  }
+
+  // The playlist sensor does not change on a pure reorder, so a successful
+  // call refreshes the index itself; a failed one reloads the true order.
+  _playlistAction(service, data, label) {
+    return this._call(service, data).then(
+      () => this._scheduleRefresh(),
+      (err) => {
+        this._flasher(`${label} failed: ${this._errorText(err)}`, 4000);
+        this._load();
+      },
+    );
+  }
+
+  // Moves `name` to absolute position `index` of the full playlist, like
+  // playlist.py `move`: removed, then inserted; the cursor stays on the
+  // current item. The local order follows at once; a failure reloads.
+  _movePlaylist(name, index) {
+    const playlist = this._playlist();
+    const from = playlist.indexOf(name);
+    if (from === -1 || !Number.isInteger(index) || index < 0 || index >= playlist.length) return;
+    if (from === index) return;
+    const frame = this._index.frame;
+    const head = Number.isInteger(frame.cursor) ? playlist[frame.cursor] : undefined;
+    playlist.splice(from, 1);
+    playlist.splice(index, 0, name);
+    if (head !== undefined) frame.cursor = playlist.indexOf(head);
+    this._playlistAction("playlist_move", { name, index }, "Move");
+    this._flasher(`Moved to position ${index + 1}`);
+  }
+
+  _sendToTv(item) {
+    this._call("show_now", { name: item.id }).catch((err) => {
+      this._flasher(`Show now failed: ${this._errorText(err)}`, 4000);
+    });
+    this._flasher(`Showing ${item.name} on the Frame`, 3000);
+  }
+
+  // Must split exactly like rules.py `_split_group`: a term joins the
+  // following "-" pieces when the joined name is a known tag, taking the
+  // longest known join ("black-and-white" even though "black-and" is not).
+  _splitGroup(text) {
+    const source = this._index ? (this._index.tags || []).map((t) => t.tag) : [];
+    const known = new Set(source.map((t) => String(t).toLowerCase()));
+    const pieces = [];
+    let op = "+";
+    let word = "";
+    for (const char of String(text || "")) {
+      if (char === "+" || char === "-") {
+        if (word.trim()) pieces.push([op, word.trim()]);
+        op = char;
+        word = "";
+      } else {
+        word += char;
+      }
+    }
+    if (word.trim()) pieces.push([op, word.trim()]);
+    const merged = [];
+    let index = 0;
+    while (index < pieces.length) {
+      let [currentOp, currentText] = pieces[index];
+      let candidate = currentText;
+      let cursor = index + 1;
+      let nextIndex = cursor;
+      while (cursor < pieces.length && pieces[cursor][0] === "-") {
+        candidate = `${candidate}-${pieces[cursor][1]}`;
+        cursor += 1;
+        if (known.has(candidate.toLowerCase())) {
+          currentText = candidate;
+          nextIndex = cursor;
+        }
+      }
+      merged.push([currentOp, currentText]);
+      index = nextIndex;
+    }
+    return merged;
+  }
+
+  _parseRule(value) {
+    const groups = [];
+    for (const raw of String(value || "").split(",")) {
+      const text = raw.trim();
+      if (!text) continue;
+      const group = { inc: new Set(), exc: new Set(), fav: false, favExc: false };
+      for (const [op, term] of this._splitGroup(text)) {
+        const name = term.trim().toLowerCase().replace(/\s+/g, " ");
+        if (FAV_WORDS.includes(name)) {
+          if (op === "-") group.favExc = true; else group.fav = true;
+        } else if (op === "-") {
+          group.exc.add(name);
+        } else {
+          group.inc.add(name);
+        }
+      }
+      groups.push(group);
+    }
+    return groups;
+  }
+
+  _ensureSelection() {
+    if (this._builderLoaded) return;
+    let value = "";
+    const id = this._entities.rotation_rule;
+    const state = id && this._hass ? this._hass.states[id] : null;
+    if (state && !EMPTY_STATES.includes(state.state)) {
+      value = state.state;
+    } else if (this._index && this._index.frame) {
+      value = this._index.frame.rule || "";
+    }
+    const parsed = this._parseRule(value);
+    this._groups = parsed.length
+      ? parsed
+      : [{ inc: new Set(), exc: new Set(), fav: false, favExc: false }];
+    if (this._group >= this._groups.length) this._group = 0;
+    this._builderLoaded = true;
+  }
+
+  _openBuilder() {
+    this._applyOk = "";
+    this._applyError = "";
+    this._ensureSelection();
+    this._builder = true;
+    this._render();
+  }
+
+  _groupText(group) {
+    const parts = [...group.inc];
+    if (group.fav) parts.push("favorites");
+    let text = parts.join("+");
+    text += [...group.exc].map((t) => `-${t}`).join("");
+    if (group.favExc) text += "-favorites";
+    return text;
+  }
+
+  _ruleText() {
+    const parts = this._groups.map((g) => this._groupText(g)).filter(Boolean);
+    return parts.length ? parts.join(", ") : "none yet";
+  }
+
+  _groupMatches(group, tags, fav) {
+    if (group.fav && !fav) return false;
+    if (group.favExc && fav) return false;
+    for (const tag of group.inc) if (!tags.includes(tag)) return false;
+    for (const tag of group.exc) if (tags.includes(tag)) return false;
+    return true;
+  }
+
+  _previewCount() {
+    if (!this._index) return 0;
+    const groups = this._groups.filter((group) => group.inc.size || group.fav);
+    if (!groups.length) return 0;
+    return this._index.items.filter((item) => {
+      const tags = item.tags.map((t) => t.toLowerCase());
+      return groups.some((group) => this._groupMatches(group, tags, !!item.fav));
+    }).length;
+  }
+
+  _groupLabel(group, index) {
+    const inc = [...group.inc];
+    const first = inc.length ? inc[0] : group.fav ? "favorites" : "empty";
+    const extra = (inc.length > 1 ? inc.length - 1 : 0)
+      + group.exc.size
+      + (group.fav && inc.length ? 1 : 0)
+      + (group.favExc ? 1 : 0);
+    return `${index + 1} ${first}${extra ? `+${extra}` : ""}`;
+  }
+
+  _ruleLine() {
+    const count = this._previewCount();
+    const tail = count === 0
+      ? `<span class="warn">no matches</span>`
+      : `<span class="c">${count} photos</span>`;
+    return `<div class="ruleline"><span class="rl-label">Current Rotation Tags:</span> <b>${this._esc(this._ruleText())}</b>${tail}</div>`;
+  }
+
+  // Sets the pinned frame's rule through set_rule; its response drives the
+  // notices (error text, or the new playlist length).
+  async _applyBuilder() {
+    this._applyError = "";
+    this._applyOk = "";
+    const bad = this._groups.findIndex((group) => !group.inc.size && !group.fav);
+    if (bad !== -1) {
+      this._applyError = `Group ${bad + 1} needs at least one + tag or favorites.`;
+      this._render();
+      return;
+    }
+    const rule = this._ruleText();
+    if (rule.length > 255) {
+      this._applyError = "The rule is longer than 255 characters";
+      this._render();
+      return;
+    }
+    if (!this._hass || !this._frame) {
+      this._applyError = "Not connected to Home Assistant";
+      this._render();
+      return;
+    }
+    this._applying = true;
+    this._status = "Applying selection…";
+    this._render();
+    const previousWritten = this._lastWrittenRule;
+    this._lastWrittenRule = rule;
+    let error = null;
+    let count = null;
+    try {
+      // set_rule answers {error, count}; the rule entity follows through the
+      // frame listener. Writing the entity instead would add a persistent
+      // notification on every rejected rule.
+      const result = await this._hass.callService(
+        DOMAIN, "set_rule", { rule }, { entity_id: this._frameEntity() }, false, true);
+      const response = result && result.response ? result.response : null;
+      if (response && response.error) error = String(response.error);
+      else if (response && Number.isFinite(response.count)) count = response.count;
+    } catch (err) {
+      error = this._errorText(err);
+    }
+    if (error) {
+      this._lastWrittenRule = previousWritten;
+      this._applying = false;
+      this._applyError = error;
+      this._flasher(error, 4000);
+      return;
+    }
+    this._builder = false;
+    this._builderLoaded = false;
+    await this._load();
+    this._applying = false;
+    this._applyOk = count === null ? "Rotation rule applied" : `Applied: ${count} artworks in the rotation`;
+    this._flasher(this._applyOk, 4000);
+  }
+
+  // ---- ⚙ panel: the pinned frame's settings entities ----
+
+  _settingsSignature() {
+    const states = this._hass ? this._hass.states : {};
+    return [...SETTINGS.map(([key]) => key), "previous", "next", "shuffle", "trim_tv"].map((key) => {
+      const id = this._entities[key];
+      const state = id ? states[id] : null;
+      if (!state) return `${key}:${id || ""}:-`;
+      const a = state.attributes || {};
+      return `${key}:${id}:${state.state}:${JSON.stringify([a.options, a.min, a.max, a.step, a.mode])}`;
+    }).join("|");
+  }
+
+  // Values follow hass: a state change re-renders the open panel, except
+  // while the user is editing one of its controls (a re-render would replace
+  // the control under them); that control's change or blur catches up.
+  _followSettings() {
+    if (!this._builder || this._configError) return;
+    if (this._settingsSignature() === this._settingsSig) return;
+    if (this._editingSetting()) {
+      this._settingsStale = true;
+      return;
+    }
+    this._settingsStale = false;
+    this._render();
+  }
+
+  _editingSetting() {
+    const active = this.shadowRoot ? this.shadowRoot.activeElement : null;
+    return !!(active && active.dataset && active.dataset.set);
+  }
+
+  // After a settings control's change or blur: apply a deferred re-render.
+  _settingsEditDone(event) {
+    const field = event && event.target;
+    if (!field || !field.dataset || !field.dataset.set || !this._settingsStale) return;
+    if (event.type === "focusout") {
+      // Focus moving to another settings control: still editing.
+      const next = event.relatedTarget;
+      if (next && next.dataset && next.dataset.set) return;
+    }
+    this._settingsStale = false;
+    if (this._builder && !this._configError && this._settingsSignature() !== this._settingsSig) {
+      this._render();
+    }
+  }
+
+  _settingsHtml() {
+    const states = this._hass ? this._hass.states : {};
+    const rows = [];
+    for (const [key, label, kind] of SETTINGS) {
+      const id = this._entities[key];
+      if (!id) continue;
+      const state = states[id];
+      const attrs = (state && state.attributes) || {};
+      const disabled = !state || state.state === "unavailable" ? " disabled" : "";
+      const value = state ? state.state : "";
+      let control;
+      if (kind === "switch") {
+        control = `<input type="checkbox" data-set="${key}" ${value === "on" ? "checked" : ""}${disabled}>`;
+      } else if (kind === "select") {
+        const options = Array.isArray(attrs.options) ? [...attrs.options] : [];
+        if (value && !EMPTY_STATES.includes(value) && !options.includes(value)) options.unshift(value);
+        control = `<select data-set="${key}"${disabled}>${options
+          .map((o) => `<option value="${this._esc(o)}"${o === value ? " selected" : ""}>${this._esc(o)}</option>`)
+          .join("")}</select>`;
+      } else {
+        const bound = (name) => (Number.isFinite(Number(attrs[name])) && attrs[name] !== null && attrs[name] !== undefined
+          ? ` ${name}="${this._esc(attrs[name])}"` : "");
+        const type = attrs.mode === "slider" ? "range" : "number";
+        control = `<input type="${type}" data-set="${key}"${bound("min")}${bound("max")}${bound("step")} value="${this._esc(EMPTY_STATES.includes(value) ? "" : value)}"${disabled}>`;
+        if (type === "range") control += `<span class="c">${this._esc(value)}</span>`;
+      }
+      rows.push(`<label class="setting"><span class="sl">${this._esc(label)}</span>${control}</label>`);
+    }
+    const buttons = [
+      ["previous", "⏮ Previous"],
+      ["next", "Next ⏭"],
+      ["shuffle", "⤮ Shuffle"],
+      ["trim_tv", "Trim TV now"],
+    ]
+      .filter(([key]) => this._entities[key])
+      .map(([key, label]) => `<button class="pill small" data-act="press" data-key="${key}">${label}</button>`)
+      .join("");
+    if (!rows.length && !buttons) return "";
+    const title = this._frame ? this._frame.title || this._frame.media_player : "Frame";
+    return `<div class="settings">
+      <div class="settings-head">${this._esc(title)} settings</div>
+      <div class="sgrid">${rows.join("")}</div>
+      ${buttons ? `<div class="row">${buttons}</div>` : ""}
+    </div>`;
+  }
+
+  _onChange(event) {
+    const field = event.target;
+    const key = field && field.dataset ? field.dataset.set : null;
+    const spec = key && SETTINGS.find(([k]) => k === key);
+    const id = spec && this._entities[key];
+    if (!id || !this._hass) return;
+    const domain = id.split(".")[0];
+    let call;
+    if (spec[2] === "switch") {
+      call = [domain, field.checked ? "turn_on" : "turn_off", {}];
+    } else if (spec[2] === "select") {
+      call = [domain, "select_option", { option: field.value }];
+    } else {
+      const value = Number(field.value);
+      if (field.value === "" || !Number.isFinite(value)) return;
+      call = [domain, "set_value", { value }];
+    }
+    this._entityCall(...call, id, spec[1]);
+  }
+
+  _press(key) {
+    const id = this._entities[key];
+    if (!id || !this._hass) return;
+    const label = { trim_tv: "Trim TV", next: "Next", previous: "Previous", shuffle: "Shuffle" }[key] || key;
+    this._entityCall(id.split(".")[0], "press", {}, id, label);
+  }
+
+  _entityCall(domain, service, data, entityId, label) {
+    Promise.resolve()
+      .then(() => this._hass.callService(domain, service, data, { entity_id: entityId }))
+      .catch((err) => {
+        // The control shows the value it was set to; put hass's value back.
+        this._flasher(`${label} failed: ${this._errorText(err)}`, 4000);
+      });
+  }
+
+  // ---- playlist view ----
+
+  _playlistTile(name, pos, item, current, onTv) {
+    const n = this._esc(name);
+    const badges = [
+      current ? `<span class="badge now">now</span>` : "",
+      onTv ? `<span class="badge tv">on TV</span>` : "",
+      item && item.cached ? `<span class="badge cached">cached</span>` : "",
+    ].join("");
+    const picture = item
+      ? `<img loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
+      : `<div class="missing">${n}</div>`;
+    const actions = item
+      ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${n}"
+        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
+      <button class="ov tv" data-act="tv" data-id="${n}" title="Show now on the Frame">▣</button>`
+      : "";
+    return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
+      ${picture}
+      <span class="pos">${pos + 1}</span>
+      <span class="handle" title="Drag to reorder">⠿</span>
+      <div class="badges">${badges}</div>
+      ${actions}
+    </div>`;
+  }
+
+  _playlistPanel() {
+    const playlist = this._playlist();
+    const frame = this._index && this._index.frame ? this._index.frame : {};
+    const byId = new Map((this._index ? this._index.items : []).map((i) => [i.id, i]));
+    const onTv = new Set(frame.on_tv || []);
+    const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+    // Pages of `_visible`; data-pos is the absolute playlist position.
+    const shown = playlist.slice(0, this._visible);
+    const left = playlist.length - shown.length;
+    const tiles = shown
+      .map((name, pos) => this._playlistTile(name, pos, byId.get(name), pos === cursor, onTv.has(name)))
+      .join("");
+    const body = playlist.length
+      ? `<div class="grid">${tiles}</div>
+        ${left > 0 ? `<button class="more" data-act="more">Show more (${left} left)</button>` : ""}
+        <div class="muted pad-s">Drag a tile, or its ⠿ handle on touch, to reorder.</div>`
+      : `<div class="muted pad">Nothing here yet.</div>`;
+    return `<div class="overlay${this._lightbox ? " behind" : ""}" data-panel="viewer">
+      <div class="panel viewer">
+        <div class="panel-head">
+          <strong>${this._esc(this._viewTitle())}</strong>
+          <span class="muted">${playlist.length} artworks${cursor >= 0 && cursor < playlist.length ? ` · now ${cursor + 1}` : ""}</span>
+          <button class="pill small" data-act="pl-previous" title="Previous">⏮ Previous</button>
+          <button class="pill small" data-act="pl-next" title="Next">Next ⏭</button>
+          <button class="pill small" data-act="pl-shuffle" title="Shuffle, keeping the current item first">⤮ Shuffle</button>
+          <button class="close" data-act="close-panel" title="Close">✕</button>
+        </div>
+        <div class="scroll">${body}</div>
+      </div>
+    </div>`;
+  }
+
+  _dragTile(event) {
+    const target = event && event.target;
+    return target && target.closest ? target.closest(".ptile") : null;
+  }
+
+  _onDragStart(event) {
+    const tile = this._dragTile(event);
+    if (!tile) return;
+    this._drag = { name: tile.dataset.name };
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      try { event.dataTransfer.setData("text/plain", tile.dataset.name); } catch (err) { /* ignore */ }
+    }
+  }
+
+  _onDragOver(event) {
+    if (!this._drag || !this._dragTile(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  }
+
+  _onDrop(event) {
+    const drag = this._drag;
+    this._drag = null;
+    const tile = this._dragTile(event);
+    if (!drag || !tile) return;
+    event.preventDefault();
+    this._movePlaylist(drag.name, Number(tile.dataset.pos));
+  }
+
+  // Touch: HTML5 drag does not start from a finger, so the ⠿ handle starts a
+  // pointer drag and the tile under the finger at release is the target.
+  _onPointerDown(event) {
+    if (event.pointerType === "mouse") return;
+    const target = event.target;
+    if (!target || !target.closest || !target.closest(".handle")) return;
+    const tile = target.closest(".ptile");
+    if (!tile) return;
+    this._drag = { name: tile.dataset.name, pointer: true };
+    if (event.preventDefault) event.preventDefault();
+  }
+
+  _onPointerUp(event) {
+    const drag = this._drag;
+    if (!drag || !drag.pointer) return;
+    this._drag = null;
+    const root = this.shadowRoot;
+    const el = root && root.elementFromPoint ? root.elementFromPoint(event.clientX, event.clientY) : null;
+    const tile = el && el.closest ? el.closest(".ptile") : null;
+    if (!tile) return;
+    if (event.preventDefault) event.preventDefault();
+    this._movePlaylist(drag.name, Number(tile.dataset.pos));
+  }
+
+  _tile(item) {
+    const id = this._esc(item.id);
+    return `<div class="tile" data-id="${id}">
+      <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
+      <button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
+        title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>
+      <button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>
+    </div>`;
+  }
+
+  _grid(items, cap) {
+    if (!items.length) return `<div class="muted pad">Nothing here yet.</div>`;
+    const shown = cap ? items.slice(0, cap) : items;
+    const more = cap && items.length > cap;
+    return `
+      <div class="grid">${shown.map((i) => this._tile(i)).join("")}</div>
+      ${more ? `<button class="more" data-act="more">Show more (${items.length - shown.length} left)</button>` : ""}`;
+  }
+
+  _esc(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  _render() {
+    if (this._configError) {
+      // A config error replaces the whole card.
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host { display: block; }
+          ha-card { padding: 12px; }
+          .warn { color: #e0695f; font-size: 13px; }
+        </style>
+        <ha-card><div class="warn">${this._esc(this._configError)}</div></ha-card>`;
+      return;
+    }
+    const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
+    const prevBuilder = this.shadowRoot.querySelector(".bgrid.scroll");
+    const prevLight = this.shadowRoot.querySelector(".panel.light");
+    if (prevView) this._scroll.view = prevView.scrollTop;
+    if (prevBuilder) this._scroll.builder = prevBuilder.scrollTop;
+    if (prevLight) this._scroll.light = prevLight.scrollTop;
+    if (this._scrollView !== this._view) {
+      this._scroll.view = 0;
+      this._scrollView = this._view;
+    }
+    const total = this._index ? this._index.items.length : 0;
+    const favCount = this._index ? this._index.items.filter((i) => i.fav).length : 0;
+    const rotationCount = this._playlist().length;
+    const tags = this._index
+      ? [...this._index.tags].sort((a, b) => a.tag.localeCompare(b.tag))
+      : [];
+
+    const pills = [
+      `<button class="chip ${this._view === FrameArtBrowser.ALL_VIEW ? "active" : ""}" data-act="all">All <span class="c">${total}</span></button>`,
+      `<button class="chip ${this._view === FrameArtBrowser.FAV_VIEW ? "active" : ""}" data-act="favs">Favorites <span class="c">${favCount}</span></button>`,
+      `<button class="chip marker ${this._view === FrameArtBrowser.ROTATION_VIEW ? "active" : ""}" data-act="rotation">Current Rotation <span class="c">${rotationCount}</span></button>`,
+    ].join("");
+    const searchInput = `<input class="search" type="search" placeholder="Filter tags" aria-label="Filter tags">`;
+    const tagChips = tags
+      .map((t) => `<button class="chip tag ${this._view === t.tag ? "active" : ""}" data-act="tag" data-tag="${this._esc(t.tag)}">${this._esc(t.tag)} <span class="c">${t.count}</span></button>`)
+      .join("");
+
+    let panel = "";
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      panel = this._playlistPanel();
+    } else if (this._view) {
+      const items = this._viewItems();
+      panel = `<div class="overlay${this._lightbox ? " behind" : ""}" data-panel="viewer">
+        <div class="panel viewer">
+          <div class="panel-head">
+            <strong>${this._esc(this._viewTitle())}</strong>
+            <span class="muted">${items.length} artworks</span>
+            <button class="close" data-act="close-panel" title="Close">✕</button>
+          </div>
+          <div class="scroll">${this._grid(items, 300)}</div>
+        </div>
+      </div>`;
+    }
+
+    let builder = "";
+    if (this._builder) {
+      const cur = this._cur();
+      const groupChips = this._groups
+        .map((g, i) => `<button class="gchip ${i === this._group ? "on" : ""}" data-act="g-select" data-i="${i}">Group ${i + 1}</button>`)
+        .join("");
+      const rows = tags
+        .map((t) => {
+          const inc = cur.inc.has(t.tag);
+          const exc = cur.exc.has(t.tag);
+          return `<div class="brow">
+            <button class="b ${inc ? "inc" : ""}" data-act="b-inc" data-tag="${this._esc(t.tag)}" title="Require this tag">+</button>
+            <button class="b ${exc ? "exc" : ""}" data-act="b-exc" data-tag="${this._esc(t.tag)}" title="Exclude this tag">−</button>
+            <span class="bt">${this._esc(t.tag)}</span>
+            <span class="c">${t.count}</span>
+          </div>`;
+        })
+        .join("");
+      builder = `<div class="overlay" data-panel="builder">
+        <div class="panel builder">
+          <div class="panel-head">
+            <strong>Build current rotation</strong>
+            <button class="close" data-act="close-builder" title="Close">✕</button>
+          </div>
+          ${this._settingsHtml()}
+          ${this._ruleLine()}
+          <div class="groups">
+            ${groupChips}
+            <button class="gchip add" data-act="g-add" title="Add a group">+ Group</button>
+            ${this._groups.length > 1 ? `<button class="gchip del" data-act="g-del" title="Remove this group">× Group ${this._group + 1}</button>` : ""}
+          </div>
+          <div class="bgrid scroll">
+            <div class="brow">
+              <button class="b ${cur.fav ? "inc" : ""}" data-act="fav-inc" title="Only favorites in this group">+</button>
+              <button class="b ${cur.favExc ? "exc" : ""}" data-act="fav-exc" title="Exclude favorites from this group">−</button>
+              <span class="bt">favorites</span>
+              <span class="c">${favCount}</span>
+            </div>
+            ${rows}
+          </div>
+          ${this._applyError ? `<div class="warn" style="margin:6px 0">${this._esc(this._applyError)}</div>` : ""}
+          ${!this._applyError && this._applyOk ? `<div class="ok" style="margin:6px 0">${this._esc(this._applyOk)}</div>` : ""}
+          <div class="row">
+            <button class="pill" data-act="apply" ${this._applying ? "disabled" : ""}>${this._applying ? "Applying…" : "Apply"}</button>
+            <button class="pill" data-act="clear">Clear group</button>
+          </div>
+          <div class="muted">Groups are joined with OR. Inside a group + requires a tag and − excludes it. Comma separates groups. Apply sets this Frame's rotation rule; its playlist follows the rule.</div>
+        </div>
+      </div>`;
+    }
+
+    const lightbox = this._lightboxHtml();
+
+    const ready = !!this._index;
+    let body;
+    if (this._error) {
+      body = `<div class="muted pad">${ready ? "Could not refresh" : "Could not load"} the index: ${this._esc(this._error)}</div>
+              <div class="row"><button class="pill" data-act="retry">Retry</button></div>`;
+    } else if (!ready) {
+      body = `<div class="loading"><span class="spinner"></span>Loading art</div>`;
+    } else {
+      body = "";
+    }
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host { display: block; }
+        ha-card { padding: 12px; }
+        .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+        .head h3 { margin: 0; font-size: 16px; flex: 1; }
+        .head .search { flex: 0 1 260px; min-width: 150px; }
+        .muted { color: var(--secondary-text-color); font-size: 12px; }
+        .pad { padding: 18px 4px; }
+        .loading { display: flex; align-items: center; justify-content: center; gap: 10px;
+          padding: 22px 4px; color: var(--secondary-text-color); font-size: 13px; }
+        .spinner { width: 20px; height: 20px; border-radius: 50%; display: inline-block;
+          border: 2.5px solid var(--divider-color); border-top-color: var(--primary-color);
+          animation: fa-spin 0.9s linear infinite; }
+        @keyframes fa-spin { to { transform: rotate(360deg); } }
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; align-items: center; }
+        .chip { border: 1px solid var(--divider-color); background: var(--card-background-color);
+          color: var(--primary-text-color); border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+        .chip.active { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        .chip.marker.active { background: var(--primary-color); color: var(--text-primary-color); }
+        .chip .c { opacity: .65; font-size: 11px; margin-left: 3px; }
+        .search { flex: 1 1 140px; min-width: 120px; padding: 5px 10px; border-radius: 999px; font-size: 12px;
+          border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
+        .tile { position: relative; border-radius: 8px; overflow: hidden; background: var(--secondary-background-color); cursor: zoom-in; }
+        .tile img { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; }
+        .ov { position: absolute; bottom: 4px; width: 26px; height: 26px; border-radius: 50%;
+          border: 0; background: rgba(0,0,0,.55); color: #fff; font-size: 15px; line-height: 1; cursor: pointer; }
+        .ov.fav { left: 4px; }
+        .ov.fav.on { color: #ff5a7a; }
+        .ov.tv { right: 4px; }
+        .more { margin-top: 10px; width: 100%; padding: 8px; border-radius: 8px; cursor: pointer;
+          border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
+        .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 9999;
+          display: flex; align-items: center; justify-content: center; padding: 16px; }
+        .overlay.behind { visibility: hidden; }
+        .panel { background: var(--card-background-color); color: var(--primary-text-color);
+          border-radius: 12px; padding: 12px; width: min(1100px, 96vw); max-height: 90vh; overflow: auto; }
+        .panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
+          padding: 4px 2px 8px; border-bottom: 1px solid var(--divider-color); z-index: 2; }
+        .panel-head strong { flex: 1; }
+        .close { border: 0; background: transparent; color: var(--primary-text-color); font-size: 18px;
+          cursor: pointer; padding: 4px 8px; border-radius: 8px; }
+        .close:hover { background: var(--secondary-background-color); }
+        .light { width: min(1500px, 97vw); text-align: center; }
+        .light-head { position: static; }
+        .big { max-width: 100%; max-height: 78vh; border-radius: 8px; cursor: default; object-fit: contain; }
+        .row { display: flex; gap: 8px; justify-content: center; margin: 10px 0 6px; }
+        .pill { padding: 8px 14px; border-radius: 999px; cursor: pointer; border: 1px solid var(--divider-color);
+          background: var(--card-background-color); color: var(--primary-text-color); }
+        .pill.small { padding: 5px 10px; font-size: 12px; }
+        .pill.on { border-color: var(--primary-color); color: var(--primary-color); }
+        .pill[disabled] { opacity: 0.55; cursor: default; }
+        .tags { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+        .tchip { display: inline-flex; align-items: center; gap: 2px; border: 1px solid var(--divider-color);
+          border-radius: 999px; padding: 2px 4px 2px 10px; font-size: 12px; color: var(--secondary-text-color); }
+        .tchip.inc { border-color: var(--primary-color); color: var(--primary-color); }
+        .tchip.exc { border-color: #b3261e; color: #e0695f; }
+        .tb { width: 20px; height: 20px; border: 0; border-radius: 50%; cursor: pointer;
+          background: var(--secondary-background-color); color: var(--primary-text-color); line-height: 1; }
+        .status { font-size: 12px; color: var(--primary-color); min-height: 16px; margin-top: 8px; }
+        .warn { color: #e0695f; }
+        .ok { color: var(--success-color, #43a047); }
+        .ruleline { display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+          gap: 6px; font-size: 13px; margin: 10px 0 4px; color: var(--primary-text-color); }
+        .ruleline .rl-label { color: var(--secondary-text-color); }
+        .ruleline .c { color: var(--secondary-text-color); font-size: 12px; }
+        .ruleline .warn { color: #e0695f; font-size: 12px; }
+        .groups { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+        .light-groups { justify-content: center; margin: 10px 0 6px; }
+        .gchip { border: 1px solid var(--divider-color); background: var(--card-background-color);
+          color: var(--primary-text-color); border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+        .gchip.on { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        .gchip.add { border-style: dashed; }
+        .gchip.del { color: #e0695f; border-color: #b3261e; }
+        .favtoggle { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px;
+          font-size: 12px; color: var(--secondary-text-color); }
+        .favtoggle .bt { margin-right: 2px; }
+        .bgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px 12px; margin-bottom: 10px; }
+        .panel.builder { display: flex; flex-direction: column; overflow: hidden; }
+        .panel.viewer { display: flex; flex-direction: column; overflow: hidden; }
+        .scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+        .bgrid.scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+        .brow { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+        .brow .bt { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .brow .c { color: var(--secondary-text-color); font-size: 11px; }
+        .b { width: 22px; height: 22px; border-radius: 6px; border: 1px solid var(--divider-color);
+          background: var(--card-background-color); color: var(--primary-text-color); cursor: pointer; line-height: 1; }
+        .b.inc { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        .b.exc { background: #b3261e; color: #fff; border-color: #b3261e; }
+        .ptile { cursor: grab; }
+        .ptile.current { outline: 3px solid var(--primary-color); outline-offset: -3px; }
+        .ptile .pos { position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 999px;
+          background: rgba(0,0,0,.55); color: #fff; font-size: 11px; }
+        .ptile .handle { position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%;
+          background: rgba(0,0,0,.55); color: #fff; font-size: 15px; line-height: 26px; text-align: center;
+          cursor: grab; touch-action: none; user-select: none; }
+        .ptile .badges { position: absolute; left: 4px; right: 4px; bottom: 34px; display: flex; flex-wrap: wrap; gap: 3px; }
+        .badge { padding: 1px 6px; border-radius: 999px; font-size: 10px; background: rgba(0,0,0,.6); color: #fff; }
+        .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
+        .badge.tv { background: #2e7d32; }
+        .missing { aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center;
+          padding: 6px; font-size: 11px; word-break: break-all; color: var(--secondary-text-color); }
+        .pad-s { padding: 8px 2px 0; }
+        .settings { border: 1px solid var(--divider-color); border-radius: 10px; padding: 8px 10px; margin-bottom: 8px; }
+        .settings-head { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+        .sgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 14px; }
+        .setting { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+        .setting .sl { flex: 1; color: var(--secondary-text-color); }
+        .setting select, .setting input[type="number"] { max-width: 130px; }
+        .settings .row { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 0; }
+      </style>
+      <ha-card>
+        <div class="head">
+          <h3>${this._esc(this._config.title)}</h3>
+          ${ready ? searchInput : ""}
+          ${ready ? `<button class="close" data-act="builder" title="Build rotation">⚙</button>
+          <button class="close" data-act="refresh" title="Refresh">⟳</button>` : ""}
+        </div>
+        ${ready ? `<div class="chips">${pills}</div>
+        <div class="chips">${tagChips}</div>` : ""}
+        ${body}
+        ${this._status ? `<div class="status">${this._esc(this._status)}</div>` : ""}
+      </ha-card>
+      ${panel}
+      ${builder}
+      ${lightbox}`;
+
+    if (!this._bound) {
+      this._bound = true;
+      this.shadowRoot.addEventListener("click", (event) => this._onClick(event));
+      this.shadowRoot.addEventListener("input", (event) => {
+        const field = event.target;
+        if (!field || !field.classList || !field.classList.contains("search")) return;
+        const query = field.value.trim().toLowerCase();
+        this.shadowRoot.querySelectorAll(".chip.tag").forEach((chip) => {
+          const tag = (chip.dataset.tag || "").toLowerCase();
+          chip.style.display = !query || tag.includes(query) ? "" : "none";
+        });
+      });
+      const root = this.shadowRoot;
+      root.addEventListener("change", (event) => {
+        this._onChange(event);
+        this._settingsEditDone(event);
+      });
+      root.addEventListener("focusout", (event) => this._settingsEditDone(event));
+      root.addEventListener("dragstart", (event) => this._onDragStart(event));
+      root.addEventListener("dragover", (event) => this._onDragOver(event));
+      root.addEventListener("drop", (event) => this._onDrop(event));
+      root.addEventListener("dragend", () => { this._drag = null; });
+      root.addEventListener("pointerdown", (event) => this._onPointerDown(event));
+      root.addEventListener("pointerup", (event) => this._onPointerUp(event));
+      root.addEventListener("pointercancel", () => { this._drag = null; });
+    }
+    this._settingsSig = this._builder ? this._settingsSignature() : null;
+    if (this._view) {
+      const el = this.shadowRoot.querySelector(".panel.viewer .scroll");
+      if (el) el.scrollTop = this._scroll.view;
+    }
+    if (this._builder) {
+      const el = this.shadowRoot.querySelector(".bgrid.scroll");
+      if (el) el.scrollTop = this._scroll.builder;
+    }
+    if (this._lightbox) {
+      const el = this.shadowRoot.querySelector(".panel.light");
+      if (el) el.scrollTop = this._scroll.light;
+    }
+  }
+
+  _lightboxHtml() {
+    if (!this._lightbox) return "";
+    const item = this._lightbox;
+    const cur = this._cur();
+    const groupChips = this._groups
+      .map((g, i) => `<button class="gchip ${i === this._group ? "on" : ""}" data-act="g-select" data-i="${i}">${this._esc(this._groupLabel(g, i))}</button>`)
+      .join("");
+    return `<div class="overlay" data-panel="lightbox">
+      <div class="panel light">
+        <div class="panel-head light-head">
+          <strong class="ttl">${this._esc(item.name)}</strong>
+          <button class="close round" data-act="close-light" title="Close">✕</button>
+        </div>
+        <img class="big" src="${this._esc(item.full || item.thumb)}" alt="${this._esc(item.name)}">
+        <div class="row">
+          <button class="pill" data-act="fav" data-id="${this._esc(item.id)}">${item.fav ? "♥ Unfavorite" : "♡ Favorite"}</button>
+          <button class="pill" data-act="tv" data-id="${this._esc(item.id)}">▣ Send to Frame</button>
+          ${this._inPlaylist(item.id) ? `<button class="pill" data-act="pl-play-next" data-id="${this._esc(item.id)}">⤴ Play next</button>
+          <button class="pill" data-act="pl-to-end" data-id="${this._esc(item.id)}">⤓ Move to end</button>` : ""}
+        </div>
+        <div class="groups light-groups">
+          ${groupChips}
+          <button class="gchip add" data-act="g-add" title="Add a group">+ Group</button>
+          ${this._groups.length > 1 ? `<button class="gchip del" data-act="g-del" title="Remove this group">× Group ${this._group + 1}</button>` : ""}
+        </div>
+        <div class="tags">
+          <span class="tchip ${cur.fav ? "inc" : ""} ${cur.favExc ? "exc" : ""}">favorites<button class="tb" data-act="fav-inc" title="Only favorites in this group">+</button><button class="tb" data-act="fav-exc" title="Exclude favorites from this group">−</button></span>
+          ${item.tags.map((t) => {
+            const group = this._cur();
+            const inc = group.inc.has(t);
+            const exc = group.exc.has(t);
+            return `<span class="tchip ${inc ? "inc" : ""} ${exc ? "exc" : ""}">${this._esc(t)}<button class="tb" data-act="b-inc" data-tag="${this._esc(t)}" title="Require this tag">+</button><button class="tb" data-act="b-exc" data-tag="${this._esc(t)}" title="Exclude this tag">−</button></span>`;
+          }).join("")}
+        </div>
+        ${this._ruleLine()}
+        ${this._applyError ? `<div class="warn" style="margin:6px 0">${this._esc(this._applyError)}</div>` : ""}
+        ${!this._applyError && this._applyOk ? `<div class="ok" style="margin:6px 0">${this._esc(this._applyOk)}</div>` : ""}
+        <div class="row"><button class="pill" data-act="apply" ${this._applying ? "disabled" : ""}>${this._applying ? "Applying…" : "Apply to rotation"}</button></div>
+      </div>
+    </div>`;
+  }
+
+  _openLightbox(item) {
+    this._lightbox = item;
+    this._applyOk = "";
+    this._applyError = "";
+    const viewer = this.shadowRoot.querySelector('[data-panel="viewer"]');
+    if (viewer) viewer.style.visibility = "hidden";
+    const old = this.shadowRoot.querySelector('[data-panel="lightbox"]');
+    if (old) old.remove();
+    const tpl = document.createElement("template");
+    tpl.innerHTML = this._lightboxHtml();
+    const node = tpl.content.firstElementChild;
+    if (node) this.shadowRoot.appendChild(node);
+  }
+
+  _closeLightbox() {
+    this._lightbox = null;
+    this._applyOk = "";
+    this._applyError = "";
+    const node = this.shadowRoot.querySelector('[data-panel="lightbox"]');
+    if (node) node.remove();
+    const viewer = this.shadowRoot.querySelector('[data-panel="viewer"]');
+    if (viewer) {
+      viewer.classList.remove("behind");
+      viewer.style.visibility = "";
+    }
+  }
+
+  _onClick(event) {
+    const button = event.target.closest("button[data-act]");
+    if (button) {
+      const act = button.dataset.act;
+      if (act.startsWith("b-") || act === "fav-inc" || act === "fav-exc" || act === "clear"
+          || act === "g-select" || act === "g-add" || act === "g-del") {
+        this._applyError = "";
+        this._applyOk = "";
+      }
+      if (act === "all") { this._view = FrameArtBrowser.ALL_VIEW; this._visible = this._config.page_size; this._render(); return; }
+      if (act === "favs") { this._view = FrameArtBrowser.FAV_VIEW; this._visible = this._config.page_size; this._render(); return; }
+      if (act === "rotation") {
+        // Open on the page holding the current item.
+        const page = this._config.page_size;
+        const frame = this._index && this._index.frame;
+        const cursor = frame && Number.isInteger(frame.cursor) ? frame.cursor : 0;
+        this._view = FrameArtBrowser.ROTATION_VIEW;
+        this._visible = Math.max(page, Math.ceil((cursor + 1) / page) * page);
+        this._render();
+        return;
+      }
+      if (act === "pl-previous") { this._playlistAction("playlist_previous", {}, "Previous"); this._flasher("Previous"); return; }
+      if (act === "pl-next") { this._playlistAction("playlist_next", {}, "Next"); this._flasher("Next"); return; }
+      if (act === "pl-shuffle") { this._playlistAction("playlist_shuffle", {}, "Shuffle"); this._flasher("Shuffled"); return; }
+      if (act === "pl-play-next" || act === "pl-to-end") {
+        const name = button.dataset.id;
+        if (!this._inPlaylist(name)) return;
+        if (act === "pl-play-next") {
+          this._playlistAction("playlist_play_next", { name }, "Play next");
+          this._flasher("Plays next");
+        } else {
+          this._playlistAction("playlist_move_to_end", { name }, "Move to end");
+          this._flasher("Moved to the end");
+        }
+        return;
+      }
+      if (act === "press") { this._press(button.dataset.key); return; }
+      if (act === "tag") { this._view = button.dataset.tag; this._visible = this._config.page_size; this._render(); return; }
+      if (act === "close-panel") { this._view = null; this._render(); return; }
+      if (act === "close-light") { this._closeLightbox(); return; }
+      if (act === "refresh") { this._load(); return; }
+      if (act === "retry") { this._load(); return; }
+      if (act === "more") { this._visible += this._config.page_size; this._render(); return; }
+      if (act === "builder") { this._openBuilder(); return; }
+      if (act === "close-builder") {
+        this._builder = false;
+        this._applyOk = "";
+        this._applyError = "";
+        this._render();
+        return;
+      }
+      if (act === "b-inc") {
+        this._ensureSelection();
+        const tag = button.dataset.tag;
+        const group = this._cur();
+        group.exc.delete(tag);
+        if (group.inc.has(tag)) group.inc.delete(tag); else group.inc.add(tag);
+        this._render();
+        return;
+      }
+      if (act === "b-exc") {
+        this._ensureSelection();
+        const tag = button.dataset.tag;
+        const group = this._cur();
+        group.inc.delete(tag);
+        if (group.exc.has(tag)) group.exc.delete(tag); else group.exc.add(tag);
+        this._render();
+        return;
+      }
+      if (act === "fav-inc") {
+        this._ensureSelection();
+        const group = this._cur();
+        group.fav = !group.fav;
+        if (group.fav) group.favExc = false;
+        this._render();
+        return;
+      }
+      if (act === "fav-exc") {
+        this._ensureSelection();
+        const group = this._cur();
+        group.favExc = !group.favExc;
+        if (group.favExc) group.fav = false;
+        this._render();
+        return;
+      }
+      if (act === "g-select") {
+        this._ensureSelection();
+        this._group = Number(button.dataset.i) || 0;
+        this._render();
+        return;
+      }
+      if (act === "g-add") {
+        this._ensureSelection();
+        this._groups.push({ inc: new Set(), exc: new Set(), fav: false, favExc: false });
+        this._group = this._groups.length - 1;
+        this._render();
+        return;
+      }
+      if (act === "g-del") {
+        this._ensureSelection();
+        if (this._groups.length > 1) {
+          this._groups.splice(this._group, 1);
+          this._group = Math.max(0, this._group - 1);
+        }
+        this._render();
+        return;
+      }
+      if (act === "apply") { this._applyBuilder(); return; }
+      if (act === "clear") {
+        this._ensureSelection();
+        const group = this._cur();
+        group.inc.clear();
+        group.exc.clear();
+        group.fav = false;
+        group.favExc = false;
+        this._render();
+        return;
+      }
+      if (act === "fav" || act === "tv") {
+        const item = this._index && this._index.items.find((i) => i.id === button.dataset.id);
+        if (!item) return;
+        if (act === "fav") this._toggleFav(item); else this._sendToTv(item);
+        return;
+      }
+      return;
+    }
+
+    if (event.target.closest(".handle")) return;
+    const tile = event.target.closest(".tile");
+    if (tile && this._index) {
+      const item = this._index.items.find((i) => i.id === tile.dataset.id);
+      if (item) {
+        this._ensureSelection();
+        const tags = item.tags.map((t) => t.toLowerCase());
+        const hit = this._groups.findIndex((group) => (group.inc.size || group.fav) && this._groupMatches(group, tags, !!item.fav));
+        if (hit !== -1) this._group = hit;
+        this._openLightbox(item);
+      }
+      return;
+    }
+
+    if (event.target.classList && event.target.classList.contains("overlay")) {
+      if (event.target.dataset.panel === "lightbox") {
+        this._closeLightbox();
+        return;
+      }
+      this._view = null;
+      this._builder = false;
+      this._lightbox = null;
+      this._render();
+    }
+  }
+
+  getCardSize() {
+    return 5;
+  }
+}
+
+customElements.define("frame-art-browser", FrameArtBrowser);
+
+window.customCards = window.customCards || [];
+window.customCards.push({
+  type: "frame-art-browser",
+  name: "Frame Curator",
+  description: "Browse the art library by tag, keep one Frame's favourites, show art now and build its rotation rule.",
+  preview: false,
+});

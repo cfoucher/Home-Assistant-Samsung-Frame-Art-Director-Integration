@@ -12,7 +12,7 @@ from custom_components.samsung_frame_art_director.curator import ContentCurator
 
 
 async def test_tagging_action_uses_selected_entry_and_reports_result(hass):
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     await async_setup(hass, {})
     target = SimpleNamespace(entry=object(), runtime=SimpleNamespace(client=object()))
     with (
@@ -54,10 +54,6 @@ async def test_local_import_then_tag_preserves_favorites_and_existing_tags(hass,
     assert await api.async_get_untagged_local_art_paths() == [path]
     assert (library / "art.png").exists()
     assert not (inbox / "art.png").exists()
-    with patch.object(api, "async_upload_image", new_callable=AsyncMock) as upload:
-        assert await api.async_rotate_art()
-        upload.assert_awaited_once()
-        assert not await api.async_rotate_art(tags=["nature"])
     with api._get_db() as conn:
         conn.execute("UPDATE local_art SET is_favorite=1 WHERE file_path=?", (path,))
         before = dict(conn.execute("SELECT * FROM local_art").fetchone())
@@ -72,7 +68,14 @@ async def test_local_import_then_tag_preserves_favorites_and_existing_tags(hass,
     analyzer.analyze_image.assert_awaited_once()
     with api._get_db() as conn:
         after = dict(conn.execute("SELECT * FROM local_art").fetchone())
-    assert after == {**before, "tags": "nature", "description": "Trees"}
+    # Tagging is a library change, so the revision trigger bumps it.
+    assert after["revision"] > before["revision"]
+    assert after == {
+        **before,
+        "tags": "nature",
+        "description": "Trees",
+        "revision": after["revision"],
+    }
     assert not await api.async_tag_local_art(path, "replacement", "changed")
 
 

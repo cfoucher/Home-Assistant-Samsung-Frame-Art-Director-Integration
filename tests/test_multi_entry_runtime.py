@@ -13,6 +13,7 @@ from custom_components.samsung_frame_art_director import (
     async_setup,
     async_setup_entry,
     async_unload_entry,
+    frame_store,
 )
 from custom_components.samsung_frame_art_director.api import DeviceUnavailableError
 from custom_components.samsung_frame_art_director.const import DB_DIR, DB_FILE, DOMAIN
@@ -38,9 +39,7 @@ def _client(host: str) -> MagicMock:
         }
     )
     client.async_upload_image = AsyncMock(return_value=f"MY-{host}")
-    client.async_cleanup_storage = AsyncMock()
     client.async_purge_database = AsyncMock()
-    client.async_toggle_favorite = AsyncMock(return_value=True)
     client.async_disconnect = AsyncMock()
     return client
 
@@ -141,7 +140,7 @@ async def test_setup_migrates_legacy_database_into_entry_owned_database(
 
 async def test_unloading_one_frame_keeps_actions_for_the_remaining_runtime(hass):
     """An unloaded runtime cannot make the remaining Frame target ambiguous."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     first_entry = MockConfigEntry(
         domain=DOMAIN,
@@ -217,74 +216,9 @@ async def test_unloading_one_frame_keeps_actions_for_the_remaining_runtime(hass)
     second_client.async_purge_database.assert_not_awaited()
 
 
-async def test_websocket_library_selects_one_frame_by_config_entry_id(hass):
-    """The shared WebSocket command returns only the explicitly selected DB."""
-    first_entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={"host": "frame-a.local"},
-        unique_id="frame-websocket-a",
-    )
-    second_entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={"host": "frame-b.local"},
-        unique_id="frame-websocket-b",
-    )
-    first_entry.add_to_hass(hass)
-    second_entry.add_to_hass(hass)
-    first_client = _client("frame-a.local")
-    second_client = _client("frame-b.local")
-    first_client.async_get_library_data = AsyncMock(
-        return_value={"items": [{"id": "MY-SHARED-ID", "name": "A"}]}
-    )
-    second_client.async_get_library_data = AsyncMock(
-        return_value={"items": [{"id": "MY-SHARED-ID", "name": "B"}]}
-    )
-    first_entry.runtime_data = SamsungFrameRuntimeData(client=first_client)
-    second_entry.runtime_data = SamsungFrameRuntimeData(client=second_client)
-    hass.http = MagicMock()
-
-    with (
-        patch(
-            "homeassistant.components.websocket_api.async_register_command"
-        ) as register_command,
-        patch(
-            "custom_components.samsung_frame_art_director.media_source.signed_thumbnail_url",
-            return_value="/second-thumbnail",
-        ),
-    ):
-        assert await async_setup(hass, {})
-        websocket_command = register_command.call_args.args[1]
-        connection = MagicMock()
-        websocket_command(
-            hass,
-            connection,
-            {
-                "id": 1,
-                "type": f"{DOMAIN}/get_library",
-                "config_entry_id": second_entry.entry_id,
-            },
-        )
-        await hass.async_block_till_done()
-
-    first_client.async_get_library_data.assert_not_awaited()
-    second_client.async_get_library_data.assert_awaited_once_with()
-    connection.send_result.assert_called_once_with(
-        1,
-        {
-            "items": [
-                {
-                    "id": "MY-SHARED-ID",
-                    "name": "B",
-                    "thumbnail": "/second-thumbnail",
-                }
-            ]
-        },
-    )
-
-
 async def test_change_gallery_page_uses_renamed_controls_of_targeted_frame(hass):
     """Gallery paging follows stable entry ownership after entity renames."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -338,7 +272,7 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
     hass,
 ):
     """Targeted actions cannot leak calls or options between two Frames."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     first_entry = MockConfigEntry(
         domain=DOMAIN,
@@ -346,7 +280,6 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
         options={
             "matte_style": "shadowbox",
             "matte_color": "polar",
-            "cleanup_max_items": 11,
         },
         unique_id="frame-a",
     )
@@ -355,7 +288,6 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
         data={"host": "frame-b.local", "token": "SAVED"},
         options={
             "matte_style": "none",
-            "cleanup_max_items": 22,
         },
         unique_id="frame-b",
     )
@@ -407,32 +339,8 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
         source_file="/media/frame/library/tracked.png",
         tags=None,
     )
-    first_client.async_cleanup_storage.assert_awaited_once_with(
-        max_items=11,
-        max_age_days=None,
-        preserve_current=True,
-        only_integration_managed=True,
-        dry_run=False,
-    )
     second_client.async_read_local_art.assert_not_awaited()
     second_client.async_upload_image.assert_not_awaited()
-    second_client.async_cleanup_storage.assert_not_awaited()
-
-    first_client.async_cleanup_storage.reset_mock()
-    await hass.services.async_call(
-        DOMAIN,
-        "cleanup_storage",
-        {"entity_id": entity.entity_id},
-        blocking=True,
-    )
-    first_client.async_cleanup_storage.assert_awaited_once_with(
-        max_items=11,
-        max_age_days=None,
-        preserve_current=True,
-        only_integration_managed=True,
-        dry_run=False,
-    )
-    second_client.async_cleanup_storage.assert_not_awaited()
 
     await hass.services.async_call(
         DOMAIN,
@@ -447,9 +355,11 @@ async def test_targeted_actions_use_only_the_selected_frames_runtime_and_options
     await hass.services.async_call(
         DOMAIN,
         "toggle_favorite",
-        {"entity_id": entity.entity_id, "content_id": "MY-SHARED-ID"},
+        {"entity_id": entity.entity_id, "name": "shared.jpg"},
         blocking=True,
     )
 
-    first_client.async_toggle_favorite.assert_awaited_once_with("MY-SHARED-ID")
-    second_client.async_toggle_favorite.assert_not_awaited()
+    with closing(sqlite3.connect(first_db_path)) as connection:
+        assert frame_store.favorites(connection) == {"shared.jpg"}
+    with closing(sqlite3.connect(second_db_path)) as connection:
+        assert frame_store.favorites(connection) == set()

@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import sqlite3
+from functools import partial
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
@@ -10,70 +12,85 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 
+# Qualified: importing the ``library_runtime`` submodule rebinds that name
+# on this package, so the roles helper must not be imported bare.
+from . import migration, roles
+from .cache import CACHE_DIR
 from .const import (
-    CONF_INBOX_DIR,
     CONF_LIBRARY_DIR,
-    CONF_MATTE_COLOR,
-    CONF_MATTE_ENABLED,
-    CONF_MATTE_STYLE,
     CONF_RESIZE_MODE,
+    CONF_ROLE,
     CONF_SLIDESHOW_ENABLED,
-    CONF_SLIDESHOW_FILTER,
     CONF_SLIDESHOW_INTERVAL,
-    CONF_SLIDESHOW_SOURCE_PATH,
-    CONF_SLIDESHOW_SOURCE_TYPE,
-    DEFAULT_CLEANUP_DRY_RUN,
-    DEFAULT_CLEANUP_MAX_ITEMS,
-    DEFAULT_CLEANUP_ONLY_INTEGRATION_MANAGED,
-    DEFAULT_CLEANUP_PRESERVE_CURRENT,
-    DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
-    DEFAULT_MATTE_COLOR,
-    DEFAULT_MATTE_STYLE,
     DEFAULT_RESIZE_MODE,
     DEFAULT_SLIDESHOW_INTERVAL,
     DOMAIN,
-    MATTE_STYLE_NONE,
-    SLIDESHOW_SOURCE_FOLDER,
-    SLIDESHOW_SOURCE_TAGS,
+    KIND_LIBRARY,
+    ROLE_CLIENT,
     resolve_matte,
 )
 from .database import async_prepare_entry_database
 from .file_access import (
     UnsafeLocalPathError,
+    ensure_allowed_local_path,
     is_local_media_identifier,
     resolve_upload_source,
 )
+from .frame_runtime import TICK_DONE, TICK_UNKNOWN, FrameRuntime, windows_from_options
 from .ip_control_actions import (
     IP_CONTROL_ACTIONS,
     async_execute_ip_control_action,
 )
 from .log_safety import install_credential_log_filters
+from .playlist import current as playlist_current
 from .runtime import SamsungFrameConfigEntry, SamsungFrameRuntimeData
-from .targets import (
-    async_resolve_action_targets,
-    entry_entity_id,
-    loaded_frame_target,
-    loaded_frame_targets,
-)
+from .targets import async_resolve_action_targets, entry_entity_id
 
 # This integration is configured via the UI only (config entries), not YAML.
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+# The bulk_delete_blocked repair, worded for a refused Purge Database.
+ISSUE_PURGE_BLOCKED = "bulk_delete_blocked_purge"
+
 
 async def async_setup(hass: HomeAssistant, config) -> bool:
     """Set up domain-wide interfaces shared by every Frame entry."""
-    from .views import SamsungFrameThumbnailView
+    from .frontend import async_register_frontend
+    from .index import async_setup_index
+    from .share_api import register_share_views
 
-    hass.http.register_view(SamsungFrameThumbnailView(hass))
+    register_share_views(hass)
+    # The card index commands and the local thumbnail and image views.
+    async_setup_index(hass)
     _register_domain_actions(hass)
-    _register_domain_websocket(hass)
+    # The dashboard card ships with the integration.
+    await async_register_frontend(hass)
     return True
 
 
-PLATFORMS = ["media_player", "number", "switch", "select", "text", "image", "sensor"]
+PLATFORMS = ["media_player", "number", "switch", "select", "text", "image", "sensor", "button"]
+
+# Frame entities the playlist superseded: (platform, unique ID suffix).
+SUPERSEDED_ENTITIES = (
+    ("text", "slideshow_filter"),
+    ("select", "slideshow_source"),
+    ("switch", "favorites_filter"),
+)
+
+
+def _remove_superseded_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Drop registry entries of superseded frame entities. Idempotent."""
+    registry = er.async_get(hass)
+    for platform, suffix in SUPERSEDED_ENTITIES:
+        entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{entry.entry_id}_{suffix}")
+        if entity_id is not None:
+            _LOGGER.info("Removing superseded entity %s", entity_id)
+            registry.async_remove(entity_id)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -116,24 +133,6 @@ def _schedule_slideshow_retry(hass: HomeAssistant, entry: SamsungFrameConfigEntr
     runtime.retry_unsub = async_call_later(hass, SLIDESHOW_RETRY_SECONDS, _retry_tick)
 
 
-def _cleanup_params(entry: ConfigEntry, overrides=None) -> dict:
-    """Build one cleanup policy from config-entry options and call overrides."""
-    params = {
-        "max_items": entry.options.get("cleanup_max_items", DEFAULT_CLEANUP_MAX_ITEMS),
-        "max_age_days": entry.options.get("cleanup_max_age_days") or None,
-        "preserve_current": entry.options.get("cleanup_preserve_current", DEFAULT_CLEANUP_PRESERVE_CURRENT),
-        "only_integration_managed": entry.options.get(
-            "cleanup_only_integration_managed",
-            DEFAULT_CLEANUP_ONLY_INTEGRATION_MANAGED,
-        ),
-        "dry_run": entry.options.get("cleanup_dry_run", DEFAULT_CLEANUP_DRY_RUN),
-    }
-    for key, value in (overrides or {}).items():
-        if key in params:
-            params[key] = value
-    return params
-
-
 def _send_magic_packet(mac: str, broadcast_ips: list[str] | None = None) -> None:
     """Send a Wake-on-LAN magic packet to ``mac`` via UDP broadcast.
 
@@ -171,32 +170,8 @@ def _send_magic_packet(mac: str, broadcast_ips: list[str] | None = None) -> None
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Migrate old config entries to the current schema (idempotent)."""
-    if entry.version > 3:
-        # Downgrade not supported.
-        return False
-    if entry.version == 3:
-        return True
-
-    new_options = dict(entry.options or {})
-
-    # Legacy matte on/off switch -> matte style + color.
-    if CONF_MATTE_ENABLED in new_options and CONF_MATTE_STYLE not in new_options:
-        if new_options.get(CONF_MATTE_ENABLED):
-            new_options[CONF_MATTE_STYLE] = DEFAULT_MATTE_STYLE
-            new_options[CONF_MATTE_COLOR] = DEFAULT_MATTE_COLOR
-        else:
-            new_options[CONF_MATTE_STYLE] = MATTE_STYLE_NONE
-    new_options.pop(CONF_MATTE_ENABLED, None)
-
-    # Legacy slideshow_source_dir -> library_dir (only if customised).
-    legacy_dir = new_options.pop(CONF_SLIDESHOW_SOURCE_PATH, None)
-    if legacy_dir and legacy_dir != DEFAULT_LIBRARY_DIR and not new_options.get(CONF_LIBRARY_DIR):
-        new_options[CONF_LIBRARY_DIR] = legacy_dir
-
-    hass.config_entries.async_update_entry(entry, options=new_options, version=3)
-    _LOGGER.info("Migrated config entry %s to version 3", entry.entry_id)
-    return True
+    """Migrate old config entries to version 4 (see ``migration.py``)."""
+    return await migration.async_migrate_entry(hass, entry)
 
 
 def _enable_verbose_logging() -> None:
@@ -328,49 +303,6 @@ def _remote_filename(path: str) -> str:
     return filename
 
 
-def _register_domain_websocket(hass: HomeAssistant) -> None:
-    """Register the Gallery WebSocket command once for the integration."""
-    from homeassistant.components import websocket_api
-
-    @websocket_api.websocket_command(
-        {
-            vol.Required("type"): f"{DOMAIN}/get_library",
-            vol.Optional("config_entry_id"): str,
-        }
-    )
-    @websocket_api.async_response
-    async def websocket_get_library(hass, connection, msg):
-        targets = loaded_frame_targets(hass)
-        config_entry_id = msg.get("config_entry_id")
-        if config_entry_id:
-            target = loaded_frame_target(hass, config_entry_id)
-            if target is None:
-                connection.send_error(
-                    msg["id"],
-                    "frame_not_loaded",
-                    "The selected Samsung Frame is not loaded",
-                )
-                return
-            targets = [target]
-        elif len(targets) != 1:
-            connection.send_error(
-                msg["id"],
-                "target_required",
-                "config_entry_id is required unless exactly one Samsung Frame is loaded",
-            )
-            return
-
-        target = targets[0]
-        data = await target.runtime.client.async_get_library_data()
-        from .media_source import signed_thumbnail_url
-
-        for item in data.get("items", []):
-            item["thumbnail"] = signed_thumbnail_url(hass, target.entry.entry_id, item["id"])
-        connection.send_result(msg["id"], data)
-
-    websocket_api.async_register_command(hass, websocket_get_library)
-
-
 def _register_domain_actions(hass: HomeAssistant) -> None:
     """Register action handlers shared by every loaded Frame."""
 
@@ -475,13 +407,7 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                 )
                 if content_id:
                     content_ids.append(str(content_id))
-
-                # Run automatic cleanup (defaults from const)
-                # We do this asynchronously to not block the service return too long,
-                # though here we await it for simplicity as the user expects "done" state.
-                # If performance is an issue, we could fire a task.
-                await client.async_cleanup_storage(**_cleanup_params(target.entry))
-
+                # A one-off upload: the frame's next fill trims it.
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("upload_art failed on host=%s: %r", getattr(client, "host", "?"), err)
         if call.return_response:
@@ -569,90 +495,18 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         schema=vol.Schema({vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)}),
     )
 
-    async def _svc_rotate_art_now(call: ServiceCall) -> None:
-        tags = call.data.get("tags")
-        match_all = call.data.get("match_all", False)
-        source = call.data.get("source", "library")
-        requested_path = call.data.get("path")
-
-        _LOGGER.debug("Action rotate_art_now called: tags=%s match_all=%s source=%s path=%s", tags, match_all, source, requested_path)
-
-        tag_list = [t.strip() for t in tags.split(",")] if tags else None
-
-        targets = await async_resolve_action_targets(hass, call)
-        for target in targets:
-            client = target.runtime.client
-            matte = resolve_matte(target.entry.options)
-            try:
-                if source == "folder":
-                    path = requested_path or target.entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
-                    success = await client.async_rotate_from_folder(path, matte=matte)
-                    if success:
-                        _LOGGER.info("rotate_art_now(folder) success on host=%s", getattr(client, "host", "?"))
-                    else:
-                        _LOGGER.warning("rotate_art_now(folder) failed on host=%s", getattr(client, "host", "?"))
-                else:
-                    success = await client.async_rotate_art(tags=tag_list, match_all=match_all, matte=matte)
-                    if success:
-                        _LOGGER.info("rotate_art_now(library) success on host=%s", getattr(client, "host", "?"))
-                    else:
-                        _LOGGER.warning(
-                            "rotate_art_now(library) found no matches on host=%s for tags=%s", getattr(client, "host", "?"), tags
-                        )
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("rotate_art_now failed on host=%s: %r", getattr(client, "host", "?"), err)
-
-    hass.services.async_register(
-        DOMAIN,
-        "rotate_art_now",
-        _svc_rotate_art_now,
-        schema=vol.Schema(
-            {
-                vol.Optional("tags"): str,
-                vol.Optional("match_all"): bool,
-                vol.Optional("source"): vol.In(["library", "folder"]),
-                vol.Optional("path"): str,
-                vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list),
-            }
-        ),
-    )
-
-    async def _svc_cleanup_storage(call: ServiceCall) -> None:
-        targets = await async_resolve_action_targets(hass, call)
-        for target in targets:
-            client = target.runtime.client
-            params = _cleanup_params(target.entry, call.data)
-            _LOGGER.debug(
-                "Action cleanup_storage called for host=%s: %s",
-                getattr(client, "host", "?"),
-                params,
-            )
-            try:
-                summary = await client.async_cleanup_storage(**params)
-                _LOGGER.info("cleanup_storage summary on %s: %s", getattr(client, "host", "?"), summary)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("cleanup_storage failed on host=%s: %r", getattr(client, "host", "?"), err)
-
-    hass.services.async_register(
-        DOMAIN,
-        "cleanup_storage",
-        _svc_cleanup_storage,
-        schema=vol.Schema(
-            {
-                vol.Optional("max_items"): int,
-                vol.Optional("max_age_days"): int,
-                vol.Optional("preserve_current"): bool,
-                vol.Optional("only_integration_managed"): bool,
-                vol.Optional("dry_run"): bool,
-                vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list),
-            }
-        ),
-    )
-
     # Register Services
     async def async_service_handler(call: ServiceCall) -> None:
         """Handle service calls."""
+        # These act on the authoritative table and the mount: primary only.
+        library = roles.library_entry(hass)
+        if library is not None and library.data.get(CONF_ROLE) == ROLE_CLIENT:
+            raise ServiceValidationError("Only available on the library primary")
         targets = await async_resolve_action_targets(hass, call)
+        if call.service == "purge_database" and library is not None:
+            # The empty table replicates to every box: confirm, and keep a
+            # fresh export to restore from before deleting anything.
+            await _async_guard_purge(call)
         for target in targets:
             client = target.runtime.client
             if call.service == "process_inbox":
@@ -687,7 +541,9 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                 from .curator import ContentCurator
 
                 curator = ContentCurator(hass, target.entry, client)
-                result = await curator.async_sync_library()
+                result = await curator.async_sync_library(
+                    confirm_bulk_delete=bool(call.data.get("confirm_bulk_delete", False))
+                )
 
                 if result.get("error"):
                     persistent_notification.async_create(
@@ -716,40 +572,231 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                     title="Art Director",
                 )
 
+    async def _async_guard_purge(call: ServiceCall) -> None:
+        """Refuse a purge without confirmation, or when the export fails."""
+        from .curator import ISSUE_BULK_DELETE_BLOCKED
+        from .export import ExportScheduler
+
+        if not call.data.get("confirm_bulk_delete", False):
+            ir.async_create_issue(
+                hass,
+                DOMAIN,
+                ISSUE_BULK_DELETE_BLOCKED,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_PURGE_BLOCKED,
+            )
+            raise ServiceValidationError(
+                "Purge Database empties the library on every box. Nothing was "
+                "deleted; run it again with confirm_bulk_delete enabled"
+            )
+        primary = _require_primary()
+        exporter = getattr(primary, "exporter", None)
+        if not isinstance(exporter, ExportScheduler):
+            exporter = ExportScheduler(hass, primary)
+        if await exporter.async_export() is None:
+            raise ServiceValidationError(
+                "The library export before the purge failed or was refused (see "
+                "Repairs). Nothing was deleted"
+            )
+        ir.async_delete_issue(hass, DOMAIN, ISSUE_BULK_DELETE_BLOCKED)
+
     hass.services.async_register(DOMAIN, "process_inbox", async_service_handler)
     hass.services.async_register(DOMAIN, "sync_library", async_service_handler)
     hass.services.async_register(DOMAIN, "tag_untagged", async_service_handler)
     hass.services.async_register(DOMAIN, "purge_database", async_service_handler)
 
-    # New Favorites Services
+    def _require_primary():
+        """Return the loaded primary's state, or refuse the action."""
+        library = roles.library_entry(hass)
+        runtime = roles.library_runtime(hass)
+        primary = getattr(runtime, "primary", None)
+        if (
+            library is not None and library.data.get(CONF_ROLE) == ROLE_CLIENT
+        ) or primary is None:
+            raise ServiceValidationError("Only available on the library primary")
+        return primary
+
+    async def async_export_now(call: ServiceCall):
+        """Write the library export now; optionally past the shrink protection."""
+        from .export import ExportScheduler
+
+        primary = _require_primary()
+        exporter = getattr(primary, "exporter", None)
+        if not isinstance(exporter, ExportScheduler):
+            exporter = ExportScheduler(hass, primary)
+        path = await exporter.async_export(
+            accept_shrink=bool(call.data.get("accept_export_shrink", False))
+        )
+        return {
+            "exported": path is not None,
+            "path": str(path) if path is not None else None,
+        }
+
+    hass.services.async_register(
+        DOMAIN,
+        "export_now",
+        async_export_now,
+        schema=vol.Schema({vol.Optional("accept_export_shrink", default=False): cv.boolean}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    async def async_library_restore(call: ServiceCall):
+        """Rebuild the library from an export; replace the live DB only when asked."""
+        from pathlib import Path
+
+        from .const import DB_DIR
+        from .export import RESTORE_CHECK_FILE, restore_export
+        from .replica import REPLICA_FILE
+
+        primary = _require_primary()
+        source = call.data.get("source") or str(Path(primary.export_dir) / "library.json")
+        target = call.data.get("target") or hass.config.path(DB_DIR, RESTORE_CHECK_FILE)
+        try:
+            source_path = ensure_allowed_local_path(hass, source)
+            target_path = ensure_allowed_local_path(hass, target)
+        except UnsafeLocalPathError as err:
+            raise ServiceValidationError(str(err)) from err
+        live = Path(primary.db_path).resolve()
+        replica = Path(hass.config.path(DB_DIR, REPLICA_FILE)).resolve()
+        if target_path in (live, replica):
+            raise ServiceValidationError("The restore target must not be a live database")
+        replace_live = bool(call.data.get("replace_live", False))
+
+        async def _restore():
+            return await hass.async_add_executor_job(
+                restore_export,
+                source_path,
+                target_path,
+                primary.library_dir,
+                live if replace_live else None,
+            )
+
+        try:
+            if not replace_live:
+                return await _restore()
+            # Under the curator lock: a concurrent Sync Library would delete
+            # restored rows whose files it had already found missing.
+            from .curator import _curator_lock
+
+            async with _curator_lock(hass):
+                return await _restore()
+        except ValueError as err:
+            # ExportFormatError and json.JSONDecodeError.
+            raise ServiceValidationError(f"Cannot restore from {source}: {err}") from err
+        except (OSError, sqlite3.Error) as err:
+            raise ServiceValidationError(f"Restore failed: {err}") from err
+
+    hass.services.async_register(
+        DOMAIN,
+        "library_restore",
+        async_library_restore,
+        schema=vol.Schema(
+            {
+                vol.Optional("source"): cv.string,
+                vol.Optional("target"): cv.string,
+                vol.Optional("replace_live", default=False): cv.boolean,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    def _frame(target) -> FrameRuntime:
+        frame = target.runtime.frame
+        if frame is None:
+            raise ServiceValidationError("The Samsung Frame playlist is not ready")
+        return frame
+
+    async def async_toggle_favorite(call: ServiceCall) -> None:
+        for target in await async_resolve_action_targets(hass, call):
+            frame = _frame(target)
+            name = call.data.get("name") or playlist_current(frame.playlist())
+            if not name:
+                raise ServiceValidationError("No artwork named and the playlist is empty")
+            new_state = await frame.toggle_favorite(name)
+            persistent_notification.async_create(
+                hass,
+                f"{'Added to' if new_state else 'Removed from'} favorites: {name}",
+                title="Art Director",
+            )
+
+    hass.services.async_register(
+        DOMAIN,
+        "toggle_favorite",
+        async_toggle_favorite,
+        schema=vol.Schema(
+            {vol.Optional("name"): cv.string, vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)}
+        ),
+    )
+
+    async def async_playlist_action(call: ServiceCall) -> None:
+        name = call.data.get("name")
+        for target in await async_resolve_action_targets(hass, call):
+            frame = _frame(target)
+            try:
+                if call.service == "playlist_next":
+                    await frame.next()
+                elif call.service == "playlist_previous":
+                    await frame.previous()
+                elif call.service == "playlist_shuffle":
+                    await frame.shuffle()
+                elif call.service == "playlist_move":
+                    await frame.move(name, call.data["index"])
+                elif call.service == "playlist_play_next":
+                    await frame.play_next(name)
+                elif call.service == "playlist_move_to_end":
+                    await frame.move_to_end(name)
+                elif call.service == "show_now":
+                    await frame.show_now(name)
+                elif call.service == "trim_tv":
+                    await frame.trim_tv()
+            except ValueError as err:
+                raise ServiceValidationError(str(err)) from err
+
+    target_only = vol.Schema({vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)})
+    with_name = target_only.extend({vol.Required("name"): cv.string})
+    playlist_schemas = {
+        "playlist_next": target_only,
+        "playlist_previous": target_only,
+        "playlist_shuffle": target_only,
+        "trim_tv": target_only,
+        "playlist_move": with_name.extend(
+            {vol.Required("index"): vol.All(vol.Coerce(int), vol.Range(min=0))}
+        ),
+        "playlist_play_next": with_name,
+        "playlist_move_to_end": with_name,
+        "show_now": with_name,
+    }
+    for service, schema in playlist_schemas.items():
+        hass.services.async_register(DOMAIN, service, async_playlist_action, schema=schema)
+
+    async def async_set_rule(call: ServiceCall):
+        error = None
+        count = 0
+        for target in await async_resolve_action_targets(hass, call):
+            frame = _frame(target)
+            frame_error = await frame.set_rule(call.data["rule"])
+            error = error or frame_error
+            count += len(frame.playlist().names)
+        if error:
+            _LOGGER.info("set_rule: %s", error)
+        return {"error": error, "count": count}
+
+    hass.services.async_register(
+        DOMAIN,
+        "set_rule",
+        async_set_rule,
+        schema=vol.Schema(
+            {vol.Required("rule"): cv.string, vol.Optional(ATTR_ENTITY_ID): vol.Any(str, list)}
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
     async def async_fav_handler(call: ServiceCall) -> None:
         targets = await async_resolve_action_targets(hass, call)
         for target in targets:
             client = target.runtime.client
-            if call.service == "toggle_favorite":
-                content_id = call.data.get("content_id")
-                if not content_id:
-                    try:
-                        current = await client.async_get_current_art()
-                        content_id = current.get("content_id")
-                    except Exception:  # noqa: BLE001
-                        content_id = None
-                if content_id:
-                    new_state = await client.async_toggle_favorite(content_id)
-                    _LOGGER.debug(
-                        "Toggled favorite for %s on host=%s: %s",
-                        content_id,
-                        getattr(client, "host", "?"),
-                        new_state,
-                    )
-                    persistent_notification.async_create(
-                        hass,
-                        f"{'Added to' if new_state else 'Removed from'} favorites: {content_id}",
-                        title="Art Director",
-                    )
-                else:
-                    _LOGGER.warning("toggle_favorite: no content_id provided and no current artwork detected")
-            elif call.service == "delete_art":
+            if call.service == "delete_art":
                 content_id = call.data.get("content_id")
                 if content_id:
                     success = await client.async_delete_art(content_id)
@@ -761,13 +808,8 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                         )
                     else:
                         raise ServiceValidationError("Artwork is not a tracked local artwork or could not be deleted")
-            elif call.service == "rotate_favorites":
-                matte = resolve_matte(target.entry.options)
-                await client.async_rotate_art(source="favorites", matte=matte)
 
-    hass.services.async_register(DOMAIN, "toggle_favorite", async_fav_handler)
     hass.services.async_register(DOMAIN, "delete_art", async_fav_handler)
-    hass.services.async_register(DOMAIN, "rotate_favorites", async_fav_handler)
 
     # Service to change gallery page (Avoiding Jinja in frontend tap_action)
     async def async_change_page(call: ServiceCall) -> None:
@@ -807,7 +849,33 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
-    """Set up Samsung Frame Art Director from a config entry."""
+    """Set up a library entry or a frame entry."""
+    if roles.entry_kind(entry) == KIND_LIBRARY:
+        from .library_runtime import async_setup_library
+
+        return await async_setup_library(hass, entry)
+    # A frame migrated from version 3 creates the library entry from its
+    # stashed settings; the new entry is set up before this returns.
+    await migration.async_ensure_library(hass, entry)
+    if roles.library_runtime(hass) is None:
+        # Library setup reloads waiting frames once it is loaded.
+        raise ConfigEntryNotReady("library entry not loaded")
+    return await _async_setup_frame(hass, entry)
+
+
+async def _async_current_content_id(client) -> str | None:
+    """The content ID on screen, or None when the TV does not say."""
+    try:
+        state = await client.async_get_state()
+    except Exception as err:  # noqa: BLE001 - only a cursor hint
+        _LOGGER.debug("Current artwork unknown: %r", err)
+        return None
+    content_id = state.get("content_id") if isinstance(state, dict) else None
+    return str(content_id) if content_id else None
+
+
+async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
+    """Set up one frame (TV) entry."""
     _LOGGER.info("Setting up Samsung Frame Art Director for host=%s", entry.data.get("host"))
 
     # Import here to avoid blocking config_flow import on package import
@@ -859,18 +927,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry)
     except Exception:  # noqa: BLE001
         pass
 
-    # Best-effort: create the inbox/library folders so users can drop images
-    # immediately without first running a service.
-    try:
-        import os as _os
-
-        for _d in (
-            entry.options.get(CONF_INBOX_DIR) or DEFAULT_INBOX_DIR,
-            entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR,
-        ):
-            _os.makedirs(_d, exist_ok=True)
-    except Exception:  # noqa: BLE001
-        _LOGGER.debug("Could not pre-create media folders", exc_info=True)
+    # The inbox and library folders belong to the library primary, which
+    # creates them at its own setup.
 
     # Initialize with the persisted ConfigEntry identity. The pairing file path
     # is retained only so an obsolete config-flow token file can be removed
@@ -895,6 +953,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry)
 
     client.set_token_persister(_persist_token)
     client.set_resize_mode(entry.options.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE))
+    # Uploads from these folders are library items: the frame cache, plus the
+    # library folders uploads came from before the frame cache existed.
+    library = roles.library_runtime(hass)
+    library_config = roles.library_entry(hass)
+    name_dirs = [
+        str(library.cache.root) if library is not None else str(CACHE_DIR),
+        DEFAULT_LIBRARY_DIR,
+        entry.options.get(CONF_LIBRARY_DIR),
+        library_config.options.get(CONF_LIBRARY_DIR) if library_config else None,
+    ]
+    client.set_name_dirs(name_dirs)
 
     # Provide DB path for cleanup service (directory may not exist yet)
     try:
@@ -925,17 +994,46 @@ async def async_setup_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry)
         new_data = {**entry.data, "token": client.token}
         hass.config_entries.async_update_entry(entry, data=new_data)
 
-    entry.runtime_data = SamsungFrameRuntimeData(client=client)
+    if library is None:
+        await client.async_disconnect()
+        raise ConfigEntryNotReady("library entry not loaded")
+    if entry.data.get(migration.CONF_MIGRATE_FRAME_DATA):
+        # Once, before the playlist loads: the v3 selection becomes the playlist.
+        await migration.async_migrate_frame_data(
+            hass,
+            entry,
+            frame_db=entry_db_path,
+            library_db=library.primary.db_path if library.primary is not None else local_db_path,
+            current_content_id=await _async_current_content_id(client),
+            name_dirs=name_dirs,
+        )
+    # Load before registering: the sync must never see an unloaded (empty)
+    # playlist, or its needed set would evict this frame's cache window.
+    frame = FrameRuntime(hass, entry, client, library, entry_db_path)
+    frame.set_windows(windows_from_options(entry.options))
+    try:
+        await frame.async_load()
+    except Exception as err:  # noqa: BLE001
+        await client.async_disconnect()
+        raise ConfigEntryNotReady(f"Frame playlist could not be loaded: {err}") from err
+    frame.restart_timer = partial(_reload_slideshow_timer, hass, entry)
+    entry.runtime_data = SamsungFrameRuntimeData(client=client, frame=frame)
+    library.register_frame(entry.entry_id, frame)
+    _remove_superseded_entities(hass, entry)
 
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         await _reload_slideshow_timer(hass, entry)
     except Exception:
+        library.unregister_frame(entry.entry_id)
         try:
+            await frame.async_shutdown()
             await client.async_disconnect()
         finally:
             entry.runtime_data = None
         raise
+    # The cache window follows this frame from now on.
+    library.sync.request_run()
 
     # Register update listener to reload entry when options change
     entry.async_on_unload(entry.add_update_listener(async_update_options))
@@ -950,26 +1048,44 @@ async def async_update_options(hass: HomeAssistant, entry: SamsungFrameConfigEnt
     # If connection-critical options were in 'options', we would check them here.
 
     # Re-apply runtime client preferences
-    entry.runtime_data.client.set_resize_mode(entry.options.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE))
+    runtime = entry.runtime_data
+    if runtime is None:
+        return
+    runtime.client.set_resize_mode(entry.options.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE))
 
-    # Reload slideshow timer directly
-    await _reload_slideshow_timer(hass, entry)
+    # Window sizes apply in place (a no-op when the entity already applied them).
+    if runtime.frame is not None:
+        runtime.frame.apply_windows(windows_from_options(entry.options))
+
+    # Restart the slideshow timer only when its settings changed: any other
+    # option write (windows, matte, ...) must not push the next tick back.
+    if _timer_settings(entry) != runtime.timer_settings:
+        await _reload_slideshow_timer(hass, entry)
 
     # We do NOT request a config entry reload, which prevents the "unavailable" blip.
     # Note: If you add options that require restart (like mac address), handle them here.
 
 
+def _timer_settings(entry: SamsungFrameConfigEntry) -> tuple:
+    """The options the slideshow timer depends on: (interval, enabled)."""
+    return (
+        entry.options.get(CONF_SLIDESHOW_INTERVAL, DEFAULT_SLIDESHOW_INTERVAL),
+        entry.options.get(CONF_SLIDESHOW_ENABLED, False),
+    )
+
+
 async def _reload_slideshow_timer(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> None:
     """Start or stop the slideshow timer based on options."""
     runtime = entry.runtime_data
+    if runtime is None:
+        return
 
     # Cancel existing timer if any
     if runtime.timer_unsub:
         runtime.timer_unsub()
         runtime.timer_unsub = None
 
-    interval = entry.options.get(CONF_SLIDESHOW_INTERVAL, DEFAULT_SLIDESHOW_INTERVAL)
-    enabled = entry.options.get(CONF_SLIDESHOW_ENABLED, False)
+    interval, enabled = runtime.timer_settings = _timer_settings(entry)
 
     if interval > 0 and enabled:
         _LOGGER.info("Starting slideshow timer for %s every %s minutes", entry.title, interval)
@@ -984,7 +1100,7 @@ async def _reload_slideshow_timer(hass: HomeAssistant, entry: SamsungFrameConfig
 
 
 async def _run_slideshow_job(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> None:
-    """Pick a random image from source_dir and upload it."""
+    """Advance this frame's playlist once, unless a tick is still running."""
     runtime = entry.runtime_data
     client = runtime.client
 
@@ -1002,96 +1118,31 @@ async def _run_slideshow_job(hass: HomeAssistant, entry: SamsungFrameConfigEntry
 
 
 async def _do_slideshow_rotation(hass: HomeAssistant, entry: ConfigEntry, client) -> None:
-    """Perform a single slideshow rotation (guarded by ``_run_slideshow_job``)."""
+    """Perform a single playlist tick (guarded by ``_run_slideshow_job``)."""
     # Capture runtime once, before any await: an unload during the Art Mode
     # read must not bring the runtime back from the dead to reset the counter.
     runtime = entry.runtime_data
-    if runtime is None:
+    if runtime is None or runtime.frame is None:
         return
-    # Check if TV is in Art Mode. Do not interrupt movies or wake a fully powered off TV.
-    # An unknown status (None) means the TV did not answer: schedule a retry so a
-    # single unanswered read does not skip the whole slideshow interval.
-    try:
-        status = await client.async_get_artmode_status()
-    except Exception as e:
-        _LOGGER.debug("Slideshow skipped: Could not determine Art Mode status: %s", e)
+    # A tick never interrupts live TV or wakes a powered-off TV: when Art Mode
+    # is not on the cursor holds. An unknown status (None) means the TV did
+    # not answer: retry, so one unanswered read does not skip the interval.
+    result = await runtime.frame.tick()
+    if result == TICK_UNKNOWN:
+        _LOGGER.debug("Slideshow tick deferred: Art Mode status unknown")
         _schedule_slideshow_retry(hass, entry)
         return
-    if status not in ("on", "true", "1"):
-        _LOGGER.debug("Slideshow skipped: TV is not in Art Mode (status=%s)", status)
-        if status is None:
-            _schedule_slideshow_retry(hass, entry)
-        return
-    runtime.slideshow_retries = 0
-
-    source_type = entry.options.get(CONF_SLIDESHOW_SOURCE_TYPE, SLIDESHOW_SOURCE_FOLDER)
-    filter_val = entry.options.get(CONF_SLIDESHOW_FILTER)
-    matte = resolve_matte(entry.options)
-
-    # --- NEW LOGIC: Respect Dashboard Filters ---
-    # 1. Favorites Filter
-    fav_entity_id = entry_entity_id(hass, entry, "switch", "favorites_filter")
-    fav_switch = hass.states.get(fav_entity_id) if fav_entity_id else None
-    fav_only = fav_switch and fav_switch.state == "on"
-
-    # 2. Text/Tag Filter
-    text_entity_id = entry_entity_id(hass, entry, "text", "slideshow_filter")
-    text_filter = hass.states.get(text_entity_id) if text_entity_id else None
-    tags_filter = []
-    neg_filter = []
-
-    if text_filter and text_filter.state not in (None, "unknown", "", "unavailable"):
-        # Split by comma if multiple tags
-        raw_tags = [t.strip() for t in text_filter.state.split(",")]
-        for t in raw_tags:
-            if t.startswith("-") and len(t) > 1:
-                neg_filter.append(t[1:])
-            elif t:
-                tags_filter.append(t)
-
-    # If any dashboard filter is active, override the default options
-    if fav_only or tags_filter or neg_filter:
-        _LOGGER.debug(f"Slideshow: Using Dashboard filters (Fav={fav_only}, Tags={tags_filter}, Exclude={neg_filter})")
-        await client.async_rotate_art(
-            tags=tags_filter, negative_tags=neg_filter, source="favorites" if fav_only else "library", matte=matte
-        )
-        # Cleanup and exit early (skip default logic)
-        try:
-            await client.async_cleanup_storage(**_cleanup_params(entry))
-        except Exception:
-            pass
-        return
-    # --------------------------------------------
-
-    library_dir = entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
-
-    # Fallback if filter is empty but path exists (legacy)
-    if not filter_val and source_type == SLIDESHOW_SOURCE_FOLDER:
-        filter_val = entry.options.get(CONF_SLIDESHOW_SOURCE_PATH, library_dir)
-
-    if source_type == SLIDESHOW_SOURCE_FOLDER:
-        path = filter_val or library_dir
-        await client.async_rotate_from_folder(path, matte=matte)
-    elif source_type == SLIDESHOW_SOURCE_TAGS:
-        tags = [t.strip() for t in filter_val.split(",")] if filter_val else []
-        if tags:
-            await client.async_rotate_art(tags=tags, matte=matte)
-        else:
-            _LOGGER.warning("Slideshow: Tags source selected but no tags configured")
-    else:
-        # All Library
-        await client.async_rotate_art(match_all=True, matte=matte)
-
-    # Force cleanup to keep integration-managed TV storage within the configured
-    # limit. Manual and Art Store images are never deletion-eligible.
-    try:
-        await client.async_cleanup_storage(**_cleanup_params(entry))
-    except Exception as e:
-        _LOGGER.warning("Slideshow cleanup failed: %s", e)
+    if result == TICK_DONE:
+        runtime.slideshow_retries = 0
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> bool:
-    """Unload a config entry."""
+    """Unload a library entry or a frame entry."""
+    if roles.entry_kind(entry) == KIND_LIBRARY:
+        from .library_runtime import async_unload_library
+
+        return await async_unload_library(hass, entry)
+
     _LOGGER.info("Unloading Samsung Frame Art Director")
 
     runtime = entry.runtime_data
@@ -1105,6 +1156,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         try:
+            frame = runtime.frame
+            if frame is not None:
+                frame.library.unregister_frame(entry.entry_id)
+                await frame.async_shutdown()
             await runtime.client.async_disconnect()
         finally:
             entry.runtime_data = None

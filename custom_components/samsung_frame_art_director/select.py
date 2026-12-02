@@ -16,7 +16,6 @@ from .const import (
     CONF_MATTE_ENABLED,
     CONF_MATTE_STYLE,
     CONF_SLIDESHOW_INTERVAL,
-    CONF_SLIDESHOW_SOURCE_TYPE,
     DEFAULT_ENABLE_ART_SETTINGS,
     DEFAULT_MATTE_COLOR,
     DEFAULT_MATTE_STYLE,
@@ -26,9 +25,6 @@ from .const import (
     MATTE_STYLE_NONE,
     MATTE_STYLES,
     SLIDESHOW_INTERVAL_PRESETS,
-    SLIDESHOW_SOURCE_FOLDER,
-    SLIDESHOW_SOURCE_LIBRARY,
-    SLIDESHOW_SOURCE_TAGS,
 )
 from .runtime import SamsungFrameConfigEntry
 
@@ -44,7 +40,6 @@ async def async_setup_entry(
     _LOGGER.debug("Setting up select platform for entry: %s", entry.entry_id)
     client = entry.runtime_data.client
     entities = [
-        SamsungFrameSlideshowSourceSelect(entry),
         SamsungFrameMatteStyleSelect(entry),
         SamsungFrameMatteColorSelect(entry),
         SamsungFrameSlideshowIntervalSelect(entry),
@@ -52,44 +47,6 @@ async def async_setup_entry(
     if entry.options.get(CONF_ENABLE_ART_SETTINGS, DEFAULT_ENABLE_ART_SETTINGS):
         entities.append(SamsungFrameMotionTimerSelect(entry, client))
     async_add_entities(entities, True)
-
-
-class SamsungFrameSlideshowSourceSelect(SelectEntity):
-    """Select entity to choose slideshow source type."""
-
-    _attr_has_entity_name = True
-    _attr_entity_category = EntityCategory.CONFIG
-    _attr_name = "Slideshow Source"
-    _attr_icon = "mdi:source-branch"
-    _attr_options = [SLIDESHOW_SOURCE_FOLDER, SLIDESHOW_SOURCE_TAGS, SLIDESHOW_SOURCE_LIBRARY]
-
-    def __init__(self, entry: ConfigEntry) -> None:
-        """Initialize the select entity."""
-        self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_slideshow_source"
-        # Use duid for device identifiers to ensure all platforms group together
-        device_id = entry.data.get(CONF_DUID) or entry.entry_id
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device_id)},
-            name=entry.title,
-            manufacturer="Samsung",
-            model="The Frame",
-        )
-
-    @property
-    def current_option(self) -> str | None:
-        """Return the selected entity option."""
-        return self._entry.options.get(CONF_SLIDESHOW_SOURCE_TYPE, SLIDESHOW_SOURCE_FOLDER)
-
-    async def async_select_option(self, option: str) -> None:
-        """Change the selected option."""
-        new_data = {**self._entry.options}
-        new_data[CONF_SLIDESHOW_SOURCE_TYPE] = option
-        
-        self.hass.config_entries.async_update_entry(
-            self._entry, options=new_data
-        )
-        self.async_write_ha_state()
 
 
 class SamsungFrameMatteStyleSelect(SelectEntity):

@@ -44,6 +44,39 @@ def ensure_allowed_local_path(
     return candidate
 
 
+LIBRARY_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+def library_unreadable_reason(
+    hass: HomeAssistant, library_dir: str | os.PathLike[str]
+) -> str | None:
+    """Blocking: return why the library directory cannot be trusted, or None.
+
+    Deletions propagate to every box, so a missing mount must never look
+    like a library whose files were all removed; long jobs over the library
+    use the same check before touching any file.
+    """
+    try:
+        trusted = ensure_allowed_local_path(hass, library_dir)
+    except UnsafeLocalPathError as err:
+        return str(err)
+    if not trusted.exists():
+        return "the folder does not exist"
+    if not trusted.is_dir():
+        return "the path is not a folder"
+    try:
+        with os.scandir(trusted) as entries:
+            has_image = any(
+                Path(entry.name).suffix.lower() in LIBRARY_IMAGE_SUFFIXES
+                for entry in entries
+            )
+    except OSError as err:
+        return f"the folder cannot be read: {err.strerror or err}"
+    if not has_image:
+        return "the folder holds no images"
+    return None
+
+
 def resolve_upload_source(hass: HomeAssistant, source: str) -> Path:
     """Resolve the documented local upload aliases inside the trusted roots."""
     expanded = os.path.expanduser(source)

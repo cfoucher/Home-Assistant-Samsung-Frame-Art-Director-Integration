@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from urllib.parse import unquote
 
 from homeassistant.components import media_source
 from homeassistant.components.media_player import MediaPlayerEntity
@@ -15,11 +16,10 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from .cache import check_name
 from .compat import create_entry_coordinator
-from .const import CONF_DUID, DOMAIN, resolve_matte
-from .media_source import split_media_identifier
+from .const import CONF_DUID, DOMAIN
 from .runtime import SamsungFrameConfigEntry
-from .targets import loaded_frame_target
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,8 +64,8 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
 
     async_add_entities([SamsungFrameMediaPlayer(hass, entry, coordinator)])
-    # NOTE: the set_artmode / upload_art / rotate_art_now services are registered
-    # as domain services in __init__.py (with WoL / power-key / matte / cleanup
+    # NOTE: the set_artmode / upload_art / playlist services are registered
+    # as domain services in __init__.py (with WoL / power-key / matte
     # handling) and target this entity via services.yaml. They are intentionally
     # not registered as entity-platform services here to avoid a duplicate,
     # divergent implementation.
@@ -141,32 +141,27 @@ class SamsungFrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         )
 
     async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
-        """Upload and display a library image selected from the Media panel."""
+        """Show a library image selected from the Media panel now (Show now)."""
         if not media_source.is_media_source_id(media_id):
             raise HomeAssistantError("Only Home Assistant media-source items are supported")
         sourced = MediaSourceItem.from_uri(self.hass, media_id, None)
         if sourced.domain != DOMAIN:
             raise HomeAssistantError("Only Samsung Frame Art library items can be sent to the Frame")
 
-        from urllib.parse import unquote
-
-        source_entry_id, media_id = split_media_identifier(
-            unquote(sourced.identifier)
-        )
-        source_client = self._client
-        if source_entry_id:
-            source_target = loaded_frame_target(self.hass, source_entry_id)
-            if source_target is None:
-                raise HomeAssistantError(
-                    "The artwork's source Samsung Frame is not loaded"
-                )
-            source_client = source_target.runtime.client
-        artwork = await source_client.async_read_local_art(media_id)
-        if not artwork:
-            raise HomeAssistantError("Artwork is not in the tracked local library")
-
-        await self._client.async_upload_image(
-            artwork["data"],
-            matte=resolve_matte(self._entry.options),
-            source_file=artwork["path"],
-        )
+        name = unquote(sourced.identifier or "")
+        try:
+            check_name(name)
+        except ValueError as err:
+            raise HomeAssistantError("Not a library item") from err
+        frame = self._entry.runtime_data.frame
+        if frame is None:
+            raise HomeAssistantError("This Frame's playlist runtime is not ready")
+        try:
+            shown = await frame.show_now(name)
+        except ValueError as err:  # includes ArtworkDecodeError
+            raise HomeAssistantError(f"Cannot show {name}: {err}") from err
+        if not shown:
+            raise HomeAssistantError(
+                f"Cannot show {name} now: Art Mode is off, or the image is not "
+                "available or could not be uploaded"
+            )

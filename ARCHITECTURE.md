@@ -3,7 +3,7 @@
 > **Audience:** contributors and AI coding agents working on this integration.
 > For installation and end-user usage, see the [README](README.md).
 
-This document explains *how* the Samsung Frame Art Director integration is put
+This document explains *how* the Frame Curator integration is put
 together and — just as importantly — *why* it is built the way it is. A large
 fraction of the code exists to survive Samsung's undocumented, model-dependent,
 and frequently-flaky internal WebSocket API. Before "simplifying" any of the
@@ -30,51 +30,53 @@ confirmed on the **Q65LS03DAU**; other models/years may differ.
 
 Core capabilities:
 
+- One **library entry** per Home Assistant, role **primary** (holds the images
+  and the authoritative SQLite tag table, serves the share API) or **client**
+  (reads a primary's share API with a key).
+- Any number of **frame entries**, one per TV, each with its own rule, ordered
+  playlist, favourites, prefetch windows and settings.
 - Toggle Art Mode on/off **with state verification**.
 - Upload local images or fetch trusted HTTP(S) image URLs (auto
   center-cropped/resized to 3840×2160).
-- Maintain a **local SQLite library** of art with AI-generated tags.
-- **Rotate** displayed art on a schedule, filtered by tags / favorites / folder.
-- **Clean up** the TV's limited internal storage.
+- AI tagging of imported images on the primary.
+- **Prefetch** the playlist's next items to the TV and **trim** the
+  integration's own uploads it no longer needs.
+- A flat JSON **export** of the tags and a restore from it.
 - Request explicit IP Control panel power-on, power-off, or reboot after pairing.
-- Expose a **gallery sensor** + dashboard for browsing/managing art.
+- A bundled dashboard card (`custom:frame-art-browser`) pinned to one frame.
 
 ---
 
 ## 2. High-level architecture
 
 ```
-┌──────────────────────── Home Assistant ────────────────────────┐
-│                                                                 │
-│   Config / Options flow ──► ConfigEntry (host, token, options)  │
-│            │                                                    │
-│            ▼                                                    │
-│   __init__.py  (setup, services, slideshow timer, WS API)       │
-│      │             │                │             │             │
-│      ▼             ▼                ▼             ▼             │
-│  Entities      Services        Slideshow      Curator           │
-│ (media_player, (set_artmode,    timer         (process_inbox,   │
-│  image, switch, upload_art,    (_run_         sync_library)     │
-│  select, number, rotate_*,      slideshow_         │            │
-│  text, sensor)  cleanup, IP     job)               ▼            │
-│                 power/reboot)                      │            │
-│      │             │                │         ai.py             │
-│      └─────────────┴────────────────┘   (Gemini/OpenAI/Claude)  │
-│                    │                               │            │
-│                    ▼                               ▼            │
-│         api.py: SamsungFrameClient        Gemini / OpenAI /     │
-│         (async facade + SQLite DB)        Anthropic REST APIs   │
-│                    │                                            │
-└────────────────────┼────────────────────────────────────────────┘
-                     │  samsungtvws (sync art() in executor)
-                     ▼
-        Samsung Frame TV  (WebSocket :8002/:8001, encrypted :8000)
-        └─ paired-on-demand endpoint: HTTPS JSON-RPC :1516/:1515 (ip_control.py)
-                     ▲
-   /media/frame/inbox │ /media/frame/library  (HA filesystem)
+┌────────────── Home Assistant (primary) ──────────────┐      ┌──── Home Assistant (client) ────┐
+│                                                      │      │                                  │
+│  library entry (role primary)                        │      │  library entry (role client)     │
+│   ├─ art_library.db: local_art (authoritative)       │      │                                  │
+│   ├─ curator.py + ai.py: inbox import, tagging       │      │                                  │
+│   ├─ thumbs.py, export.py                            │      │                                  │
+│   └─ share_api.py  /api/.../share/{library,image,    │◄─────┤  share_client.py  (HTTPS, key)   │
+│        thumb}  (own bearer-key check)                │  ▲   │                                  │
+│            ▲ loopback, internal key                  │  │   │                                  │
+│  sync.py ──┘ → replica.db + /media/frameart_cache    │  │   │  sync.py → replica.db + cache    │
+│            │                                         │ nginx│            │                     │
+│            ▼                                         │      │            ▼                     │
+│  frame entries: frame_runtime.py (playlist, windows, │      │  frame entries (same code)       │
+│   fill, trim, tick) → api.py SamsungFrameClient      │      │   → api.py SamsungFrameClient    │
+└──────────────────────────┬───────────────────────────┘      └───────────────┬──────────────────┘
+                           │ samsungtvws (sync art() in executor)              │
+                           ▼                                                   ▼
+          Samsung Frame TV (WebSocket :8002/:8001, encrypted :8000; IP Control :1516/:1515)
 ```
 
-Two external boundaries dominate the design:
+The roles differ only in where the library table comes from and who may write
+it. Every frame, on either role, reads library rows from the local replica and
+image files from the local frame cache, both filled by the same sync from a
+share API. The primary's own frames reach that API over loopback with an
+internal key, so the client path is exercised daily on the primary.
+
+Three external boundaries dominate the design:
 
 1. **The TV** — runtime operations currently reach it through `samsungtvws`.
    IP Control is a separate dependency-free protocol boundary, constructed only
@@ -85,8 +87,13 @@ Two external boundaries dominate the design:
    pairing. `SamsungTVWS.art()` creates a separate Art App child connection;
    that channel is intentionally opened without the remote-control token and
    closed before the parent TV client.
-2. **The AI provider** — Gemini (default), OpenAI, or Anthropic, reached over
-   HTTPS for image → tag analysis. Optional; only used by the curator.
+2. **The share API** — `HomeAssistantView`s under
+   `/api/samsung_frame_art_director/share/` with `requires_auth = False` and
+   their own bearer-key check. Clients reach it through a reverse proxy that
+   exposes only that prefix.
+3. **The AI provider** — Gemini (default), OpenAI, or Anthropic, reached over
+   HTTPS for image → tag analysis. Optional; only used by the curator on the
+   primary.
 
 ---
 
@@ -95,40 +102,116 @@ Two external boundaries dominate the design:
 ```
 custom_components/samsung_frame_art_director/
 ├── __init__.py        # Setup, teardown, service & WS-API registration, slideshow timer
-├── api.py             # SamsungFrameClient: the core TV facade + SQLite library DB (~1.8k lines)
-├── database.py        # Shared local-art + per-entry TV-state DB paths/migration
+├── roles.py           # Which entry is the library (kind/role) and which are frames
+├── library_runtime.py # Library entry runtime: replica, cache, sync, primary duties
+├── library_db.py      # Authoritative local_art revisions (triggers, tombstones, change sets)
+├── replica.py         # library_replica.db: the sync's local copy, read by frames/card/media
+├── share_api.py       # Primary: share views (library, image, thumb) with key check
+├── share_auth.py      # Client keys: create, hash, verify, last-seen
+├── share_client.py    # Every box: HTTP client for a share API (loopback or remote)
+├── sync.py            # LibrarySync (replica + cache) and RevisionWatcher (primary)
+├── cache.py           # FrameCache: /media/frameart_cache, verified downloads, eviction
+├── export.py          # library.json export, shrink protection, restore
+├── thumbs.py          # Primary: 420 px thumbnails and sha256 backfill
+├── frame_store.py     # Per-frame DB tables: playlist, frame_state, frame_favorite, shown
+├── playlist.py        # Pure playlist operations (recompute, shuffle, move, advance)
+├── windows.py         # Pure TV / cache window planning around the cursor
+├── frame_runtime.py   # FrameRuntime: tick, Next/Previous, fill, trim, rule
+├── rules.py           # Rule grammar: "a+b-c, favorites"
+├── index.py           # Card index WS commands + local thumbnail/image views
+├── frontend.py        # Serves the card and registers its Lovelace resource
+├── www/               # The dashboard card (frame-art-browser.js)
+├── migration.py       # Entry migration v2/v3 → v4 and the one-time frame data move
+├── repairs.py         # "Apply the rule now" repair flow after migration
+├── api.py             # SamsungFrameClient: the core TV facade + per-frame SQLite access
+├── database.py        # Entry-owned DB paths and preparation
 ├── bridge.py          # Pairing/handshake + port/method selection (used by config_flow)
 ├── ip_control.py      # Isolated HTTPS JSON-RPC power client
 ├── ip_control_pairing.py # User-initiated port fallback + token acquisition
 ├── ip_control_actions.py # Explicit targeted power actions + HA error mapping
-├── config_flow.py     # Pairing UI, zeroconf discovery, reauth, reconfigure, options
+├── config_flow.py     # Library/frame menu, pairing, discovery, reauth, reconfigure, options
 ├── curator.py         # ContentCurator: inbox processing & library sync (AI tagging)
 ├── ai.py              # Provider registry + Gemini/OpenAI/Anthropic analyzer adapters
 ├── const.py           # Constants, option keys, defaults
 ├── file_access.py     # Canonical local-path boundary, opaque IDs, image MIME types
-├── views.py           # HTTP view serving local thumbnails to the dashboard
 ├── media_source.py    # Media Source provider (browse library in the Media panel)
-├── sensor.py          # Gallery library sensor (+ gallery page number)
+├── sensor.py          # Art library + playlist sensors (frame), Library Sync (library)
+├── button.py          # Next, Previous, Shuffle, Trim TV now
+├── text.py            # The frame's rotation rule
 ├── image.py           # Live "current artwork" preview entity
 ├── media_player.py    # Main control entity (power/art-mode status)
-├── switch.py          # slideshow_enabled, gallery_favorites_only, auto-brightness
-├── select.py          # slideshow source; matte style/color; motion timer
-├── number.py          # slideshow interval, gallery page, brightness, color temp, motion sensitivity
-├── text.py            # free-text slideshow/tag filter
+├── switch.py          # slideshow_enabled, auto-brightness
+├── select.py          # interval presets; matte style/color; motion timer
+├── number.py          # slideshow interval, TV/HA windows, gallery page, Art Mode settings
 ├── services.yaml      # Service schemas (UI metadata)
 ├── runtime.py         # Typed ConfigEntry runtime ownership
 ├── targets.py         # Target/registry resolution for loaded Frames
-├── strings.json       # config/options flow strings
-├── translations/en.json
+├── strings.json       # config/options flow and repair strings
+├── translations/      # en.json, de.json
 ├── manifest.json      # domain, version, requirements (samsungtvws>=3.0.5)
 └── icon.png
-examples/dashboard.yaml # Reference 3-column gallery dashboard
-docs/ARCHITECTURE.md    # (this file)
+examples/frame-art-dashboard.yaml # Example dashboard for one frame
+ARCHITECTURE.md         # (this file)
 ```
 
 ---
 
 ## 4. Module reference
+
+### Library and sharing modules
+
+- **`roles.py`** — one domain, two entry kinds: `entry.data["kind"]` is
+  `library` or `frame`; the library carries `role` (`primary`/`client`).
+  Helpers find the library entry, its runtime and the frame entries.
+- **`library_runtime.py`** — `async_setup_library` builds the replica, the
+  `FrameCache`, a `ShareClient` (loopback with the internal key on the
+  primary; the configured URL and key on a client) and the `LibrarySync`. On
+  the primary it also prepares `art_library.db`, publishes the share context,
+  starts the `RevisionWatcher`, the `ExportScheduler` and the thumbnail/hash
+  backfill. Option changes that need it (role, URL, key, paths, cap,
+  interval) reload the entry; client-key changes do not.
+- **`library_db.py`** — SQLite triggers stamp every insert, update and delete
+  of `local_art` with a monotonically increasing `revision`; deletes leave a
+  tombstone in `local_art_deleted`. Writers outside the integration are
+  tracked too. `changes_since(epoch, revision)` produces a change set; a new
+  epoch (after a restore) forces a full resync.
+- **`replica.py`** — `library_replica.db` on every box: one row per artwork
+  name, written only by the sync, read by frames, the card index and the
+  media browser.
+- **`share_api.py` / `share_auth.py` / `share_client.py`** — the primary's
+  views (`library[?since=]` with ETag, `image/<name>`, `thumb/<name>`); keys
+  stored as SHA-256 digests in the library options and compared in constant
+  time, with a per-key last-seen time; the client that sends
+  `Authorization: Bearer` and never logs the key. Names are validated against
+  the DB before any file access.
+- **`sync.py`** — one run: fetch and apply the change set, notify frames so
+  playlists recompute, compute the needed set (the union of every frame's
+  cache window), download missing files, evict the rest. A failed change-set
+  fetch leaves everything untouched. `RevisionWatcher` polls `max(revision)`
+  once a minute on the primary and triggers the sync and the export.
+- **`cache.py`** — `/media/frameart_cache`: downloads go to
+  `<name>.<pid>.part`, are checked for size and sha256 and moved into place
+  with `os.replace`. Thumbnails live in `thumbs/` with an LRU cap. The GB cap
+  is a safety limit.
+- **`export.py`** — `library.json` plus 30 dated copies in the export folder,
+  debounced after changes and nightly; an export that shrank sharply goes to a
+  `library-suspect-*` file and raises a repair. `restore_export` rebuilds a
+  check DB and can replace the live table.
+- **`thumbs.py`** — 420 px thumbnails beside the library and `sha256` in
+  `local_art`, for new imports and as a one-time resumable backfill.
+
+### Frame modules
+
+- **`frame_store.py`** — per-frame tables in `art_library_<entry>.db`.
+- **`playlist.py` / `windows.py`** — pure functions; see [§6](#rotation--slideshow).
+- **`frame_runtime.py`** — `FrameRuntime` owns one frame's playlist, rule,
+  favourites and windows, and drives tick, Next/Previous, Show now, fill and
+  trim through `SamsungFrameClient`. It reads files only from the frame cache.
+- **`rules.py`** — the rule grammar, ported from the former `frameart_media`
+  helper.
+- **`index.py` / `frontend.py`** — the card's index over WebSocket, the local
+  thumbnail and image views, and the card's static path and Lovelace resource.
+- **`migration.py` / `repairs.py`** — see [Config-entry migration](#config_flowpy).
 
 ### `api.py` — `SamsungFrameClient`
 
@@ -155,9 +238,9 @@ Responsibilities:
   without moving the authenticated remote channel.
 - **Art Mode** — `async_set_artmode()`, `async_get_artmode_status()`.
 - **Upload** — `async_preprocess_image()` (Pillow resize/crop), `async_upload_image()`.
-- **Rotation** — `async_rotate_art()` (DB-driven, tag/favorite filtered),
-  `async_rotate_from_folder()`, `async_rotate_art_now()` (older mode-based variant),
-  `_async_select_image_id()`.
+- **Select** — `async_select_content()` (an image already on the TV),
+  `_async_select_image_id()`. `async_upload_image(select=False)` prefetches
+  without changing what is shown.
 - **Preview** — `async_get_current_art()` (current content id + thumbnail bytes,
   5-second monotonic cache measured from completion). Concurrent callers check
   the cache again under the Art lock; successful and failed downloads are both
@@ -167,12 +250,13 @@ Responsibilities:
   reset the receive budget. Worker draining and Art serialization remain unchanged.
 - **Library DB** — schema init/migration (`_ensure_db()`), tracking, favorites,
   delete, dedup, stale-cleanup, purge, and the gallery data query.
-- **TV storage cleanup** — `async_cleanup_storage()`.
+- **TV storage** — `async_reconcile_on_tv()`, `async_delete_content()` (one
+  call; never the current image; nothing when the current image is unknown).
 - **Diagnostics** — `async_art_diagnostics()`.
 
 A single `asyncio.Lock` (`self._art_lock`) serializes every "art channel"
 operation, including reads/polling, previews, settings, upload, select,
-diagnostics, and cleanup, so concurrent calls don't collide on the TV's single
+diagnostics, and trim, so concurrent calls don't collide on the TV's single
 WebSocket art channel.
 
 ### `bridge.py`
@@ -199,21 +283,31 @@ or modify any WebSocket Art Mode behavior.
 
 ### `config_flow.py`
 
-- **`SamsungFrameConfigFlow`** — probes the host, picks a port, sets a unique id
-  from the DUID, and runs either the standard pairing step or the encrypted PIN
-  step (selected by model-name prefix `H`/`J`).
-- **`OptionsFlowHandler`** — setup-time, rarely-changed config only: AI
-  provider/keys/model, folders, image fit, cleanup, Wake-on-LAN, verbose
-  logging. All fields are **optional** (nothing required) and grouped into
-  collapsible **sections** (`data_entry_flow.section`) with proper selectors.
-  Because sections return data **nested** under each section key, `async_step_init`
-  **flattens** the payload (driven by `OPTION_SECTIONS`) and merges it into
-  existing options so entity-managed keys are preserved. Slideshow/matte/favorites
-  live as **entities**, not here. Option changes are hot-applied (slideshow timer +
-  resize mode) **without** a full entry reload, to avoid an "unavailable" blip.
-- **Config-entry migration** — `async_migrate_entry` in `__init__.py` upgrades to
-  `VERSION = 3`: legacy `matte_enabled` → `matte_style`/`matte_color`, legacy
-  `slideshow_source_dir` → `library_dir`. Idempotent; guarded on version.
+- **`SamsungFrameConfigFlow`** (`VERSION = 4`) — the first step is a menu:
+  **Add the library** (then primary or client; one library per Home
+  Assistant, unique ID `library`) or **Add a frame** (aborts until a library
+  exists). The client step validates the URL and key with one change-set
+  request. The frame step probes the host, picks a port, sets a unique id
+  from the DUID, and runs either the standard pairing step or the encrypted
+  PIN step (selected by model-name prefix `H`/`J`).
+- **`OptionsFlowHandler`** — for a frame: image fit, Wake-on-LAN/power key,
+  Art Mode setting entities and verbose logging, in collapsible
+  **sections** (`data_entry_flow.section`), flattened on save (driven by
+  `OPTION_SECTIONS`) and merged so entity-managed keys are preserved.
+  Slideshow, interval, matte, windows and favourites live as **entities**.
+  For the library: a menu with AI tagging, folders and client keys (primary)
+  or URL/key and cache/sync (client).
+- **Config-entry migration** — `migration.async_migrate_entry` upgrades to
+  version 4. Version 3 entries become frames; the first hands its library
+  options to a stash from which `async_ensure_library` creates the primary
+  library entry through an import flow at that frame's setup. Superseded
+  options are dropped and `_remove_superseded_entities` deletes the
+  `slideshow_filter` text, slideshow source select and favourites-only switch
+  registry entries. `async_migrate_frame_data` then turns the rows tagged
+  `current rotation` into the playlist, reads it back, strips the marker,
+  copies favourites and copies `input_text.frame_art_rule` (held as a
+  pending rule behind the `rule_differs` repair when it would select
+  something else). Idempotent; guarded on version and on per-frame state.
 
 ### `curator.py` — `ContentCurator`
 
@@ -229,74 +323,63 @@ see [§8](#8-ai-tagging-layer).
 
 ### Entity platforms
 
-All entities are thin and read from / write to either the `ConfigEntry.options`
-or the `SamsungFrameClient`. Every entity uses `_attr_has_entity_name = True` and
-attaches to the one device via `DeviceInfo` keyed on the DUID. Behaviour-config
-entities (slideshow source/interval/filter/enabled, matte style/color,
-favorites-only, gallery page) are marked `EntityCategory.CONFIG` so they group
-under *Configuration* on the device page; the actual controls (media_player,
-art preview, brightness, color temperature) stay primary. Notable:
+All entities are thin and read from / write to either the `ConfigEntry.options`,
+the `FrameRuntime` or the `SamsungFrameClient`. Every entity uses
+`_attr_has_entity_name = True`. Frame entities attach to the TV's device (keyed
+on the DUID); the library entry has its own *Frame Curator library* device with
+the **Library Sync** sensor. Behaviour-config entities (slideshow
+interval/enabled, windows, matte style/color, gallery page) are marked
+`EntityCategory.CONFIG`. Notable:
 
 - `media_player.py` — primary entity; exposes `art_mode_status` attribute.
 - `image.py` — serves `async_get_current_art()` bytes as a camera-style preview.
-- `sensor.py` — `..._art_library`: state = item count, `items` attribute = one
-  bounded gallery page for the dashboard.
+- `text.py` — `..._rotation_rule`; a state change calls `FrameRuntime.set_rule`.
+- `button.py` — Next, Previous, Shuffle, Trim TV now.
+- `sensor.py` — `..._playlist` (length, cursor, current, presence counts),
+  `..._art_library` (replica count + one bounded gallery page).
 
 ---
 
 ## 5. Data model (SQLite)
 
-The database model deliberately has two scopes:
+All databases live in `<config>/samsung_frame_director/`.
 
-- `<config>/samsung_frame_director/art_library.db` owns the shared `local_art`
-  table because the files on Home Assistant belong to the installation, not to
-  one TV.
-- `<config>/samsung_frame_director/art_library_<config-entry-id>.db` owns the
-  `art_library` table for one Frame. This keeps Samsung content IDs, TV
-  presence, favorites, and cleanup state isolated even when two TVs return the
-  same ID.
+| File | Where | Tables | Written by |
+|---|---|---|---|
+| `art_library.db` | primary only | `local_art` (authoritative), `local_art_deleted`, `library_meta` | curator, tag scripts, restore |
+| `library_replica.db` | every box | the replica rows plus the last applied `(epoch, revision)` | the sync only |
+| `art_library_<entry_id>.db` | one per frame | `art_library`, `playlist`, `frame_state`, `frame_favorite`, `shown` | the frame |
 
-On the first start after this change, `database.py` copies the former shared DB
-into each entry-owned database with SQLite's backup API and an atomic rename,
-then removes `local_art` from that copy. The original remains the shared local
-library and a recovery source. The client attaches it to each short-lived
-per-entry connection so existing queries can combine local files with the
-selected TV's state. Config-entry setup eagerly prepares and migrates both
-schemas through `async_initialize_database()` so a broken DB stops setup
-visibly; public DB operations still call `_ensure_db()` defensively.
+### `local_art` — the authoritative library (primary)
 
-There are **two tables**, and understanding the split is key:
-
-### `local_art` — source of truth for the library
-
-Rows represent **image files on the HA filesystem** (in `/media/frame/library`),
-tagged by AI. This is what the gallery sensor, dashboard, and rotation primarily
-read from.
-
-The filesystem path remains the database key but is never exposed as a media or
-thumbnail identifier. Public gallery items use a stable opaque `local-…` ID;
-every read or delete resolves that ID back through `local_art`, canonicalizes the
-path, and verifies it remains below an allowed Home Assistant media/config root.
+Rows represent **image files in the library folder**. Frames never read this
+table; they read the replica.
 
 | column | meaning |
 |---|---|
-| `file_path` (PK) | absolute path on the HA filesystem |
-| `tags` | comma-separated AI tags |
-| `description` | raw AI description text |
-| `processed_at` | ISO timestamp |
+| `file_path` (PK) | absolute path on the primary's filesystem |
+| `name` | the file name, the artwork's identity on every box |
+| `tags` | comma-separated tags (real tags only; no marker tag) |
+| `description` | AI description text |
+| `processed_at` | ISO timestamp; new matching items are appended in this order |
 | `width`, `height`, `file_size` | probed metadata |
-| `is_favorite` | 0/1 (added by migration) |
+| `sha256` | content hash, checked by every download |
+| `revision` | stamped by triggers on every change |
+| `is_favorite` | legacy; no longer used for selection |
+
+The filesystem path is never exposed as a media or thumbnail identifier, and
+no share API parameter reaches the filesystem without a name lookup.
 
 ### `art_library` — what's tracked *on the TV*
 
 Rows represent **content uploaded to / present on the TV** (Samsung content ids
-like `MY-C0002_…`). Used for rotation of already-uploaded art and for storage
-cleanup (`on_tv`, favorites, age).
+like `MY-C0002_…`), with a `name` column linking an upload to its library name.
+Only rows here are ever trimmed, so art the integration did not upload is never
+deleted.
 
-The columns the code actually reads/writes are: `content_id` (PK), `tags`,
-`source_file` (the local file it came from, enabling instant high-res preview),
-`is_favorite`, `created_at`, `last_displayed_at`, `on_tv`, `deleted_at`,
-`category`, plus `width`/`height`.
+The columns the code reads/writes are: `content_id` (PK), `name`, `tags`,
+`source_file`, `is_favorite`, `created_at`, `last_displayed_at`, `on_tv`,
+`deleted_at`, `category`, plus `width`/`height`.
 
 > 🛠 **Maintaining `_ensure_db()`.** The `CREATE TABLE art_library` statement
 > declares exactly the column set above, and a guarded `ALTER TABLE ADD COLUMN`
@@ -304,20 +387,12 @@ The columns the code actually reads/writes are: `content_id` (PK), `tags`,
 > place (idempotently). **If you add a column the code uses, add it in *both*
 > places** — the `CREATE TABLE` (for fresh installs) and an
 > `if "<col>" not in existing_cols` migration (for existing installs).
-> Databases created by a much older schema (`date_added`/`last_seen`/`source`)
-> keep those old columns as harmless leftovers; their values are copied into
-> `created_at`/`last_displayed_at`/`source_file`. Existing source identities are
-> canonicalized once in place, and the SQLite `user_version` records that data
-> migration without deleting rows.
 
-### Why two tables?
+### Per-frame playlist tables
 
-`local_art` = "what this HA installation has on disk and could show on any
-Frame". `art_library` = "what is currently/previously on this TV's limited
-internal storage". Rotation can either
-re-select something already on the TV (`art_library`, fast) or upload a local
-file (`local_art`, slower). Cleanup operates on `art_library` to free TV space
-while preserving favorites and the currently-displayed image.
+`playlist(position, name)` with dense positions, `frame_state` (`cursor`,
+`rule`, migration flags, `pending_rule`), `frame_favorite(name)` and
+`shown(name, shown_at)`. See `frame_store.py`.
 
 ---
 
@@ -447,32 +522,32 @@ The `upload_art` service obtains the source bytes, then calls
 3. **Add untracked** files present on disk but absent from the DB (AI-tagged).
    Phases 1–2 run even without an API key; phase 3 needs the analyzer.
 
+Primary only, and only on the authoritative table and the mount; nothing runs
+it against a frame cache. Because deletions propagate to every box, phase 2
+does nothing when the library folder is missing, empty or unreadable, and
+deletes nothing (raising a repair) when more than 20 rows or 5% would go,
+unless called with `confirm_bulk_delete: true`.
+
 ### Rotation / Slideshow
 
 - Timer: `_reload_slideshow_timer()` registers `async_track_time_interval`
   when slideshow is enabled and interval > 0.
-- `_run_slideshow_job()` **skips unless the TV is in Art Mode** (don't interrupt
-  a movie or wake a powered-off TV), then honors live **dashboard filters**
-  (favorites switch, free-text tag filter incl. `-negative` tags) before falling
-  back to the configured source type (folder / tags / library).
-- `async_rotate_art()` gathers candidates from both tables, fuzzy-matches tags
-  (substring, any/all), optionally restricts to favorites, then picks a random
-  winner. For TV items it re-selects; for local items it uploads. It **retries**
-  on stale local entries (file deleted out from under the DB).
+- `_run_slideshow_job()` runs one `FrameRuntime.tick()` (`frame_runtime.py`).
+  A tick advances the frame's playlist and shows that item: select by content
+  ID when uploaded, else upload from the frame cache (fetching the file first),
+  else skip forward to the next item on the TV or cached. When the TV answers
+  that Art Mode is off the cursor holds; an unanswered read is retried.
+- After each display, fill and trim run in the background while Art Mode is
+  on: missing TV-window items are uploaded unselected, then tracked uploads
+  outside the window (not current, not favourites) are deleted.
 
-### Cleanup TV storage
+### TV storage
 
-`async_cleanup_storage()` reads the TV's current + available content and always
-restricts deletion candidates to rows with a non-empty `source_file` (proof of
-integration upload provenance). Missing or unreadable provenance fails closed,
-so manual *My Photos* and Art Store items cannot be deleted. It **preserves
-favorites and the current image**, applies optional age and `max_items` limits
-(counting only deletion-eligible integration uploads and deleting oldest first),
-then deletes via `delete_list` (fallback: per-id `delete`) and reconciles the
-`on_tv` flags in the DB. If current art is unknown initially or at the final
-pre-delete check, it deletes nothing. `dry_run` follows that same planning path.
-Saved cleanup options are used consistently after uploads, slideshows, and the
-manual cleanup action unless that action explicitly overrides a value.
+`windows.plan_tv()` decides what stays: the current image, the TV window ahead,
+the back buffer and the frame's favourites. Only uploads the integration tracks
+by name in `art_library` are ever deleted, so manual *My Photos* and Art Store
+items are never touched. `async_delete_content()` rereads the current image and
+deletes nothing if it is unknown, then reconciles the `on_tv` flags.
 
 ---
 
@@ -552,13 +627,13 @@ and keep the debug logging — it is the only diagnostic tool users have.
   returning
   `{tags, description, provider, model, duration}` or `{error}`.
 - `GeminiAnalyzer` — Google Gemini via REST over Home Assistant's shared aiohttp
-  session, default model `gemini-2.5-flash`. The API key travels in the
+  session, default model `gemini-3.5-flash-lite`. The API key travels in the
   `x-goog-api-key` header, never in the request URL or analyzer state.
   Prompts for ~15 keywords including weather/lighting/mood.
 - `OpenAIAnalyzer` — OpenAI vision through Chat Completions over the same shared
-  aiohttp session; the configured model defaults to `gpt-4o`.
+  aiohttp session; the configured model defaults to `gpt-4.1-mini`.
 - `AnthropicAnalyzer` — Claude vision through the Messages endpoint, defaulting
-  to `claude-haiku-4-5-20251001`; Anthropic's smaller direct-request image limit
+  to `claude-haiku-5-5`; Anthropic's smaller direct-request image limit
   is enforced before submission.
 - All adapters receive one shared JSON tag/description contract and normalize
   responses to the same result shape.
@@ -599,16 +674,19 @@ deliberately does **not** register entity-platform services for the same names
 (it would double-register and diverge); it only implements the native
 `turn_on`/`turn_off` Art-Mode toggle.
 
-A **WebSocket command** `samsung_frame_art_director/get_library` and the
-`SamsungFrameThumbnailView` HTTP view feed the example gallery dashboard. The
-command accepts `config_entry_id` and requires it when multiple Frames are
-loaded; thumbnail routes include the same entry ID. The
-gallery is also exposed via the `..._art_library` sensor's `items` attribute for
-template/auto-entities use. Thumbnail requests require Home Assistant
-authentication; gallery and Media Source results carry short-lived signed paths
-so browser image requests work without exposing an unauthenticated endpoint.
+The dashboard card (`www/frame-art-browser.js`) reads one frame's index over
+the **WebSocket commands** `samsung_frame_art_director/frames` and
+`samsung_frame_art_director/index` (`index.py`); each card is pinned to one
+frame with `frame: media_player.<frame>`. It finds the frame's entities through
+the entity registry (`config/entity_registry/get_entries` gives their unique
+IDs, `<entry_id>_<suffix>`) and sets the rule with the `set_rule` action, whose
+response (`error`, `count`) drives its notices. The gallery is also exposed via the `..._art_library` sensor's `items`
+attribute for template use. Thumbnail and image requests require
+Home Assistant authentication; the index, gallery and Media Source results
+carry signed paths so browser image requests work without exposing an
+unauthenticated endpoint.
 The full user-facing service/entity catalog is in
-the [README](README.md#-services).
+the [README](README.md#-actions).
 
 ---
 
@@ -625,8 +703,8 @@ the [README](README.md#-services).
   successor.
 - SQLite is accessed with short-lived per-call connections inside executor jobs
   (`_get_db()` / `sqlite3.connect`), avoiding cross-thread connection sharing.
-  `_get_db()` attaches the shared local-art DB to the selected Frame's isolated
-  TV-state DB.
+  `_get_db()` attaches the library DB to the selected Frame's isolated
+  TV-state DB; frame selection itself reads only the replica.
 - Network calls use explicit client timeouts plus an aggregate timeout, either
   `_async_run_blocking_contained()` for synchronous TV calls or
   `aiohttp.ClientTimeout` for HTTP (typically 10–120s).
@@ -638,12 +716,11 @@ the [README](README.md#-services).
 - **`art_library` schema is two-place** — `CREATE TABLE` *and* the `ALTER`
   migrations must stay in sync (see [§5](#5-data-model-sqlite)). Adding a column
   in only one place silently breaks either fresh installs or upgrades.
-- **`async_rotate_art_now()` legacy modes.** Its `library` and `aware` modes are
-  unimplemented no-ops; the live rotation path is `async_rotate_art()` /
-  `async_rotate_from_folder()`. Don't confuse the two.
 - **Configured media paths.** `/media/frame/inbox` and `/media/frame/library`
-  are defaults. The options flow can override both; every resolved path still
-  has to remain under Home Assistant's allowed config/media roots.
+  are defaults. The library options can override both; thumbnails and the
+  export default to `.thumbs` and `.export` beside the library folder. Every
+  resolved path still has to remain under Home Assistant's allowed
+  config/media roots. The frame cache is always `/media/frameart_cache`.
 - **Verbose logging on by default.** `diagnostics_verbose` defaults to `True`
   and bumps several loggers to DEBUG; this is deliberate for field debugging.
 - **Per-model variance.** Anything in [§7](#7-the-resilience-layer) may behave
@@ -671,9 +748,11 @@ the [README](README.md#-services).
   python3 -m py_compile custom_components/samsung_frame_art_director/*.py
   python3 -c "import json,glob; [json.load(open(f)) for f in glob.glob('custom_components/samsung_frame_art_director/**/*.json', recursive=True)]"
   ```
-- **Versioning:** bump `manifest.json` `version` on user-facing changes.
+- **Versioning:** semantic versions from `2.0.0`; bump `manifest.json`
+  `version` on user-facing changes and tag `vX.Y.Z` to match (see `docs/local/release.md`).
 - **Automated tests:** `pytest` covers service behavior, TV-client boundaries,
-  preprocessing, tag filtering, and DB helpers; Ruff and pytest run in CI.
+  preprocessing, rules, playlists, windows, share auth, sync, export and
+  migration; `node --test tests/js/` covers the card. Ruff and pytest run in CI.
 - **Logs are the primary debugging tool** — filter HA logs by
   `samsung_frame_art_director`. Keep the existing debug breadcrumbs intact.
 </content>

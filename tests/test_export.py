@@ -1,0 +1,568 @@
+"""Flat JSON export of the library, restore from it, and the export scheduler."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
+
+from custom_components.samsung_frame_art_director import async_setup
+from custom_components.samsung_frame_art_director.const import (
+    CONF_KIND,
+    CONF_ROLE,
+    DOMAIN,
+    KIND_LIBRARY,
+    ROLE_CLIENT,
+)
+from custom_components.samsung_frame_art_director.export import (
+    ExportScheduler,
+    ExportShrunk,
+    restore_export,
+    sample_diff,
+    write_export,
+)
+from custom_components.samsung_frame_art_director.library_db import (
+    changes_since,
+    current_epoch,
+    max_revision,
+    prepare_library_database,
+)
+
+NOW = datetime(2026, 12, 1, 3, 30, tzinfo=UTC)
+
+
+def _make_db(path: Path, library_dir: str, count: int = 3) -> None:
+    prepare_library_database(str(path))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        for i in range(count):
+            conn.execute(
+                "INSERT INTO local_art (file_path, tags, description, processed_at,"
+                " width, height, file_size, sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"{library_dir}/img{i}.jpg",
+                    f"tag{i},nature",
+                    f"Description {i}",
+                    f"2026-11-0{i + 1} 10:00:00",
+                    3840,
+                    2160,
+                    1000 + i,
+                    f"{i:064x}",
+                ),
+            )
+
+
+def _rows(path: Path) -> list[dict]:
+    with closing(sqlite3.connect(path)) as conn:
+        return changes_since(conn, None, None).rows
+
+
+def test_export_round_trip_restore_matches(tmp_path):
+    library_dir = str(tmp_path / "FrameArt" / "library")
+    db = tmp_path / "art_library.db"
+    _make_db(db, library_dir)
+    export_dir = tmp_path / "FrameArt" / ".export"  # created on demand
+
+    written = write_export(str(db), export_dir, NOW)
+
+    assert written == export_dir / "library.json"
+    data = json.loads(written.read_text(encoding="utf-8"))
+    with closing(sqlite3.connect(db)) as conn:
+        assert data["epoch"] == current_epoch(conn)
+        assert data["revision"] == max_revision(conn)
+    assert data["format"] == 1
+    assert datetime.fromisoformat(data["generated"]) == NOW
+    assert data["rows"] == _rows(db)
+    assert len(data["rows"]) == 3
+    dated = export_dir / "library-20261201.json"
+    assert json.loads(dated.read_text(encoding="utf-8")) == data
+    assert not list(export_dir.glob("*.part"))
+
+    target = tmp_path / "check" / "restore-check.db"
+    result = restore_export(written, target, library_dir)
+
+    assert result == {"rows": 3, "target_rows": 3, "sample_diff": []}
+    rebuilt = _rows(target)
+    strip = [{k: v for k, v in row.items() if k != "revision"} for row in rebuilt]
+    assert strip == [{k: v for k, v in row.items() if k != "revision"} for row in data["rows"]]
+    with closing(sqlite3.connect(target)) as conn:
+        paths = sorted(row[0] for row in conn.execute("SELECT file_path FROM local_art"))
+    assert paths == [f"{library_dir}/img{i}.jpg" for i in range(3)]
+
+    # The diff reports what differs, capped at 20 entries.
+    other = [dict(row) for row in data["rows"]]
+    other[0]["tags"] = "changed"
+    del other[2]
+    diff = sample_diff(data["rows"], other)
+    assert {"name": "img0.jpg", "field": "tags", "export": "tag0,nature", "target": "changed"} in diff
+    assert {"name": "img2.jpg", "field": "row", "export": "present", "target": "missing"} in diff
+    many = [{**row, "name": f"n{i}"} for i, row in enumerate(data["rows"] * 10)]
+    assert len(sample_diff(many, [])) == 20
+
+    # A name that is a path never reaches file_path.
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({**data, "rows": [{**data["rows"][0], "name": "../evil.jpg"}]}))
+    with pytest.raises(ValueError, match="malformed"):
+        restore_export(bad, tmp_path / "bad.db", library_dir)
+
+
+def test_export_retention_30(tmp_path):
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=1)
+    export_dir = tmp_path / ".export"
+    export_dir.mkdir()
+    (export_dir / "unrelated.json").write_text("{}")
+
+    for day in range(35):
+        write_export(str(db), export_dir, NOW + timedelta(days=day))
+    # A second write the same day replaces that day's copy.
+    write_export(str(db), export_dir, NOW + timedelta(days=34, hours=5))
+
+    dated = sorted(p.name for p in export_dir.glob("library-*.json"))
+    assert len(dated) == 30
+    assert dated[0] == (NOW + timedelta(days=5)).strftime("library-%Y%m%d.json")
+    assert dated[-1] == (NOW + timedelta(days=34)).strftime("library-%Y%m%d.json")
+    latest = json.loads((export_dir / "library.json").read_text(encoding="utf-8"))
+    assert datetime.fromisoformat(latest["generated"]) == NOW + timedelta(days=34, hours=5)
+    assert (export_dir / "unrelated.json").exists()
+    assert not list(export_dir.glob("*.part"))
+
+
+def _install_primary(hass, tmp_path, count: int = 3):
+    config = tmp_path / "config"
+    config.mkdir()
+    hass.config.config_dir = str(config)
+    library_dir = str(config / "FrameArt" / "library")
+    db = config / "samsung_frame_director" / "art_library.db"
+    db.parent.mkdir()
+    _make_db(db, library_dir, count)
+    export_dir = config / "FrameArt" / ".export"
+    runtime = hass.data[DOMAIN]["library_runtime"]
+    runtime.primary = SimpleNamespace(
+        db_path=str(db), library_dir=library_dir, export_dir=str(export_dir)
+    )
+    return db, export_dir, library_dir
+
+
+async def test_restore_replace_rotates_epoch(hass, tmp_path):
+    db, export_dir, library_dir = _install_primary(hass, tmp_path)
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    await hass.async_add_executor_job(write_export, str(db), export_dir, NOW)
+    exported = _rows(db)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        old_epoch = current_epoch(conn)
+        old_revision = max_revision(conn)
+        conn.execute("DELETE FROM local_art WHERE name = 'img1.jpg'")
+        conn.execute("UPDATE local_art SET tags = 'lost' WHERE name = 'img0.jpg'")
+
+    # A check run leaves the live DB alone.
+    check = await hass.services.async_call(
+        DOMAIN, "library_restore", {}, blocking=True, return_response=True
+    )
+    assert check == {"rows": 3, "target_rows": 3, "sample_diff": []}
+    assert (Path(hass.config.path("samsung_frame_director", "restore-check.db"))).exists()
+    assert len(_rows(db)) == 2
+
+    result = await hass.services.async_call(
+        DOMAIN, "library_restore", {"replace_live": True}, blocking=True, return_response=True
+    )
+
+    assert result["rows"] == 3 and result["target_rows"] == 3
+    assert result["sample_diff"] == []
+    backup = db.with_name("art_library.db.pre-restore")
+    assert sorted(r["name"] for r in _rows(backup)) == ["img0.jpg", "img2.jpg"]
+    restored = _rows(db)
+    assert [{k: v for k, v in r.items() if k != "revision"} for r in restored] == [
+        {k: v for k, v in r.items() if k != "revision"} for r in exported
+    ]
+    with closing(sqlite3.connect(db)) as conn:
+        assert current_epoch(conn) != old_epoch
+        assert min(r["revision"] for r in restored) > old_revision
+        triggers = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
+        }
+        paths = sorted(row[0] for row in conn.execute("SELECT file_path FROM local_art"))
+    assert triggers == {"local_art_rev_ins", "local_art_rev_upd", "local_art_rev_del"}
+    assert paths == [f"{library_dir}/img{i}.jpg" for i in range(3)]
+
+
+async def test_restore_refused_on_client_and_for_live_target(hass, tmp_path):
+    db, _export_dir, _library_dir = _install_primary(hass, tmp_path)
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    with pytest.raises(ServiceValidationError, match="live database"):
+        await hass.services.async_call(
+            DOMAIN, "library_restore", {"target": str(db)}, blocking=True, return_response=True
+        )
+    MockConfigEntry(
+        domain=DOMAIN, data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_CLIENT}
+    ).add_to_hass(hass)
+    with pytest.raises(ServiceValidationError, match="Only available on the library primary"):
+        await hass.services.async_call(
+            DOMAIN, "library_restore", {}, blocking=True, return_response=True
+        )
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _delete_rows(db: Path, count: int) -> None:
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "DELETE FROM local_art WHERE rowid IN "
+            "(SELECT rowid FROM local_art ORDER BY name LIMIT ?)",
+            (count,),
+        )
+
+
+def test_export_refuses_large_shrink_and_writes_side_file(tmp_path):
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=100)
+    export_dir = tmp_path / ".export"
+    latest = write_export(str(db), export_dir, NOW)
+    dated = export_dir / "library-20261201.json"
+
+    _delete_rows(db, 21)  # > 20 rows
+    later = NOW + timedelta(hours=1)
+    with pytest.raises(ExportShrunk) as caught:
+        write_export(str(db), export_dir, later)
+
+    err = caught.value
+    assert (err.previous_rows, err.rows) == (100, 79)
+    assert (err.previous_tagged, err.tagged) == (100, 79)
+    assert err.side_path == export_dir / "library-suspect-20261201043000.json"
+    assert len(_load(err.side_path)["rows"]) == 79
+    assert len(_load(latest)["rows"]) == 100
+    assert len(_load(dated)["rows"]) == 100
+
+    # Tags wiped on more than 5% of rows, with the row count unchanged.
+    db2 = tmp_path / "tags.db"
+    _make_db(db2, "/media/FrameArt/library", count=100)
+    export2 = tmp_path / ".export2"
+    write_export(str(db2), export2, NOW)
+    with closing(sqlite3.connect(db2)) as conn, conn:
+        conn.execute(
+            "UPDATE local_art SET tags = '' WHERE rowid IN "
+            "(SELECT rowid FROM local_art ORDER BY name LIMIT 6)"
+        )
+    with pytest.raises(ExportShrunk) as caught:
+        write_export(str(db2), export2, later)
+    assert (caught.value.previous_tagged, caught.value.tagged) == (100, 94)
+    assert all(row["tags"] for row in _load(export2 / "library.json")["rows"])
+
+    # A deliberate shrink goes through, but today's dated copy keeps its rows.
+    write_export(str(db), export_dir, later, accept_shrink=True)
+    assert len(_load(latest)["rows"]) == 79
+    assert len(_load(dated)["rows"]) == 100
+
+
+def test_dated_copy_never_shrinks(tmp_path):
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=100)
+    export_dir = tmp_path / ".export"
+    latest = write_export(str(db), export_dir, NOW)
+    dated = export_dir / "library-20261201.json"
+
+    _delete_rows(db, 5)  # 5 rows = 5%: within the thresholds
+    write_export(str(db), export_dir, NOW + timedelta(hours=1))
+    assert len(_load(latest)["rows"]) == 95
+    assert len(_load(dated)["rows"]) == 100
+
+    write_export(str(db), export_dir, NOW + timedelta(days=1))
+    assert len(_load(export_dir / "library-20261202.json")["rows"]) == 95
+    assert len(_load(dated)["rows"]) == 100
+
+
+async def test_export_shrink_repair_cleared_after_normal_export(hass, tmp_path):
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=100)
+    export_dir = tmp_path / ".export"
+    scheduler = ExportScheduler(hass, SimpleNamespace(db_path=str(db), export_dir=str(export_dir)))
+    assert await scheduler.async_export() == export_dir / "library.json"
+    with closing(sqlite3.connect(db)) as conn:
+        saved = conn.execute(
+            "SELECT file_path, name, tags FROM local_art ORDER BY name LIMIT 21"
+        ).fetchall()
+
+    _delete_rows(db, 21)
+    assert await scheduler.async_export() is None
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, "export_shrank")
+    assert issue is not None
+    assert issue.severity == ir.IssueSeverity.WARNING
+    assert not issue.is_fixable
+    assert issue.translation_placeholders["previous"] == "100"
+    assert issue.translation_placeholders["current"] == "79"
+    assert len(_load(export_dir / "library.json")["rows"]) == 100
+
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany("INSERT INTO local_art (file_path, name, tags) VALUES (?, ?, ?)", saved)
+    assert await scheduler.async_export() == export_dir / "library.json"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "export_shrank") is None
+
+
+async def test_export_now_accepts_shrink(hass, tmp_path):
+    db, export_dir, _library_dir = _install_primary(hass, tmp_path, count=100)
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    first = await hass.services.async_call(
+        DOMAIN, "export_now", {}, blocking=True, return_response=True
+    )
+    assert first == {"exported": True, "path": str(export_dir / "library.json")}
+
+    _delete_rows(db, 21)
+    refused = await hass.services.async_call(
+        DOMAIN, "export_now", {}, blocking=True, return_response=True
+    )
+    assert refused["exported"] is False
+    assert len(_load(export_dir / "library.json")["rows"]) == 100
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "export_shrank") is not None
+
+    forced = await hass.services.async_call(
+        DOMAIN, "export_now", {"accept_export_shrink": True}, blocking=True, return_response=True
+    )
+    assert forced["exported"] is True
+    assert len(_load(export_dir / "library.json")["rows"]) == 79
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "export_shrank") is None
+
+    MockConfigEntry(
+        domain=DOMAIN, data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_CLIENT}
+    ).add_to_hass(hass)
+    with pytest.raises(ServiceValidationError, match="Only available on the library primary"):
+        await hass.services.async_call(
+            DOMAIN, "export_now", {}, blocking=True, return_response=True
+        )
+
+
+def test_second_replace_live_keeps_first_backup(tmp_path):
+    library_dir = "/media/FrameArt/library"
+    db = tmp_path / "art_library.db"
+    _make_db(db, library_dir)
+    source = write_export(str(db), tmp_path / ".export", NOW)
+
+    _delete_rows(db, 1)  # live: 2 rows
+    restore_export(source, tmp_path / "check1.db", library_dir, live_db=db)
+    backup = db.with_name("art_library.db.pre-restore")
+    assert len(_rows(backup)) == 2
+
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE local_art SET tags = 'second' WHERE name = 'img0.jpg'")
+    restore_export(source, tmp_path / "check2.db", library_dir, live_db=db)
+
+    rotated = list(tmp_path.glob("art_library.db.pre-restore-*"))
+    assert len(rotated) == 1
+    assert rotated[0].name[len("art_library.db.pre-restore-"):].isdigit()
+    assert len(_rows(rotated[0])) == 2  # the first backup, intact
+    newest = {row["name"]: row["tags"] for row in _rows(backup)}
+    assert newest["img0.jpg"] == "second"
+    assert len(newest) == 3
+
+
+async def _advance(hass, freezer, seconds: float) -> None:
+    freezer.tick(timedelta(seconds=seconds))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+
+async def test_restore_holds_curator_lock(hass, tmp_path):
+    """replace_live waits for the curator lock; a check-only run does not."""
+    import asyncio
+
+    from custom_components.samsung_frame_art_director.curator import _curator_lock
+
+    db, export_dir, _library_dir = _install_primary(hass, tmp_path)
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    await hass.async_add_executor_job(write_export, str(db), export_dir, NOW)
+    _delete_rows(db, 1)
+
+    lock = _curator_lock(hass)
+    await lock.acquire()
+    try:
+        check = await hass.services.async_call(
+            DOMAIN, "library_restore", {}, blocking=True, return_response=True
+        )
+        assert check["rows"] == 3
+        task = asyncio.ensure_future(
+            hass.services.async_call(
+                DOMAIN, "library_restore", {"replace_live": True},
+                blocking=True, return_response=True,
+            )
+        )
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+        assert not task.done()
+        assert len(_rows(db)) == 2
+    finally:
+        lock.release()
+    result = await asyncio.wait_for(task, 10)
+    assert result["rows"] == 3
+    assert len(_rows(db)) == 3
+
+
+async def test_purge_requires_confirm_and_exports_first(hass, tmp_path):
+    """On the primary, purge needs confirm_bulk_delete and a successful export first."""
+    import os
+
+    from custom_components.samsung_frame_art_director.const import ROLE_PRIMARY
+    from custom_components.samsung_frame_art_director.runtime import (
+        SamsungFrameRuntimeData,
+    )
+
+    db, export_dir, _library_dir = _install_primary(hass, tmp_path, count=100)
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    MockConfigEntry(
+        domain=DOMAIN, data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_PRIMARY}
+    ).add_to_hass(hass)
+    frame = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local"})
+    frame.add_to_hass(hass)
+    client = MagicMock()
+    client.async_purge_database = AsyncMock()
+    frame.runtime_data = SamsungFrameRuntimeData(client=client)
+    latest = export_dir / "library.json"
+
+    # No confirmation: refused with the bulk-delete repair; nothing exported or deleted.
+    with pytest.raises(ServiceValidationError, match="confirm_bulk_delete"):
+        await hass.services.async_call(DOMAIN, "purge_database", {}, blocking=True)
+    client.async_purge_database.assert_not_awaited()
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, "bulk_delete_blocked")
+    assert issue is not None and issue.translation_key == "bulk_delete_blocked_purge"
+    assert not latest.exists()
+
+    # Confirmed, but the export is refused (the library already shrank): nothing deleted.
+    await hass.async_add_executor_job(write_export, str(db), export_dir, NOW)
+    _delete_rows(db, 21)
+    with pytest.raises(ServiceValidationError, match="Nothing was deleted"):
+        await hass.services.async_call(
+            DOMAIN, "purge_database", {"confirm_bulk_delete": True}, blocking=True
+        )
+    client.async_purge_database.assert_not_awaited()
+    assert len(_load(latest)["rows"]) == 100
+
+    # Confirmed with a healthy library: the export is written before the purge.
+    await hass.services.async_call(
+        DOMAIN, "export_now", {"accept_export_shrink": True}, blocking=True, return_response=True
+    )
+    os.utime(latest, (1_000_000, 1_000_000))
+    seen = []
+    client.async_purge_database.side_effect = lambda: seen.append(latest.stat().st_mtime)
+    await hass.services.async_call(
+        DOMAIN, "purge_database", {"confirm_bulk_delete": True}, blocking=True
+    )
+    client.async_purge_database.assert_awaited_once_with()
+    assert seen and seen[0] > 1_000_000
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "bulk_delete_blocked") is None
+
+
+async def test_fresh_primary_exports_baseline(hass, tmp_path, freezer):
+    """At start, a missing or day-old library.json is exported soon; a fresh one is not."""
+    import os
+    import time
+
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=3)
+    export_dir = tmp_path / ".export"
+    latest = export_dir / "library.json"
+    primary = SimpleNamespace(db_path=str(db), export_dir=str(export_dir))
+
+    scheduler = ExportScheduler(hass, primary)
+    stop = scheduler.async_start()
+    await hass.async_block_till_done()
+    await _advance(hass, freezer, 31)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    stop()
+    assert len(_load(latest)["rows"]) == 3
+
+    # Fresh: no export at start.
+    fresh = latest.stat().st_mtime
+    with patch(
+        "custom_components.samsung_frame_art_director.export.write_export"
+    ) as write:
+        stop = ExportScheduler(hass, primary).async_start()
+        await hass.async_block_till_done()
+        await _advance(hass, freezer, 31)
+        stop()
+        assert write.call_count == 0
+
+        # Older than a day: exported again.
+        old = time.time() - 25 * 3600
+        os.utime(latest, (old, old))
+        stop = ExportScheduler(hass, primary).async_start()
+        await hass.async_block_till_done()
+        await _advance(hass, freezer, 31)
+        stop()
+        assert write.call_count == 1
+    assert fresh
+
+
+async def test_unreadable_export_refused(hass, tmp_path):
+    """An existing library.json that cannot be parsed is never overwritten silently."""
+    from custom_components.samsung_frame_art_director.export import ExportUnreadable
+
+    db = tmp_path / "art_library.db"
+    _make_db(db, "/media/FrameArt/library", count=3)
+    export_dir = tmp_path / ".export"
+    export_dir.mkdir()
+    latest = export_dir / "library.json"
+    latest.write_bytes(b'{"format": 1, "rows": [trunc')
+
+    with pytest.raises(ExportUnreadable) as caught:
+        write_export(str(db), export_dir, NOW)
+    assert latest.read_bytes() == b'{"format": 1, "rows": [trunc'
+    assert len(_load(caught.value.side_path)["rows"]) == 3
+    assert not (export_dir / "library-20261201.json").exists()
+
+    scheduler = ExportScheduler(hass, SimpleNamespace(db_path=str(db), export_dir=str(export_dir)))
+    assert await scheduler.async_export() is None
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, "export_unreadable")
+    assert issue is not None and not issue.is_fixable
+    assert latest.read_bytes() == b'{"format": 1, "rows": [trunc'
+
+    # A deliberate export_now (accept_export_shrink) replaces it and clears the repair.
+    assert await scheduler.async_export(accept_shrink=True) == latest
+    assert len(_load(latest)["rows"]) == 3
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "export_unreadable") is None
+
+
+async def test_export_scheduler_debounces_and_runs_daily(hass, tmp_path, freezer):
+    freezer.move_to(dt_util.now().replace(hour=12, minute=0, second=0, microsecond=0))
+    primary = SimpleNamespace(db_path=str(tmp_path / "db"), export_dir=str(tmp_path / "x"))
+    with patch(
+        "custom_components.samsung_frame_art_director.export.write_export"
+    ) as write:
+        scheduler = ExportScheduler(hass, primary)
+        unsub = scheduler.async_start()
+        scheduler.async_request()
+        await _advance(hass, freezer, 20)
+        scheduler.async_request()  # resets the 30 s debounce
+        await _advance(hass, freezer, 20)
+        assert write.call_count == 0
+        await _advance(hass, freezer, 15)
+        assert write.call_count == 1
+        assert write.call_args.args[:2] == (primary.db_path, Path(primary.export_dir))
+
+        # Nightly at 03:30 local.
+        nightly = dt_util.now().replace(hour=3, minute=30, second=0, microsecond=0) + timedelta(days=1)
+        freezer.move_to(nightly)
+        async_fire_time_changed(hass, nightly)
+        await hass.async_block_till_done()
+        assert write.call_count == 2
+
+        scheduler.async_request()
+        unsub()
+        await _advance(hass, freezer, 60)
+        assert write.call_count == 2

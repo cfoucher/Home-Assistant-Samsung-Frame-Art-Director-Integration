@@ -82,7 +82,7 @@ def _add_frame(hass, *, host: str, token: str | None):
 
 @pytest.fixture
 async def ip_control_actions(hass):
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     return _add_frame(hass, host="frame.local", token="IP-TOKEN")
 
@@ -207,7 +207,7 @@ async def test_power_action_maps_tv_errors_without_exposing_details(
 
 
 async def test_multi_frame_actions_keep_ip_tokens_isolated(hass):
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     _, first_entity_id = _add_frame(
         hass, host="frame-a.local", token="IP-TOKEN-A"

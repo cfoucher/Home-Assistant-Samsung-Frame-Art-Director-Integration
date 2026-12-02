@@ -1,0 +1,513 @@
+"""Tests for the library sync and the primary's revision watcher."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import sqlite3
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
+
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+from custom_components.samsung_frame_art_director.cache import FrameCache
+from custom_components.samsung_frame_art_director.library_db import (
+    ensure_revision_schema,
+)
+from custom_components.samsung_frame_art_director.playlist import Playlist
+from custom_components.samsung_frame_art_director.replica import (
+    all_rows,
+    apply_changes,
+    ensure_replica_schema,
+    replica_state,
+)
+from custom_components.samsung_frame_art_director.share_client import (
+    ShareClient,
+    SourceError,
+)
+from custom_components.samsung_frame_art_director.sync import (
+    SIGNAL_SYNC_STATUS,
+    LibrarySync,
+    RevisionWatcher,
+    SyncStatus,
+)
+from custom_components.samsung_frame_art_director.windows import WindowConfig
+
+BASE = "https://frameart.example.test"
+PREFIX = f"{BASE}/api/samsung_frame_art_director/share"
+
+
+def _data(name: str) -> bytes:
+    return f"jpeg bytes of {name} ".encode() * 50
+
+
+def _row(name: str, revision: int, tags: str = "red") -> dict:
+    data = _data(name)
+    return {
+        "name": name,
+        "tags": tags,
+        "description": "",
+        "processed_at": f"2026-11-30T00:00:{revision:02d}",
+        "width": 10,
+        "height": 10,
+        "file_size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "revision": revision,
+    }
+
+
+def _change(epoch, revision, rows, deleted=(), full=False, etag=None) -> dict:
+    return {
+        "epoch": epoch,
+        "revision": revision,
+        "rows": rows,
+        "deleted": list(deleted),
+        "full": full,
+        "etag": etag if etag is not None else f'"{epoch}-{revision}"',
+    }
+
+
+class FakeClient:
+    """Scripted library source; downloads come from ``files``."""
+
+    def __init__(self, responses, files=None):
+        self.responses = list(responses)
+        self.files = files or {}
+        self.calls: list[tuple] = []
+        self.downloads: list[str] = []
+        self.gate: asyncio.Event | None = None
+        self.entered = asyncio.Event()
+
+    async def fetch_changes(self, since, epoch, etag):
+        self.calls.append((since, epoch, etag))
+        self.entered.set()
+        if self.gate is not None:
+            await self.gate.wait()
+        response = self.responses.pop(0) if self.responses else None
+        if isinstance(response, Exception):
+            raise response
+        return copy.deepcopy(response)
+
+    async def download(self, kind, name, dest, max_bytes=None):
+        self.downloads.append(name)
+        data = self.files.get(name, _data(name))
+        if isinstance(data, Exception):
+            raise data
+        Path(dest).write_bytes(data)
+        return len(data)
+
+
+class FakeFrame:
+    def __init__(self, names, cursor=0, cfg=None):
+        self._playlist = Playlist(list(names), cursor if names else -1)
+        self._cfg = cfg or WindowConfig()
+        self.results = []
+
+    def playlist(self) -> Playlist:
+        return self._playlist
+
+    def windows(self) -> WindowConfig:
+        return self._cfg
+
+    async def on_library_changed(self, result) -> None:
+        self.results.append(result)
+
+
+def _replica(path) -> tuple[tuple, list[dict]]:
+    with closing(sqlite3.connect(path)) as conn:
+        return replica_state(conn), all_rows(conn)
+
+
+def _seed_replica(path, change) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        ensure_replica_schema(conn)
+        apply_changes(conn, change)
+        conn.commit()
+
+
+def _cached(root: Path) -> list[str]:
+    return sorted(p.name for p in root.iterdir() if p.is_file())
+
+
+def _sync(hass, tmp_path, client, frames):
+    cache = FrameCache(tmp_path / "cache")
+    replica = str(tmp_path / "library_replica.db")
+    return LibrarySync(hass, replica, client, cache, lambda: frames), cache, replica
+
+
+async def test_first_run_full_then_delta(hass, tmp_path):
+    frame = FakeFrame(["a.jpg", "b.jpg"])
+    client = FakeClient(
+        [
+            _change("E", 2, [_row("a.jpg", 1), _row("b.jpg", 2)], full=True),
+            _change("E", 3, [_row("a.jpg", 3, tags="blue")], deleted=["b.jpg"]),
+            None,
+        ]
+    )
+    sync, cache, replica = _sync(hass, tmp_path, client, [frame])
+    seen: list[SyncStatus] = []
+    async_dispatcher_connect(hass, SIGNAL_SYNC_STATUS, seen.append)
+    assert SIGNAL_SYNC_STATUS == "samsung_frame_art_director_sync_status"
+
+    status = await sync.run()
+    await hass.async_block_till_done()
+
+    assert client.calls == [(None, None, None)]
+    state, rows = _replica(replica)
+    assert state == ("E", 2)
+    assert [r["name"] for r in rows] == ["a.jpg", "b.jpg"]
+    assert frame.results[0].added == ["a.jpg", "b.jpg"]
+    assert _cached(cache.root) == ["a.jpg", "b.jpg"]
+    assert status.items == 2
+    assert status.pending == 0
+    assert status.cached_bytes == len(_data("a.jpg")) + len(_data("b.jpg"))
+    assert status.last_error is None
+    assert status.last_run is not None
+    assert sync.status is status
+    assert seen == [status]
+
+    status = await sync.run()
+    await hass.async_block_till_done()
+
+    assert client.calls[1] == (2, "E", '"E-2"')
+    state, rows = _replica(replica)
+    assert state == ("E", 3)
+    assert [(r["name"], r["tags"]) for r in rows] == [("a.jpg", "blue")]
+    assert frame.results[1].updated == ["a.jpg"]
+    assert frame.results[1].removed == ["b.jpg"]
+    assert status.items == 1
+
+    # 304: nothing applied, frames not told, the run still completes.
+    status = await sync.run()
+    await hass.async_block_till_done()
+    assert client.calls[2] == (3, "E", '"E-3"')
+    assert len(frame.results) == 2
+    assert _replica(replica)[0] == ("E", 3)
+    assert status.last_error is None
+    assert len(seen) == 3
+
+
+async def test_epoch_change_triggers_full_resync(hass, tmp_path):
+    frame = FakeFrame(["a.jpg"])
+    client = FakeClient(
+        [
+            _change("E1", 2, [_row("a.jpg", 1), _row("b.jpg", 2)], full=True),
+            _change("E2", 1, [_row("c.jpg", 1)], full=True),
+        ]
+    )
+    sync, _cache, replica = _sync(hass, tmp_path, client, [frame])
+
+    await sync.run()
+    await sync.run()
+
+    # The stored epoch goes to the source, which answers with a full set.
+    assert client.calls[1][:2] == (2, "E1")
+    state, rows = _replica(replica)
+    assert state == ("E2", 1)
+    assert [r["name"] for r in rows] == ["c.jpg"]
+    result = frame.results[-1]
+    assert result.added == ["c.jpg"]
+    assert result.removed == ["a.jpg", "b.jpg"]
+
+
+async def _assert_failed_run_keeps_state(hass, tmp_path, client):
+    replica = str(tmp_path / "library_replica.db")
+    _seed_replica(
+        replica, _change("E", 2, [_row("a.jpg", 1), _row("b.jpg", 2)], full=True)
+    )
+    cache = FrameCache(tmp_path / "cache")
+    cache.root.mkdir()
+    (cache.root / "a.jpg").write_bytes(_data("a.jpg"))
+    (cache.root / "stray.jpg").write_bytes(b"not needed")
+    frame = FakeFrame(["a.jpg", "b.jpg"])
+    sync = LibrarySync(hass, replica, client, cache, lambda: [frame])
+    before = _replica(replica)
+
+    status = await sync.run()
+    await hass.async_block_till_done()
+
+    assert _replica(replica) == before
+    assert _cached(cache.root) == ["a.jpg", "stray.jpg"]
+    assert frame.results == []
+    assert status.last_error
+    assert status.items == 2
+    assert status.pending == 1  # b.jpg is needed and not on disk
+    return status
+
+
+async def test_source_401_keeps_replica_and_cache(hass, tmp_path):
+    client = FakeClient([SourceError("library source returned HTTP 401", 401)])
+    status = await _assert_failed_run_keeps_state(hass, tmp_path, client)
+    assert "401" in status.last_error
+    assert client.downloads == []
+
+
+async def test_source_timeout_keeps_state(hass, tmp_path, aioclient_mock):
+    aioclient_mock.get(f"{PREFIX}/library", exc=TimeoutError())
+    client = ShareClient(async_get_clientsession(hass), BASE, "secret-key")
+    status = await _assert_failed_run_keeps_state(hass, tmp_path, client)
+    assert "secret-key" not in status.last_error
+    assert len(aioclient_mock.mock_calls) == 1
+
+
+async def test_malformed_change_set_keeps_state(hass, tmp_path):
+    client = FakeClient([{"epoch": "E", "revision": "x", "rows": [], "etag": None}])
+    await _assert_failed_run_keeps_state(hass, tmp_path, client)
+
+
+async def test_needed_files_fetched_and_others_evicted(hass, tmp_path):
+    names = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+    rows = [_row(name, i + 1) for i, name in enumerate(names)]
+    # Window: current + 2 ahead, nothing behind -> b, c, d in that order.
+    frame = FakeFrame(names, cursor=1, cfg=WindowConfig(tv=1, ha=1, back=0))
+    client = FakeClient(
+        [_change("E", 5, rows, full=True)],
+        files={"c.jpg": SourceError("library source returned HTTP 404", 404)},
+    )
+    sync, cache, _replica_path = _sync(hass, tmp_path, client, [frame])
+    cache.root.mkdir()
+    (cache.root / "a.jpg").write_bytes(_data("a.jpg"))  # in library, not needed
+    (cache.root / "old.jpg").write_bytes(b"gone from library")
+    (cache.root / "d.jpg").write_bytes(_data("d.jpg"))  # needed, already cached
+
+    status = await sync.run()
+    await hass.async_block_till_done()
+
+    assert client.downloads == ["b.jpg", "c.jpg"]  # priority order, d skipped
+    assert _cached(cache.root) == ["b.jpg", "d.jpg"]
+    assert status.pending == 1
+    assert "404" in status.last_error
+    assert status.cached_bytes == len(_data("b.jpg")) + len(_data("d.jpg"))
+
+
+async def test_no_frames_does_not_wipe_cache(hass, tmp_path):
+    client = FakeClient([_change("E", 1, [_row("a.jpg", 1)], full=True)])
+    sync, cache, _replica_path = _sync(hass, tmp_path, client, [])
+    cache.root.mkdir()
+    (cache.root / "a.jpg").write_bytes(_data("a.jpg"))
+
+    status = await sync.run()
+
+    assert _cached(cache.root) == ["a.jpg"]
+    assert status.pending == 0
+    assert status.last_error is None
+
+
+async def test_concurrent_requests_coalesce(hass, tmp_path):
+    client = FakeClient([None, None, None, None])
+    client.gate = asyncio.Event()
+    sync, _cache, _replica_path = _sync(hass, tmp_path, client, [FakeFrame([])])
+
+    sync.request_run()
+    await asyncio.wait_for(client.entered.wait(), 5)
+    for _ in range(3):
+        sync.request_run()
+    client.gate.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert len(client.calls) == 2
+
+
+def _three_file_sync(hass, tmp_path, files):
+    names = ["a.jpg", "b.jpg", "c.jpg"]
+    rows = [_row(name, i + 1) for i, name in enumerate(names)]
+    frame = FakeFrame(names)
+    client = FakeClient([_change("E", 3, rows, full=True)], files=files)
+    sync, cache, _replica_path = _sync(hass, tmp_path, client, [frame])
+    cache.root.mkdir()
+    (cache.root / "old.jpg").write_bytes(b"gone from library")
+    return sync, cache, client
+
+
+async def test_transport_error_stops_downloads(hass, tmp_path):
+    down = SourceError("library source unreachable (TimeoutError)")
+    down.__cause__ = TimeoutError()
+    sync, cache, client = _three_file_sync(hass, tmp_path, {"a.jpg": down})
+
+    status = await sync.run()
+
+    assert client.downloads == ["a.jpg"]
+    assert "unreachable" in status.last_error
+    assert status.pending == 3
+    assert _cached(cache.root) == []  # eviction still ran (old.jpg not needed)
+
+
+async def test_key_refused_and_5xx_stop_downloads(hass, tmp_path):
+    for status_code in (401, 503):
+        root = tmp_path / str(status_code)
+        root.mkdir()
+        refused = SourceError(f"HTTP {status_code}", status_code)
+        sync, _cache, client = _three_file_sync(hass, root, {"a.jpg": refused})
+        await sync.run()
+        assert client.downloads == ["a.jpg"]
+
+
+async def test_404_continues_downloads(hass, tmp_path):
+    gone = SourceError("library source returned HTTP 404 for image", 404)
+    sync, cache, client = _three_file_sync(hass, tmp_path, {"a.jpg": gone})
+
+    status = await sync.run()
+
+    assert client.downloads == ["a.jpg", "b.jpg", "c.jpg"]
+    assert _cached(cache.root) == ["b.jpg", "c.jpg"]
+    assert "404" in status.last_error
+    assert status.pending == 1
+
+
+async def test_verification_error_continues_downloads(hass, tmp_path):
+    # FrameCache reports a sha256 mismatch as SourceError with no status.
+    sync, cache, client = _three_file_sync(
+        hass, tmp_path, {"a.jpg": b"x" * len(_data("a.jpg"))}
+    )
+
+    status = await sync.run()
+
+    assert client.downloads == ["a.jpg", "b.jpg", "c.jpg"]
+    assert _cached(cache.root) == ["b.jpg", "c.jpg"]
+    assert "sha256" in status.last_error
+
+
+async def test_stop_cancels_running_and_queued_runs(hass, tmp_path):
+    frame = FakeFrame(["a.jpg"])
+    client = FakeClient([_change("E", 1, [_row("a.jpg", 1)], full=True)] * 4)
+    client.gate = asyncio.Event()
+    sync, cache, _replica_path = _sync(hass, tmp_path, client, [frame])
+    seen = []
+    async_dispatcher_connect(hass, SIGNAL_SYNC_STATUS, seen.append)
+
+    sync.async_start(timedelta(minutes=15))
+    await asyncio.wait_for(client.entered.wait(), 5)
+    sync.request_run()  # queued behind the running one
+    assert len(sync._tasks) == 2
+
+    await sync.async_stop()
+
+    assert sync._tasks == set()
+    client.gate.set()
+    sync.request_run()
+    await sync.run()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=40))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert len(client.calls) == 1
+    assert frame.results == []
+    assert seen == []
+    assert not cache.root.exists()
+
+
+async def test_cancelled_queued_run_does_not_block_future_runs(hass, tmp_path):
+    client = FakeClient([None, None, None])
+    client.gate = asyncio.Event()
+    sync, _cache, _replica_path = _sync(hass, tmp_path, client, [FakeFrame([])])
+
+    sync.request_run()
+    await asyncio.wait_for(client.entered.wait(), 5)
+    running = set(sync._tasks)
+    sync.request_run()
+    (queued,) = sync._tasks - running
+    queued.cancel()
+    await asyncio.gather(queued, return_exceptions=True)
+
+    client.gate.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(client.calls) == 1
+
+    sync.request_run()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(client.calls) == 2
+
+
+async def test_async_start_runs_now_and_on_interval(hass, tmp_path):
+    client = FakeClient([None, None, None])
+    sync, _cache, _replica_path = _sync(hass, tmp_path, client, [FakeFrame([])])
+
+    unsub = sync.async_start(timedelta(minutes=15))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(client.calls) == 1
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=16))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(client.calls) == 2
+
+    unsub()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=40))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(client.calls) == 2
+
+
+_LOCAL_ART_DDL = """
+    CREATE TABLE IF NOT EXISTS local_art (
+        file_path TEXT PRIMARY KEY, tags TEXT, description TEXT,
+        processed_at TIMESTAMP, width INTEGER, height INTEGER,
+        file_size INTEGER, is_favorite INTEGER DEFAULT 0
+    )
+"""
+
+
+def _library(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(_LOCAL_ART_DDL)
+        ensure_revision_schema(conn)
+        conn.execute(
+            "INSERT INTO local_art (file_path, tags) VALUES ('/lib/a.jpg', 'red')"
+        )
+        conn.commit()
+
+
+def _outside_write(path: Path, tags: str) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE local_art SET tags = ? WHERE name = 'a.jpg'", (tags,))
+        conn.commit()
+
+
+async def test_watcher_fires_on_outside_write(hass, tmp_path):
+    db = tmp_path / "art_library.db"
+    _library(db)
+    calls = []
+    watcher = RevisionWatcher(hass, str(db), lambda: calls.append(1))
+
+    unsub = watcher.async_start()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls == []  # first read is the baseline, no change since
+
+    _outside_write(db, "blue")
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=122))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls == [1]
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=183))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls == [1]
+
+    unsub()
+    _outside_write(db, "green")
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=244))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls == [1]
+
+
+async def test_watcher_tolerates_missing_db(hass, tmp_path):
+    db = tmp_path / "absent" / "art_library.db"
+    calls = []
+    watcher = RevisionWatcher(hass, str(db), lambda: calls.append(1))
+
+    unsub = watcher.async_start()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls == []
+    assert not db.exists()  # read-only: never created
+
+    # The DB appearing later is a baseline, not a change.
+    db.parent.mkdir()
+    _library(db)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=122))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert calls == []
+    unsub()

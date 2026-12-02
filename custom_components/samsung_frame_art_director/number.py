@@ -11,12 +11,19 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import (
     CONF_DUID,
     CONF_ENABLE_ART_SETTINGS,
+    CONF_HA_WINDOW,
     CONF_SLIDESHOW_INTERVAL,
+    CONF_TV_WINDOW,
     DEFAULT_ENABLE_ART_SETTINGS,
+    DEFAULT_HA_WINDOW,
     DEFAULT_SLIDESHOW_INTERVAL,
+    DEFAULT_TV_WINDOW,
     DOMAIN,
+    MAX_HA_WINDOW,
+    MAX_TV_WINDOW,
 )
-from .runtime import SamsungFrameConfigEntry
+from .frame_runtime import windows_from_options
+from .runtime import SamsungFrameConfigEntry, frame_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +39,8 @@ async def async_setup_entry(
     entities = [
         SamsungFrameSlideshowInterval(entry),
         SamsungFrameGalleryPage(entry),
+        FrameWindowNumber(entry, CONF_TV_WINDOW, "TV Window", MAX_TV_WINDOW, DEFAULT_TV_WINDOW),
+        FrameWindowNumber(entry, CONF_HA_WINDOW, "HA Window", MAX_HA_WINDOW, DEFAULT_HA_WINDOW),
     ]
     if entry.options.get(CONF_ENABLE_ART_SETTINGS, DEFAULT_ENABLE_ART_SETTINGS):
         entities += [
@@ -121,6 +130,47 @@ class SamsungFrameGalleryPage(NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the current value."""
         self._current_page = value
+        self.async_write_ha_state()
+
+
+class FrameWindowNumber(NumberEntity):
+    """A prefetch window size (items ahead of the cursor), kept in the frame options.
+
+    A change applies in place: the frame runtime gets the new sizes and asks
+    for a sync and a fill; the options listener does not reload the entry.
+    """
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:image-multiple-outline"
+    _attr_native_min_value = 0
+    _attr_native_step = 1
+    _attr_mode = "box"
+
+    def __init__(
+        self, entry: SamsungFrameConfigEntry, key: str, name: str, maximum: int, default: int
+    ) -> None:
+        self._entry = entry
+        self._key = key
+        self._default = default
+        self._attr_name = name
+        self._attr_native_max_value = maximum
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_device_info = frame_device_info(entry)
+
+    @property
+    def native_value(self) -> float:
+        try:
+            return int(self._entry.options.get(self._key, self._default))
+        except (TypeError, ValueError):
+            return self._default
+
+    async def async_set_native_value(self, value: float) -> None:
+        options = {**self._entry.options, self._key: int(value)}
+        self.hass.config_entries.async_update_entry(self._entry, options=options)
+        runtime = self._entry.runtime_data
+        if runtime is not None and runtime.frame is not None:
+            runtime.frame.apply_windows(windows_from_options(options))
         self.async_write_ha_state()
 
 

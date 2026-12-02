@@ -7,6 +7,11 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 import custom_components.samsung_frame_art_director as api_init
 from custom_components.samsung_frame_art_director.const import DOMAIN
+from custom_components.samsung_frame_art_director.frame_runtime import (
+    TICK_DONE,
+    TICK_GATED,
+    TICK_UNKNOWN,
+)
 from custom_components.samsung_frame_art_director.runtime import (
     SamsungFrameRuntimeData,
 )
@@ -22,6 +27,29 @@ def client():
     return frame_client
 
 
+class _Frame:
+    """Stand-in frame runtime: a tick reports the TV's Art Mode answer.
+
+    The real gating is covered in ``test_frame_runtime.py``; these tests are
+    about the retry scheduling around it.
+    """
+
+    def __init__(self, client):
+        self.client = client
+        self.library = MagicMock()
+        self.ticks = 0
+
+    async def tick(self):
+        self.ticks += 1
+        status = await self.client.async_get_artmode_status()
+        if status is None:
+            return TICK_UNKNOWN
+        return TICK_DONE if status == "on" else TICK_GATED
+
+    async def async_shutdown(self):
+        return None
+
+
 @pytest.fixture
 def entry(hass, client):
     """A loaded config entry whose runtime owns ``client``."""
@@ -30,7 +58,7 @@ def entry(hass, client):
         data={"host": "frame.local", "token": "SAVED"},
     )
     config_entry.add_to_hass(hass)
-    config_entry.runtime_data = SamsungFrameRuntimeData(client=client)
+    config_entry.runtime_data = SamsungFrameRuntimeData(client=client, frame=_Frame(client))
     return config_entry
 
 
@@ -99,13 +127,25 @@ async def test_good_read_resets_retry_counter(hass, entry, client, monkeypatch):
     scheduled = []
     _capture_call_later(monkeypatch, scheduled)
     client.async_get_artmode_status = AsyncMock(return_value="on")
-    client.async_rotate_from_folder = AsyncMock(return_value=True)
-    client.async_cleanup_storage = AsyncMock()
     entry.runtime_data.slideshow_retries = 2
 
     await api_init._do_slideshow_rotation(hass, entry, client)
 
     assert entry.runtime_data.slideshow_retries == 0
+    assert scheduled == []
+    assert entry.runtime_data.frame.ticks == 1
+
+
+async def test_entry_without_frame_does_nothing(hass, entry, client, monkeypatch):
+    """A runtime without a frame (not set up yet) makes no TV call."""
+    scheduled = []
+    _capture_call_later(monkeypatch, scheduled)
+    client.async_get_artmode_status = AsyncMock(return_value=None)
+    entry.runtime_data.frame = None
+
+    await api_init._do_slideshow_rotation(hass, entry, client)
+
+    client.async_get_artmode_status.assert_not_awaited()
     assert scheduled == []
 
 
@@ -117,12 +157,14 @@ async def test_unload_cancels_a_pending_retry(hass, entry, client, monkeypatch):
 
     await api_init._do_slideshow_rotation(hass, entry, client)
     assert len(scheduled) == 1
+    frame = entry.runtime_data.frame
 
     with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
         assert await api_init.async_unload_entry(hass, entry)
 
     scheduled[0]["cancel"].assert_called_once()
     assert entry.runtime_data is None
+    frame.library.unregister_frame.assert_called_once_with(entry.entry_id)
 
 
 async def test_retry_firing_after_unload_does_nothing(hass, entry, client, monkeypatch):

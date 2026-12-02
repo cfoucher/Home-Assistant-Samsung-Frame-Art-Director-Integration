@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import MATCH_ALL
@@ -19,29 +21,20 @@ from custom_components.samsung_frame_art_director.sensor import (
 )
 
 
-async def test_library_sensor_uses_renamed_filter_owned_by_its_entry(hass):
-    """Each Frame library follows its own stable filter entity identity."""
+async def test_library_sensor_ignores_superseded_filter_and_counts_replica(
+    hass, library_loaded
+):
+    """The slideshow filter is gone: the gallery lists every replica row."""
+    with closing(sqlite3.connect(library_loaded.replica_path)) as conn, conn:
+        for name, tags in (("nature.png", "nature, green"), ("city.png", "city, night")):
+            conn.execute(
+                "INSERT INTO replica (name, tags, processed_at, file_size, revision) "
+                "VALUES (?, ?, '2026-01-01', 4, 1)",
+                (name, tags),
+            )
     client = MagicMock()
-    client.async_get_library_data = AsyncMock(
-        return_value={
-            "items": [
-                {
-                    "id": "local-nature",
-                    "is_favorite": False,
-                    "category": "Landscape",
-                    "tags": "nature, green",
-                    "name": "nature.png",
-                },
-                {
-                    "id": "local-city",
-                    "is_favorite": False,
-                    "category": "Urban",
-                    "tags": "city, night",
-                    "name": "city.png",
-                },
-            ]
-        }
-    )
+    # The TV's own art rows are no longer the gallery.
+    client.async_get_library_data = AsyncMock(return_value={"items": []})
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"host": "frame.local"},
@@ -60,16 +53,33 @@ async def test_library_sensor_uses_renamed_filter_owned_by_its_entry(hass):
     add_entities = MagicMock()
 
     with patch(
-        "custom_components.samsung_frame_art_director.sensor.signed_thumbnail_url",
+        "custom_components.samsung_frame_art_director.sensor.signed_local_url",
         return_value="/thumbnail",
     ):
         await async_setup_entry(hass, entry, add_entities)
 
     sensor = add_entities.call_args.args[0][0]
-    assert sensor.coordinator.data["filtered_count"] == 1
-    assert [item["id"] for item in sensor.coordinator.data["items"]] == [
-        "local-nature"
+    assert sensor.coordinator.data["filtered_count"] == 2
+    assert sensor.coordinator.data["items"] == [
+        {
+            "id": "city.png",
+            "is_favorite": False,
+            "category": "Gallery",
+            "tags": "city, night",
+            "name": "city.png",
+            "thumbnail": "/thumbnail",
+        },
+        {
+            "id": "nature.png",
+            "is_favorite": False,
+            "category": "Gallery",
+            "tags": "nature, green",
+            "name": "nature.png",
+            "thumbnail": "/thumbnail",
+        },
     ]
+    assert sensor.native_value == 2
+    client.async_get_library_data.assert_not_awaited()
 
 
 def test_large_gallery_stays_live_without_entering_recorder_history():

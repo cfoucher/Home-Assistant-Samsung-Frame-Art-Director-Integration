@@ -2,7 +2,7 @@
 
 Issues and PRDs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
 
-Repository: `janstrm/Home-Assistant-Samsung-Frame-Art-Director-Integration`.
+Repository: `cfoucher/frame-curator`.
 
 ## Conventions
 

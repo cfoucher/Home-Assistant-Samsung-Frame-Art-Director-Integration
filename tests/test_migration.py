@@ -1,4 +1,4 @@
-"""Tests for async_migrate_entry (config entry v2 -> v3)."""
+"""Tests for async_migrate_entry (config entry v2 -> v3 -> v4)."""
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.samsung_frame_art_director import async_migrate_entry
@@ -20,11 +20,14 @@ async def test_migrate_v2_to_v3_cleans_legacy_keys(hass):
 
     assert await async_migrate_entry(hass, entry)
 
-    assert entry.version == 3
+    assert entry.version == 4
+    assert entry.data["kind"] == "frame"
     assert entry.options["matte_style"] == DEFAULT_MATTE_STYLE
     assert entry.options["matte_color"] == DEFAULT_MATTE_COLOR
     assert "matte_enabled" not in entry.options
-    assert entry.options["library_dir"] == "/media/custom"
+    # The customised folder moves on to the library entry.
+    assert entry.data["pending_library"] == {"library_dir": "/media/custom"}
+    assert "library_dir" not in entry.options
     assert "slideshow_source_dir" not in entry.options
 
 
@@ -37,11 +40,37 @@ async def test_migrate_legacy_matte_disabled(hass):
     assert entry.options["matte_style"] == "none"
 
 
-async def test_migrate_is_noop_on_v3(hass):
+async def test_migrate_v3_marks_a_frame_and_stashes_library_settings(hass):
     entry = MockConfigEntry(
-        domain=DOMAIN, version=3, data={"host": "1.2.3.4"}, options={"matte_style": "none"}
+        domain=DOMAIN,
+        version=3,
+        data={"host": "1.2.3.4"},
+        options={"matte_style": "none", "library_dir": "/media/lib"},
     )
     entry.add_to_hass(hass)
     assert await async_migrate_entry(hass, entry)
-    assert entry.version == 3
+    assert entry.version == 4
+    assert entry.data == {
+        "host": "1.2.3.4",
+        "kind": "frame",
+        "migrate_frame_data": True,
+        "pending_library": {"library_dir": "/media/lib"},
+    }
     assert entry.options == {"matte_style": "none"}
+
+
+async def test_migrate_is_noop_on_v4(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=4, data={"kind": "library", "role": "client"}, options={"a": 1}
+    )
+    entry.add_to_hass(hass)
+    assert await async_migrate_entry(hass, entry)
+    assert entry.version == 4
+    assert entry.data == {"kind": "library", "role": "client"}
+    assert entry.options == {"a": 1}
+
+
+async def test_migrate_refuses_downgrade(hass):
+    entry = MockConfigEntry(domain=DOMAIN, version=5, data={})
+    entry.add_to_hass(hass)
+    assert not await async_migrate_entry(hass, entry)

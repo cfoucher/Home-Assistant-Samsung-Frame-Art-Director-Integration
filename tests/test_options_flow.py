@@ -40,8 +40,8 @@ from custom_components.samsung_frame_art_director.switch import (
 _COMPONENT_DIR = pathlib.Path(__file__).parent.parent / "custom_components" / "samsung_frame_art_director"
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "none"])
-async def test_flatten_preserves_entity_managed_keys(hass, provider):
+@pytest.mark.parametrize("resize_mode", ["crop", "fit"])
+async def test_flatten_preserves_entity_managed_keys(hass, resize_mode):
     """Submitting the sectioned form must keep keys managed by entities."""
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -58,23 +58,8 @@ async def test_flatten_preserves_entity_managed_keys(hass, provider):
     handler.hass = hass
 
     user_input = {
-        "ai_tagging": {
-            "ai_provider": provider,
-            "gemini_api_key": "NEW",
-            "openai_api_key": "",
-            "anthropic_api_key": "ANTHROPIC",
-            "gemini_model": "gemini-custom",
-            "openai_model": "gpt-custom",
-            "anthropic_model": "claude-custom",
-        },
-        "cleanup": {
-            "cleanup_max_items": 50,
-            "cleanup_max_age_days": 0,
-            "cleanup_preserve_current": True,
-            "cleanup_dry_run": False,
-        },
-        "folders": {"inbox_dir": "/i", "library_dir": "/l", "resize_mode": "crop"},
-        "power": {"mac_address": "", "use_wol_before_on": False, "use_power_key_on_off": False},
+        "image": {"resize_mode": resize_mode},
+        "power": {"mac_address": "aa:bb", "use_wol_before_on": True, "use_power_key_on_off": False},
         "advanced": {"diagnostics_verbose": False},
     }
 
@@ -82,15 +67,15 @@ async def test_flatten_preserves_entity_managed_keys(hass, provider):
 
     assert result["type"] == "create_entry"
     data = result["data"]
-    # Form value applied
-    assert data["gemini_api_key"] == "NEW"
-    assert data["anthropic_api_key"] == "ANTHROPIC"
-    assert data["anthropic_model"] == "claude-custom"
-    assert data["ai_provider"] == provider
-    assert data["library_dir"] == "/l"
-    # Entity-managed keys preserved (not in the form)
+    # Form values applied
+    assert data["resize_mode"] == resize_mode
+    assert data["mac_address"] == "aa:bb"
+    assert data["use_wol_before_on"] is True
+    # Keys not in the form are preserved: entity-managed ones, and AI options
+    # stored before they moved to the library entry.
     assert data["matte_style"] == "modern"
     assert data["slideshow_enabled"] is True
+    assert data["gemini_api_key"] == "OLD"
 
 
 def test_every_form_key_has_a_label_in_both_translations():

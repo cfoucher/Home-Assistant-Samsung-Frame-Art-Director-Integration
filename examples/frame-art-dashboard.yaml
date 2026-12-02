@@ -1,0 +1,135 @@
+# Frame Curator: example dashboard for ONE frame.
+#
+# Create one dashboard (or one view) per frame. To use it:
+#   1. Settings -> Dashboards -> Add dashboard -> "New dashboard from scratch".
+#   2. Open it, select the pencil, then the three-dot menu -> "Raw configuration editor".
+#   3. Paste this file.
+#   4. Find and replace YOUR_FRAME with your frame's entity ID prefix, for example
+#      living_room_frame (look up media_player.<prefix> under Settings -> Entities).
+#
+# For a second frame, paste the file again into a new dashboard and replace
+# YOUR_FRAME with that frame's prefix. The custom:frame-art-browser card is
+# pinned to one frame by its `frame:` line; it finds that frame's rule, window
+# and favourite entities by itself.
+#
+# Everything below uses built-in cards plus the card that Frame Curator
+# registers itself. The "Now Showing" stack can optionally look seamless with
+# two third-party plugins from the Home Assistant Marketplace (HACS):
+#   - vertical-stack-in-card: replace `type: vertical-stack` with
+#     `type: custom:vertical-stack-in-card`;
+#   - card-mod: add a `card_mod:` block to remove the inner card borders.
+# Neither is needed.
+
+title: Frame Art
+views:
+  - title: Frame Art
+    path: frame-art
+    icon: mdi:image-frame
+    type: sections
+    max_columns: 3
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Now Showing
+          - type: vertical-stack
+            cards:
+              - type: markdown
+                content: >-
+                  ![Current art]({{ state_attr('image.YOUR_FRAME_art_preview','entity_picture') }}&t={{
+                  state_attr('media_player.YOUR_FRAME','content_id') }})
+              - type: markdown
+                content: >-
+                  {% if not is_state_attr('media_player.YOUR_FRAME','connected', true) %}⚫
+                  Offline — the integration cannot reach the TV.{% elif
+                  is_state_attr('media_player.YOUR_FRAME','art_mode_status','on') %}🟢 Art
+                  mode — art is on the wall.{% else %}⚪ Connected — the TV is not in Art
+                  mode.{% endif %}
+              - type: entities
+                entities:
+                  - type: button
+                    name: Start Art Mode
+                    icon: mdi:image-frame
+                    tap_action:
+                      action: perform-action
+                      perform_action: samsung_frame_art_director.set_artmode
+                      target:
+                        entity_id: media_player.YOUR_FRAME
+                      data:
+                        enabled: true
+      - type: grid
+        cards:
+          - type: heading
+            heading: Rotation
+          - type: horizontal-stack
+            cards:
+              - type: button
+                entity: button.YOUR_FRAME_previous
+                name: Previous
+                icon: mdi:skip-previous
+                show_state: false
+                tap_action:
+                  action: perform-action
+                  perform_action: button.press
+                  target:
+                    entity_id: button.YOUR_FRAME_previous
+              - type: button
+                entity: button.YOUR_FRAME_next
+                name: Next
+                icon: mdi:skip-next
+                show_state: false
+                tap_action:
+                  action: perform-action
+                  perform_action: button.press
+                  target:
+                    entity_id: button.YOUR_FRAME_next
+              - type: button
+                entity: button.YOUR_FRAME_shuffle
+                name: Shuffle
+                icon: mdi:shuffle-variant
+                show_state: false
+                tap_action:
+                  action: perform-action
+                  perform_action: button.press
+                  target:
+                    entity_id: button.YOUR_FRAME_shuffle
+          - type: entities
+            entities:
+              - entity: switch.YOUR_FRAME_slideshow_enabled
+                name: Rotation
+              - entity: text.YOUR_FRAME_rotation_rule
+                name: Current Rotation Tags
+              - entity: select.YOUR_FRAME_slideshow_interval
+                name: Interval
+              - entity: sensor.YOUR_FRAME_playlist
+                name: Playlist
+      - type: grid
+        cards:
+          - type: heading
+            heading: Display
+          - type: entities
+            entities:
+              - entity: select.YOUR_FRAME_matte_style
+                name: Matte Style
+              - entity: select.YOUR_FRAME_matte_color
+                name: Matte Colour
+              - entity: number.YOUR_FRAME_art_mode_brightness
+                name: Brightness
+              - entity: number.YOUR_FRAME_art_mode_color_temperature
+                name: Colour Temperature
+              - entity: switch.YOUR_FRAME_auto_brightness
+                name: Auto Brightness
+              - entity: number.YOUR_FRAME_motion_sensitivity
+                name: Motion Sensitivity
+              - entity: select.YOUR_FRAME_motion_timer
+                name: Motion Timer
+      - type: grid
+        column_span: 3
+        cards:
+          - type: custom:frame-art-browser
+            frame: media_player.YOUR_FRAME
+            title: Art
+            column_span: 3
+            grid_options:
+              columns: 36
+              min_columns: 12

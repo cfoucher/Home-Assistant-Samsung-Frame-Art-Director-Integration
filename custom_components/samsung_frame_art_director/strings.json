@@ -1,8 +1,51 @@
 {
   "config": {
-    "flow_title": "Samsung Frame Art Director",
+    "flow_title": "Frame Curator",
     "step": {
       "user": {
+        "title": "Frame Curator",
+        "description": "Add the library first (one per Home Assistant), then one frame per TV.",
+        "menu_options": {
+          "library": "Add the library",
+          "frame": "Add a frame (TV)"
+        }
+      },
+      "library_role": {
+        "title": "Library role",
+        "description": "The primary holds the art and serves it. A client reads a primary's library over the internet.",
+        "menu_options": {
+          "library_primary": "Primary (this Home Assistant holds the library)",
+          "library_client": "Client (read another Home Assistant's library)"
+        }
+      },
+      "library_primary": {
+        "title": "Library primary",
+        "description": "Where the library and inbox live, and the optional AI tagging provider.",
+        "data": {
+          "library_dir": "Library folder",
+          "inbox_dir": "Inbox folder",
+          "ai_provider": "Provider",
+          "gemini_api_key": "Gemini API key",
+          "gemini_model": "Gemini model",
+          "openai_api_key": "OpenAI API key",
+          "openai_model": "OpenAI model",
+          "anthropic_api_key": "Anthropic API key",
+          "anthropic_model": "Anthropic model"
+        }
+      },
+      "library_client": {
+        "title": "Library client",
+        "description": "Connect to a library primary with the client key it gave you.",
+        "data": {
+          "source_url": "Primary URL",
+          "source_key": "Client key"
+        },
+        "data_description": {
+          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_key": "The key created in the primary's library options (Add a client key)."
+        }
+      },
+      "frame": {
         "description": "Enter your Samsung Frame TV IP address. If this is the first connection you should see a popup on your TV asking for authorization.",
         "data": {
           "host": "Host",
@@ -22,7 +65,7 @@
       },
       "discovery_confirm": {
         "title": "Set up {device}",
-        "description": "A Samsung TV ({device}) was found on your network. Set it up with Samsung Frame Art Director? You'll be asked to accept an authorization prompt on the TV next."
+        "description": "A Samsung TV ({device}) was found on your network. Set it up with Frame Curator? You'll be asked to accept an authorization prompt on the TV next."
       },
       "reconfigure": {
         "title": "Reconfigure Samsung Frame",
@@ -62,7 +105,10 @@
       "ip_control_rejected": "The TV rejected IP Control pairing. Return to Reconfigure > IP Control and approve the prompt to pair again.",
       "ip_control_unavailable": "IP Control is unavailable in the TV's current state. Enable IP Remote, leave Art Mode, and try again.",
       "ip_control_pairing_failed": "The TV returned an unexpected IP Control response. No token was saved.",
-      "ip_control_cannot_connect": "Cannot reach Samsung IP Control on ports 1516 or 1515. Enable IP Remote on the TV, keep normal TV viewing active, and check access from Home Assistant to these ports. Art/remote control can still work on ports 8001/8002. Existing credentials have not been changed."
+      "ip_control_cannot_connect": "Cannot reach Samsung IP Control on ports 1516 or 1515. Enable IP Remote on the TV, keep normal TV viewing active, and check access from Home Assistant to these ports. Art/remote control can still work on ports 8001/8002. Existing credentials have not been changed.",
+      "invalid_auth": "The primary refused this client key.",
+      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online."
     },
     "abort": {
       "already_in_progress": "A configuration flow is already in progress.",
@@ -71,63 +117,24 @@
       "reconfigure_successful": "The TV address was updated successfully.",
       "cannot_connect": "Cannot connect to the TV. Verify it is on and reachable on the network.",
       "wrong_device": "That address belongs to a different TV than the one configured here.",
-      "ip_control_pairing_successful": "IP Control pairing was successful for this TV."
+      "ip_control_pairing_successful": "IP Control pairing was successful for this TV.",
+      "library_required": "Add the library first, then add frames.",
+      "use_library_options": "The library is changed in its options (Configure)."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Art Director Options",
-        "description": "Everything here is optional and preconfigured. Add an AI key only if you want automatic tagging. Slideshow, matte and favorites are controlled by their own entities.",
+        "title": "Frame options",
+        "description": "Everything here is optional and preconfigured. AI tagging and the library folders are in the library entry's options. Slideshow, matte and favorites are controlled by their own entities.",
         "sections": {
-          "ai_tagging": {
-            "name": "AI Image Tagging",
-            "description": "Choose Without AI for local import with no cloud requests. Gallery, favorites and unfiltered slideshows work without tags. Cloud providers add tags and may charge for usage. Use Tag Untagged Library Images to classify existing imports later.",
+          "image": {
+            "name": "Image",
+            "description": "How images are fitted to the screen.",
             "data": {
-              "ai_provider": "Provider",
-              "gemini_api_key": "Gemini API key",
-              "gemini_model": "Gemini model",
-              "openai_api_key": "OpenAI API key",
-              "openai_model": "OpenAI model",
-              "anthropic_api_key": "Anthropic API key",
-              "anthropic_model": "Anthropic model"
-            },
-            "data_description": {
-              "ai_provider": "Without AI imports locally with empty tags. Tag filters do not match untagged images. Selecting Gemini, OpenAI or Anthropic sends the full image to that provider; configure its matching API key and model.",
-              "gemini_api_key": "Required only when Gemini is selected. Obtain a key at aistudio.google.com; usage charges may apply.",
-              "gemini_model": "Defaults to gemini-3.5-flash-lite. A custom model must accept image input.",
-              "openai_api_key": "Required for OpenAI image tagging. Sent directly through Home Assistant's HTTP client.",
-              "openai_model": "Defaults to gpt-4.1-mini. A custom model must accept image input.",
-              "anthropic_api_key": "Required for Anthropic image tagging. Sent directly through Home Assistant's HTTP client.",
-              "anthropic_model": "Defaults to claude-haiku-5-5. A custom model must accept image input."
-            }
-          },
-          "cleanup": {
-            "name": "Storage Cleanup",
-            "description": "Controls how the TV's limited internal storage is pruned.",
-            "data": {
-              "cleanup_max_items": "Max items on TV",
-              "cleanup_max_age_days": "Max age",
-              "cleanup_preserve_current": "Keep the current image",
-              "cleanup_dry_run": "Dry run (log only, don't delete)"
-            },
-            "data_description": {
-              "cleanup_max_items": "Maximum artworks to keep on the TV; oldest are deleted first.",
-              "cleanup_max_age_days": "Delete artworks older than this many days. 0 disables the age limit.",
-              "cleanup_dry_run": "Preview cleanup in the logs without deleting anything."
-            }
-          },
-          "folders": {
-            "name": "Folders & Image",
-            "description": "Where images live and how they are fitted to the screen.",
-            "data": {
-              "inbox_dir": "Inbox folder",
-              "library_dir": "Library folder",
               "resize_mode": "Image fit"
             },
             "data_description": {
-              "inbox_dir": "Folder scanned when you run Process Inbox; it is not monitored continuously.",
-              "library_dir": "Permanent folder for processed images used by rotation and the gallery.",
               "resize_mode": "'Crop' fills the screen and may trim edges; 'Fit' shows the whole image with black bars (better for portraits)."
             }
           },
@@ -157,7 +164,144 @@
             }
           }
         }
+      },
+      "library": {
+        "title": "Library options",
+        "menu_options": {
+          "ai": "AI tagging",
+          "folders": "Library and inbox folders",
+          "client_keys_add": "Add a client key",
+          "client_keys_revoke": "Revoke client keys",
+          "recreate_internal_key": "Recreate the internal key",
+          "source": "Primary URL and key",
+          "cache": "Cache and sync"
+        }
+      },
+      "ai": {
+        "title": "AI tagging",
+        "description": "Choose Without AI for local import with no cloud requests. Cloud providers receive the full image and may charge for usage.",
+        "data": {
+          "ai_provider": "Provider",
+          "gemini_api_key": "Gemini API key",
+          "gemini_model": "Gemini model",
+          "openai_api_key": "OpenAI API key",
+          "openai_model": "OpenAI model",
+          "anthropic_api_key": "Anthropic API key",
+          "anthropic_model": "Anthropic model"
+        }
+      },
+      "folders": {
+        "title": "Folders",
+        "data": {
+          "library_dir": "Library folder",
+          "inbox_dir": "Inbox folder"
+        }
+      },
+      "client_keys_add": {
+        "title": "Add a client key",
+        "description": "Name the household that will use this key. The key is shown once, on the next page.",
+        "data": {
+          "name": "Name"
+        }
+      },
+      "client_keys_created": {
+        "title": "Client key for {name}",
+        "description": "Copy this key now; it is not shown again and is not stored here.\n\n`{secret}`\n\nEnter it, with this primary's public URL, when adding the library on the client."
+      },
+      "client_keys_revoke": {
+        "title": "Revoke client keys",
+        "description": "A revoked key is refused from its very next request.",
+        "data": {
+          "keys": "Keys to revoke"
+        }
+      },
+      "recreate_internal_key": {
+        "title": "Recreate the internal key",
+        "description": "This Home Assistant reads its own library with a hidden internal key. Submit to replace it; the library reloads."
+      },
+      "source": {
+        "title": "Primary URL and key",
+        "data": {
+          "source_url": "Primary URL",
+          "source_key": "Client key"
+        },
+        "data_description": {
+          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_key": "The key created in the primary's library options (Add a client key)."
+        }
+      },
+      "cache": {
+        "title": "Cache and sync",
+        "data": {
+          "cache_cap_gb": "Cache safety cap",
+          "sync_interval_min": "Sync interval"
+        },
+        "data_description": {
+          "cache_cap_gb": "Upper limit for the frame cache. Normal use stays far below it.",
+          "sync_interval_min": "How often to check the primary for changes."
+        }
       }
+    },
+    "error": {
+      "invalid_auth": "The primary refused this client key.",
+      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online.",
+      "name_required": "Enter a name.",
+      "name_in_use": "A key with this name already exists."
+    },
+    "abort": {
+      "no_client_keys": "There are no client keys to revoke."
+    }
+  },
+  "issues": {
+    "library_unreadable": {
+      "title": "Library sync skipped: library folder unusable",
+      "description": "Sync Library did nothing because the library folder {path} is unusable: {reason}. A missing mount must not look like deleted art, so no entries were removed. Check that the folder is mounted and holds the images, then run Sync Library again."
+    },
+    "bulk_delete_blocked": {
+      "title": "Library sync kept entries without files",
+      "description": "Sync Library found {count} of {total} library entries without a file and deleted none of them, because that is more than 20 entries or 5% of the library. Deletions reach every box. If the files really are gone, run Sync Library with confirm_bulk_delete enabled."
+    },
+    "export_failed": {
+      "title": "Library export failed",
+      "description": "The library export to {path} failed: {error}. The library database is unaffected. Check that the folder is mounted and writable."
+    },
+    "export_unreadable": {
+      "title": "Library export kept an unreadable library.json",
+      "description": "The current {latest} cannot be read ({error}), so the export did not overwrite it: it may be the only good copy. The new state was written to {path}. Check or move the file; to replace it, run Export Library Now with accept_export_shrink enabled."
+    },
+    "bulk_delete_blocked_purge": {
+      "title": "Purge Database was not run",
+      "description": "Purge Database empties the library table, and the empty library reaches every box. It deleted nothing because confirm_bulk_delete was not enabled. To purge anyway, run Purge Database again with confirm_bulk_delete enabled; it first writes the library export so Restore Library From Export can bring the tags back."
+    },
+    "export_shrank": {
+      "title": "Library export kept the previous copy",
+      "description": "The library dropped from {previous} to {current} entries ({previous_tagged} to {current_tagged} tagged) since the last export, more than 20 entries or 5%. The previous library.json was kept so a restore can recover it; the new state was written to {path}. If the removal was deliberate, run Export Library Now with accept_export_shrink enabled. Otherwise restore the library with Restore Library From Export."
+    },
+    "card_resource_manual": {
+      "title": "Add the Frame Curator card resource by hand",
+      "description": "Frame Curator could not add its dashboard card as a resource, usually because dashboards are in YAML mode. Add this resource as a JavaScript module: {url}. In YAML mode, put it under lovelace: resources: with type: module. Remove any older /local/frameart/frame-art-browser.js resource."
+    },
+    "rule_differs": {
+      "title": "{frame}: the old rule selects different art than the playlist",
+      "description": "The migration kept {frame}'s current selection as its playlist ({playlist_count} images). The rule copied from input_text.frame_art_rule, \"{rule}\", would select {rule_count} images. The rule is stored but not applied, so nothing changes until you decide. Apply it now to make the playlist follow the rule, or ignore this to keep the playlist and set a new rule later.",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Apply the rule now",
+            "description": "Make {frame}'s playlist follow \"{rule}\" ({rule_count} images instead of {playlist_count}). Images that still match keep their place."
+          }
+        },
+        "abort": {
+          "frame_not_loaded": "The frame is not loaded. Try again once it is running.",
+          "rule_not_applied": "The rule was not applied: {error}. The playlist is unchanged.",
+          "no_pending_rule": "A newer rule has been set since the migration, so there is no old rule left to apply. Nothing was changed."
+        }
+      }
+    },
+    "migration_incomplete": {
+      "title": "{frame}: playlist migration did not finish",
+      "description": "The migration could not confirm {frame}'s playlist ({reason}: expected {expected} images, read back {got}). The current rotation tags were left in place and nothing was deleted. The frame keeps running and the migration is retried at the next start. If this persists, check the frame database in the samsung_frame_director folder."
     }
   }
 }

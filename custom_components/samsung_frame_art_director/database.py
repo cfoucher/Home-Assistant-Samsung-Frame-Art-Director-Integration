@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from homeassistant.core import HomeAssistant
 
 from .const import DB_DIR, DB_FILE
+from .library_db import SHARED_LIBRARY_TABLES
 
 
 @contextmanager
@@ -22,12 +23,22 @@ def sqlite_connection(*args, **kwargs):
         connection.close()
 
 
+def _drop_shared_library_tables(connection) -> None:
+    """Remove library tables that belong only to the shared database.
+
+    A per-frame copy of them would shadow the attached shared tables for
+    unqualified names.
+    """
+    for table in SHARED_LIBRARY_TABLES:
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+
 def _prepare_entry_database(legacy_path: str, entry_path: str) -> None:
     """Create the database directory and migrate legacy data once."""
     os.makedirs(os.path.dirname(entry_path), exist_ok=True)
     if os.path.exists(entry_path):
         with sqlite_connection(entry_path) as connection:
-            connection.execute("DROP TABLE IF EXISTS local_art")
+            _drop_shared_library_tables(connection)
         return
     if not os.path.exists(legacy_path):
         return
@@ -39,7 +50,7 @@ def _prepare_entry_database(legacy_path: str, entry_path: str) -> None:
             sqlite_connection(migration_path) as destination,
         ):
             source.backup(destination)
-            destination.execute("DROP TABLE IF EXISTS local_art")
+            _drop_shared_library_tables(destination)
         os.replace(migration_path, entry_path)
     finally:
         if os.path.exists(migration_path):

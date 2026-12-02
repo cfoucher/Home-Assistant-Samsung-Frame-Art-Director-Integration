@@ -16,6 +16,7 @@ from io import BytesIO
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
+from homeassistant.helpers import issue_registry as ir
 from PIL import Image
 
 from .ai import (
@@ -30,16 +31,28 @@ from .ai import (
 from .api import SamsungFrameClient
 from .const import (
     AI_PROVIDER_NONE,
+    BULK_DELETE_MAX_FRACTION,
+    BULK_DELETE_MAX_ROWS,
     CONF_AI_MODEL,
     CONF_AI_PROVIDER,
     CONF_INBOX_DIR,
     CONF_LIBRARY_DIR,
     DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
+    DOMAIN,
 )
-from .file_access import UnsafeLocalPathError, ensure_allowed_local_path
+from .file_access import (
+    UnsafeLocalPathError,
+    ensure_allowed_local_path,
+    library_unreadable_reason,
+)
+from .roles import library_entry
+from .thumbs import async_index_new_file
 
 _LOGGER = logging.getLogger(__name__)
+
+ISSUE_LIBRARY_UNREADABLE = "library_unreadable"
+ISSUE_BULK_DELETE_BLOCKED = "bulk_delete_blocked"
 
 MAX_AI_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 MAX_AI_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
@@ -111,20 +124,30 @@ class ContentCurator:
         self.hass = hass
         self.entry = entry
         self.api = api
-        self._inbox_dir = entry.options.get(CONF_INBOX_DIR) or DEFAULT_INBOX_DIR
-        self._library_dir = entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
+        options = self._options()
+        self._inbox_dir = options.get(CONF_INBOX_DIR) or DEFAULT_INBOX_DIR
+        self._library_dir = options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
+
+    def _options(self):
+        """AI and folder options: the library entry's, else the frame's own.
+
+        The frame fallback covers frames from before the library entry.
+        """
+        library = library_entry(self.hass)
+        return library.options if library is not None else self.entry.options
 
     def _configured_provider(self) -> tuple[AIProviderSpec | None, str, str]:
         """Return provider spec, matching credential and model atomically."""
-        provider = self.entry.options.get(
+        options = self._options()
+        provider = options.get(
             CONF_AI_PROVIDER,
             "gemini",
         ).lower()
         spec = get_provider_spec(provider)
         if spec is None:
             return None, "", ""
-        api_key = self.entry.options.get(spec.credential_option, "")
-        model = self.entry.options.get(spec.model_option, "") or self.entry.options.get(CONF_AI_MODEL, "") or spec.default_model
+        api_key = options.get(spec.credential_option, "")
+        model = options.get(spec.model_option, "") or options.get(CONF_AI_MODEL, "") or spec.default_model
         return spec, api_key, model
 
     def _build_analyzer(self):
@@ -134,7 +157,7 @@ class ContentCurator:
         """
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-        if self.entry.options.get(CONF_AI_PROVIDER) == AI_PROVIDER_NONE:
+        if self._options().get(CONF_AI_PROVIDER) == AI_PROVIDER_NONE:
             return None, "", None
         spec, api_key, model = self._configured_provider()
         if spec is None:
@@ -288,6 +311,7 @@ class ContentCurator:
                     file_size=image.file_size,
                 )
                 processed_count += 1
+                await async_index_new_file(self.hass, dest_path)
 
             except Exception as e:
                 _LOGGER.error(
@@ -303,14 +327,51 @@ class ContentCurator:
             summary["error"] = batch_error
         return summary
 
-    async def async_sync_library(self):
+    async def async_sync_library(self, confirm_bulk_delete: bool = False):
         """Serialize a full library reconciliation."""
         async with _curator_lock(self.hass):
-            return await self._async_sync_library_locked()
+            return await self._async_sync_library_locked(confirm_bulk_delete)
 
-    async def _async_sync_library_locked(self):
+    def _library_readable(self) -> str | None:
+        """Blocking: return why the library directory cannot be trusted, or None."""
+        return library_unreadable_reason(self.hass, self._library_dir)
+
+    def _issue(self, issue_id: str, placeholders: dict[str, str] | None) -> None:
+        """Raise (placeholders given) or clear a repair issue."""
+        if placeholders is None:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=issue_id,
+            translation_placeholders=placeholders,
+        )
+
+    async def _async_sync_library_locked(self, confirm_bulk_delete: bool = False):
         """Full bidirectional sync: remove stale entries, deduplicate, and add untracked files."""
         _LOGGER.info("Sync Library: Starting full sync...")
+
+        # ── Guard: never act on a library folder we cannot see ─────────
+        unreadable = await self.hass.async_add_executor_job(self._library_readable)
+        if unreadable is not None:
+            _LOGGER.error(
+                "Sync Library: Skipped; library folder %s is unusable: %s",
+                self._library_dir,
+                unreadable,
+            )
+            self._issue(ISSUE_LIBRARY_UNREADABLE, {"path": str(self._library_dir), "reason": unreadable})
+            return {
+                "added": 0,
+                "skipped": 0,
+                "stale_removed": 0,
+                "duplicates_removed": 0,
+                "error": f"Library folder {self._library_dir} is unusable ({unreadable}); nothing was changed.",
+            }
+        self._issue(ISSUE_LIBRARY_UNREADABLE, None)
 
         # ── Phase 1: Remove duplicates ──────────────────────────────────
         dupes_removed = await self.api.async_remove_duplicate_local_art()
@@ -335,6 +396,23 @@ class ContentCurator:
             return stale
 
         stale_paths = await self.hass.async_add_executor_job(_check_stale)
+        stale_blocked = 0
+        total = len(db_paths)
+        if stale_paths and not confirm_bulk_delete and (
+            len(stale_paths) > BULK_DELETE_MAX_ROWS
+            or len(stale_paths) > total * BULK_DELETE_MAX_FRACTION
+        ):
+            stale_blocked = len(stale_paths)
+            _LOGGER.warning(
+                "Sync Library: %d of %d entries have no file; refusing to delete that many "
+                "without confirm_bulk_delete",
+                stale_blocked,
+                total,
+            )
+            self._issue(ISSUE_BULK_DELETE_BLOCKED, {"count": str(stale_blocked), "total": str(total)})
+            stale_paths = []
+        else:
+            self._issue(ISSUE_BULK_DELETE_BLOCKED, None)
 
         for path in stale_paths:
             removed = await self.api.async_remove_local_art_by_path(path)
@@ -444,6 +522,7 @@ class ContentCurator:
                     )
                     added_count += 1
                     _LOGGER.info("Sync Library: Added '%s' -> Tags: %s", os.path.basename(path), tags)
+                    await async_index_new_file(self.hass, str(path))
                 except Exception as e:
                     skipped_count += 1
                     _LOGGER.error("Sync Library: Failed to process '%s': %s", os.path.basename(path), e)
@@ -457,8 +536,17 @@ class ContentCurator:
             "stale_removed": stale_count,
             "duplicates_removed": dupes_removed,
         }
+        warnings = []
+        if stale_blocked:
+            summary["stale_blocked"] = stale_blocked
+            warnings.append(
+                f"{stale_blocked} entries without a file were kept; "
+                "run again with confirm_bulk_delete to remove them."
+            )
         if analyzer_err and missing_files:
-            summary["warning"] = analyzer_err
+            warnings.append(analyzer_err)
+        if warnings:
+            summary["warning"] = " ".join(warnings)
         if batch_error:
             summary["error"] = batch_error
         return summary

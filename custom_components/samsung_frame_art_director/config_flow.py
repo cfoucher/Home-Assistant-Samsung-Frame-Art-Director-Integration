@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -36,27 +38,40 @@ from .const import (
     CONF_AI_PROVIDER,
     CONF_ANTHROPIC_API_KEY,
     CONF_ANTHROPIC_MODEL,
+    CONF_CACHE_CAP_GB,
+    CONF_CLIENT_KEYS,
     CONF_DUID,
     CONF_ENABLE_ART_SETTINGS,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_MODEL,
     CONF_INBOX_DIR,
+    CONF_INTERNAL_KEY,
     CONF_IP_CONTROL_PORT,
     CONF_IP_CONTROL_TOKEN,
+    CONF_KIND,
     CONF_LIBRARY_DIR,
     CONF_OPENAI_API_KEY,
     CONF_OPENAI_MODEL,
     CONF_RESIZE_MODE,
+    CONF_ROLE,
+    CONF_SOURCE_KEY,
+    CONF_SOURCE_URL,
+    CONF_SYNC_INTERVAL,
     DATA_REAUTH_CONNECTION,
     DEFAULT_ANTHROPIC_MODEL,
-    DEFAULT_CLEANUP_MAX_ITEMS,
+    DEFAULT_CACHE_CAP_GB,
     DEFAULT_ENABLE_ART_SETTINGS,
     DEFAULT_GEMINI_MODEL,
     DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_RESIZE_MODE,
+    DEFAULT_SYNC_INTERVAL_MIN,
     ENCRYPTED_WEBSOCKET_PORT,
+    INTERNAL_KEY_NAME,
+    KIND_FRAME,
+    KIND_LIBRARY,
+    LIBRARY_UNIQUE_ID,
     REAUTH_CONNECTION_IP_CONTROL,
     RESIZE_MODE_CROP,
     RESIZE_MODE_FIT,
@@ -65,6 +80,8 @@ from .const import (
     RESULT_INVALID_PIN,
     RESULT_NOT_SUPPORTED,
     RESULT_SUCCESS,
+    ROLE_CLIENT,
+    ROLE_PRIMARY,
 )
 from .ip_control import (
     IPControlAuthError,
@@ -73,8 +90,13 @@ from .ip_control import (
     IPControlUnavailableError,
 )
 from .ip_control_pairing import async_pair_ip_control
+from .roles import entry_kind, frame_entries, library_entry
+from .share_auth import ClientKey, keys_from_options, keys_to_options, new_key
+from .share_client import ShareClient, SourceError
 
 _LOGGER = logging.getLogger(__name__)
+
+LIBRARY_TITLE = "Frame Curator library"
 
 DATA_SCHEMA = vol.Schema({vol.Required(CONF_HOST): str, vol.Optional(CONF_NAME, default="Samsung Frame"): str})
 
@@ -96,10 +118,103 @@ def _normalize_host(raw: str) -> str:
     return host.strip()
 
 
-class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_art_director"):
-    """Handle a config flow for Samsung Frame Art Director."""
+def _normalize_source_url(raw: str) -> str | None:
+    """Return the primary's base URL without a trailing slash, or None if unusable."""
+    url = (raw or "").strip().rstrip("/")
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    return url
 
-    VERSION = 3
+
+async def _async_validate_source(hass, raw_url: str, key: str) -> tuple[str | None, str | None]:
+    """Check a library source with one change-set request.
+
+    Return ``(url, None)`` when the source answers, else ``(None, error)``.
+    """
+    url = _normalize_source_url(raw_url)
+    if url is None:
+        return None, "invalid_url"
+    key = (key or "").strip()
+    if not key:
+        return None, "invalid_auth"
+    client = ShareClient(async_get_clientsession(hass), url, key)
+    try:
+        await client.fetch_changes(None, None, None)
+    except SourceError as err:
+        if err.status in (401, 403):
+            return None, "invalid_auth"
+        return None, "cannot_reach_source"
+    return url, None
+
+
+def _ai_fields(opts) -> dict:
+    """AI provider, keys and models; defaults from ``opts``."""
+    selected_provider = opts.get(CONF_AI_PROVIDER, AI_PROVIDER_GEMINI)
+    legacy_model = opts.get(CONF_AI_MODEL, "")
+
+    def _model_default(provider: str, option: str, fallback: str) -> str:
+        """Carry a legacy shared model into only its selected provider field."""
+        return opts.get(
+            option,
+            legacy_model if selected_provider == provider and legacy_model else fallback,
+        )
+
+    return {
+        vol.Optional(CONF_AI_PROVIDER, default=opts.get(CONF_AI_PROVIDER, AI_PROVIDER_GEMINI)): SelectSelector(
+            SelectSelectorConfig(
+                options=[
+                    SelectOptionDict(value=AI_PROVIDER_NONE, label="Without AI (local import)"),
+                    SelectOptionDict(value=AI_PROVIDER_GEMINI, label="Google Gemini"),
+                    SelectOptionDict(value=AI_PROVIDER_OPENAI, label="OpenAI"),
+                    SelectOptionDict(value=AI_PROVIDER_ANTHROPIC, label="Anthropic"),
+                ],
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
+        vol.Optional(CONF_GEMINI_API_KEY, default=opts.get(CONF_GEMINI_API_KEY, "")): _PASSWORD,
+        vol.Optional(
+            CONF_GEMINI_MODEL,
+            default=_model_default(AI_PROVIDER_GEMINI, CONF_GEMINI_MODEL, DEFAULT_GEMINI_MODEL),
+        ): _TEXT,
+        vol.Optional(CONF_OPENAI_API_KEY, default=opts.get(CONF_OPENAI_API_KEY, "")): _PASSWORD,
+        vol.Optional(
+            CONF_OPENAI_MODEL,
+            default=_model_default(AI_PROVIDER_OPENAI, CONF_OPENAI_MODEL, DEFAULT_OPENAI_MODEL),
+        ): _TEXT,
+        vol.Optional(CONF_ANTHROPIC_API_KEY, default=opts.get(CONF_ANTHROPIC_API_KEY, "")): _PASSWORD,
+        vol.Optional(
+            CONF_ANTHROPIC_MODEL,
+            default=_model_default(AI_PROVIDER_ANTHROPIC, CONF_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_MODEL),
+        ): _TEXT,
+    }
+
+
+def _folder_fields(opts) -> dict:
+    return {
+        vol.Required(CONF_LIBRARY_DIR, default=opts.get(CONF_LIBRARY_DIR, DEFAULT_LIBRARY_DIR)): _TEXT,
+        vol.Required(CONF_INBOX_DIR, default=opts.get(CONF_INBOX_DIR, DEFAULT_INBOX_DIR)): _TEXT,
+    }
+
+
+def _source_fields(opts) -> dict:
+    return {
+        vol.Required(CONF_SOURCE_URL, default=opts.get(CONF_SOURCE_URL, "")): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.URL)
+        ),
+        vol.Required(CONF_SOURCE_KEY, default=opts.get(CONF_SOURCE_KEY, "")): _PASSWORD,
+    }
+
+
+class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_art_director"):
+    """Add the library (primary or client) or a frame (one TV)."""
+
+    VERSION = 4
 
     def __init__(self) -> None:
         self._host: str | None = None
@@ -111,6 +226,76 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
         self._encrypted_auth = None
 
     async def async_step_user(self, user_input: dict | None = None):
+        """Ask whether to add the library or a frame."""
+        return self.async_show_menu(step_id="user", menu_options=["library", "frame"])
+
+    async def async_step_library(self, user_input: dict | None = None):
+        """At most one library entry per Home Assistant."""
+        await self.async_set_unique_id(LIBRARY_UNIQUE_ID)
+        self._abort_if_unique_id_configured()
+        return await self.async_step_library_role()
+
+    async def async_step_library_role(self, user_input: dict | None = None):
+        return self.async_show_menu(
+            step_id="library_role", menu_options=["library_primary", "library_client"]
+        )
+
+    async def async_step_library_primary(self, user_input: dict | None = None):
+        """The primary: library and inbox folders, AI tagging."""
+        if user_input is not None:
+            secret, internal = new_key(INTERNAL_KEY_NAME, internal=True)
+            options = {**user_input, CONF_CLIENT_KEYS: keys_to_options([internal])}
+            return self.async_create_entry(
+                title=LIBRARY_TITLE,
+                data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_PRIMARY, CONF_INTERNAL_KEY: secret},
+                options=options,
+            )
+        return self.async_show_form(
+            step_id="library_primary",
+            data_schema=vol.Schema({**_folder_fields({}), **_ai_fields({})}),
+        )
+
+    async def async_step_import(self, import_data: dict[str, Any]):
+        """The primary library from a version 3 frame's settings (no user step)."""
+        await self.async_set_unique_id(LIBRARY_UNIQUE_ID)
+        self._abort_if_unique_id_configured()
+        secret, internal = new_key(INTERNAL_KEY_NAME, internal=True)
+        return self.async_create_entry(
+            title=LIBRARY_TITLE,
+            data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_PRIMARY, CONF_INTERNAL_KEY: secret},
+            options={**import_data, CONF_CLIENT_KEYS: keys_to_options([internal])},
+        )
+
+    async def async_step_library_client(self, user_input: dict | None = None):
+        """A client: the primary's URL and this box's client key."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            url, error = await _async_validate_source(
+                self.hass, user_input[CONF_SOURCE_URL], user_input[CONF_SOURCE_KEY]
+            )
+            if error is None:
+                return self.async_create_entry(
+                    title=LIBRARY_TITLE,
+                    data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_CLIENT},
+                    options={
+                        CONF_SOURCE_URL: url,
+                        CONF_SOURCE_KEY: user_input[CONF_SOURCE_KEY].strip(),
+                        CONF_CACHE_CAP_GB: DEFAULT_CACHE_CAP_GB,
+                        CONF_SYNC_INTERVAL: DEFAULT_SYNC_INTERVAL_MIN,
+                    },
+                )
+            errors = {"base": error}
+        defaults = {CONF_SOURCE_URL: (user_input or {}).get(CONF_SOURCE_URL, "")}
+        return self.async_show_form(
+            step_id="library_client",
+            data_schema=vol.Schema(_source_fields(defaults)),
+            errors=errors,
+        )
+
+    async def async_step_frame(self, user_input: dict | None = None):
+        """Pair a TV. A frame needs the library first."""
+        if library_entry(self.hass) is None:
+            return self.async_abort(reason="library_required")
         # Enable verbose logs during flow to capture early diagnostics
         try:
             logging.getLogger("custom_components.samsung_frame_art_director").setLevel(logging.DEBUG)
@@ -120,7 +305,7 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
             logging.getLogger("samsungtvws.connection").setLevel(logging.WARNING)
         except Exception:  # noqa: BLE001
             pass
-        _LOGGER.debug("Flow step_user: user_input=%s", bool(user_input))
+        _LOGGER.debug("Flow step_frame: user_input=%s", bool(user_input))
         errors: dict[str, str] | None = None
         if user_input is not None:
             self._host = _normalize_host(user_input[CONF_HOST])
@@ -154,15 +339,19 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
                 return await self.async_step_pairing()
 
         return self.async_show_form(
-            step_id="user",
+            step_id="frame",
             data_schema=DATA_SCHEMA,
             errors=errors or {},
         )
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> OptionsFlowHandler:
-        """Get the options flow for this handler."""
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> config_entries.OptionsFlow:
+        """Library entries and frame entries have different options."""
+        if entry_kind(config_entry) == KIND_LIBRARY:
+            return LibraryOptionsFlow(config_entry)
         return OptionsFlowHandler(config_entry)
 
     async def async_step_pairing(self, user_input: dict | None = None):
@@ -189,6 +378,7 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
                 self._token = result.token or self._token
                 _LOGGER.info("Pairing success: host=%s token_present=%s", self._host, bool(self._token))
                 data = {
+                    CONF_KIND: KIND_FRAME,
                     CONF_HOST: self._host,
                     CONF_PORT: self._port,
                     CONF_NAME: self._name,
@@ -235,6 +425,7 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
             res = await async_encrypted_try_pin(self._encrypted_auth, pin)
             if res.result == RESULT_SUCCESS:
                 data = {
+                    CONF_KIND: KIND_FRAME,
                     CONF_HOST: self._host,
                     CONF_PORT: self._port,
                     CONF_NAME: self._name,
@@ -307,15 +498,19 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
         raw_mac = getattr(discovery_info, "macaddress", None)
         if ip and raw_mac:
             mac = format_mac(raw_mac)
-            for entry in self._async_current_entries():
+            for entry in frame_entries(self.hass):
                 if entry.data.get(CONF_HOST) == ip and not entry.options.get("mac_address"):
                     _LOGGER.debug("DHCP: storing MAC %s for %s", mac, ip)
                     self.hass.config_entries.async_update_entry(entry, options={**entry.options, "mac_address": mac})
                     break
+        if library_entry(self.hass) is None:
+            return self.async_abort(reason="library_required")
         return self.async_abort(reason="already_configured")
 
     async def async_step_zeroconf(self, discovery_info):
         """Handle a Samsung TV discovered via zeroconf (_samsungmsf._tcp)."""
+        if library_entry(self.hass) is None:
+            return self.async_abort(reason="library_required")
         host = _normalize_host(getattr(discovery_info, "host", "") or "")
         if not host:
             return self.async_abort(reason="cannot_connect")
@@ -356,6 +551,8 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
     async def async_step_reconfigure(self, user_input: dict | None = None):
         """Choose which per-TV connection should be reconfigured."""
         entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        if entry is not None and entry_kind(entry) == KIND_LIBRARY:
+            return self.async_abort(reason="use_library_options")
         device = entry.data.get(CONF_NAME, entry.title) if entry else "Samsung Frame"
         self.context["title_placeholders"] = {"device": device}
         return self.async_show_menu(
@@ -432,24 +629,10 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
 
 
 # Options flow: section key -> the flat option keys it contains. Single source
-# of truth used to flatten the nested section payload on save.
+# of truth used to flatten the nested section payload on save. AI tagging and
+# the folders live on the library entry; TV storage cleanup is gone.
 OPTION_SECTIONS: dict[str, list[str]] = {
-    "ai_tagging": [
-        CONF_AI_PROVIDER,
-        CONF_GEMINI_API_KEY,
-        CONF_GEMINI_MODEL,
-        CONF_OPENAI_API_KEY,
-        CONF_OPENAI_MODEL,
-        CONF_ANTHROPIC_API_KEY,
-        CONF_ANTHROPIC_MODEL,
-    ],
-    "cleanup": [
-        "cleanup_max_items",
-        "cleanup_max_age_days",
-        "cleanup_preserve_current",
-        "cleanup_dry_run",
-    ],
-    "folders": [CONF_INBOX_DIR, CONF_LIBRARY_DIR, CONF_RESIZE_MODE],
+    "image": [CONF_RESIZE_MODE],
     "power": ["mac_address", "use_wol_before_on", "use_power_key_on_off"],
     "advanced": [CONF_ENABLE_ART_SETTINGS, "diagnostics_verbose"],
 }
@@ -458,7 +641,7 @@ _TEXT = TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT))
 _PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
-# Options Flow
+# Frame options flow
 class OptionsFlowHandler(config_entries.OptionsFlow):
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:  # type: ignore[name-defined]
         self._entry = config_entry
@@ -477,79 +660,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data=merged)
 
         opts = self._entry.options or {}
-        selected_provider = opts.get(CONF_AI_PROVIDER, AI_PROVIDER_GEMINI)
-        legacy_model = opts.get(CONF_AI_MODEL, "")
 
-        def _model_default(provider: str, option: str, fallback: str) -> str:
-            """Carry a legacy shared model into only its selected provider field."""
-            return opts.get(
-                option,
-                legacy_model if selected_provider == provider and legacy_model else fallback,
-            )
-
-        ai_schema = vol.Schema(
+        image_schema = vol.Schema(
             {
-                vol.Optional(CONF_AI_PROVIDER, default=opts.get(CONF_AI_PROVIDER, AI_PROVIDER_GEMINI)): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(value=AI_PROVIDER_NONE, label="Without AI (local import)"),
-                            SelectOptionDict(value=AI_PROVIDER_GEMINI, label="Google Gemini"),
-                            SelectOptionDict(value=AI_PROVIDER_OPENAI, label="OpenAI"),
-                            SelectOptionDict(value=AI_PROVIDER_ANTHROPIC, label="Anthropic"),
-                        ],
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                vol.Optional(CONF_GEMINI_API_KEY, default=opts.get(CONF_GEMINI_API_KEY, "")): _PASSWORD,
-                vol.Optional(
-                    CONF_GEMINI_MODEL,
-                    default=_model_default(
-                        AI_PROVIDER_GEMINI,
-                        CONF_GEMINI_MODEL,
-                        DEFAULT_GEMINI_MODEL,
-                    ),
-                ): _TEXT,
-                vol.Optional(CONF_OPENAI_API_KEY, default=opts.get(CONF_OPENAI_API_KEY, "")): _PASSWORD,
-                vol.Optional(
-                    CONF_OPENAI_MODEL,
-                    default=_model_default(
-                        AI_PROVIDER_OPENAI,
-                        CONF_OPENAI_MODEL,
-                        DEFAULT_OPENAI_MODEL,
-                    ),
-                ): _TEXT,
-                vol.Optional(
-                    CONF_ANTHROPIC_API_KEY,
-                    default=opts.get(CONF_ANTHROPIC_API_KEY, ""),
-                ): _PASSWORD,
-                vol.Optional(
-                    CONF_ANTHROPIC_MODEL,
-                    default=_model_default(
-                        AI_PROVIDER_ANTHROPIC,
-                        CONF_ANTHROPIC_MODEL,
-                        DEFAULT_ANTHROPIC_MODEL,
-                    ),
-                ): _TEXT,
-            }
-        )
-
-        cleanup_schema = vol.Schema(
-            {
-                vol.Optional("cleanup_max_items", default=opts.get("cleanup_max_items", DEFAULT_CLEANUP_MAX_ITEMS)): NumberSelector(
-                    NumberSelectorConfig(min=1, max=500, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="items")
-                ),
-                vol.Optional("cleanup_max_age_days", default=opts.get("cleanup_max_age_days", 0)): NumberSelector(
-                    NumberSelectorConfig(min=0, max=3650, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="days")
-                ),
-                vol.Optional("cleanup_preserve_current", default=opts.get("cleanup_preserve_current", True)): BooleanSelector(),
-                vol.Optional("cleanup_dry_run", default=opts.get("cleanup_dry_run", False)): BooleanSelector(),
-            }
-        )
-
-        folders_schema = vol.Schema(
-            {
-                vol.Optional(CONF_INBOX_DIR, default=opts.get(CONF_INBOX_DIR, DEFAULT_INBOX_DIR)): _TEXT,
-                vol.Optional(CONF_LIBRARY_DIR, default=opts.get(CONF_LIBRARY_DIR, DEFAULT_LIBRARY_DIR)): _TEXT,
                 vol.Optional(CONF_RESIZE_MODE, default=opts.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE)): SelectSelector(
                     SelectSelectorConfig(
                         options=[
@@ -582,11 +695,178 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
 
         schema = vol.Schema(
             {
-                "ai_tagging": section(ai_schema, {"collapsed": False}),
-                "cleanup": section(cleanup_schema, {"collapsed": True}),
-                "folders": section(folders_schema, {"collapsed": True}),
+                "image": section(image_schema, {"collapsed": False}),
                 "power": section(power_schema, {"collapsed": True}),
                 "advanced": section(advanced_schema, {"collapsed": True}),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)
+
+
+# Library options flow
+class LibraryOptionsFlow(config_entries.OptionsFlow):
+    """Primary: AI, folders and keys. Client: source and cache."""
+
+    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
+        self._entry = config_entry
+        self._new_secret: str | None = None
+        self._new_name: str | None = None
+
+    def _options(self) -> dict:
+        return dict(self._entry.options or {})
+
+    def _keys(self) -> list[ClientKey]:
+        return keys_from_options(self._entry.options or {})
+
+    def _save(self, updates: dict):
+        return self.async_create_entry(title="", data={**self._options(), **updates})
+
+    async def async_step_init(self, user_input: dict | None = None):
+        if self._entry.data.get(CONF_ROLE) == ROLE_CLIENT:
+            menu = ["source", "cache"]
+        else:
+            menu = ["ai", "folders", "client_keys_add", "client_keys_revoke", "recreate_internal_key"]
+        # Own step id: "init" carries the frame form's translations.
+        return self.async_show_menu(step_id="library", menu_options=menu)
+
+    async def async_step_library(self, user_input: dict | None = None):
+        return await self.async_step_init(user_input)
+
+    # -- primary --------------------------------------------------------------
+
+    async def async_step_ai(self, user_input: dict | None = None):
+        if user_input is not None:
+            return self._save(user_input)
+        return self.async_show_form(step_id="ai", data_schema=vol.Schema(_ai_fields(self._options())))
+
+    async def async_step_folders(self, user_input: dict | None = None):
+        if user_input is not None:
+            return self._save(user_input)
+        return self.async_show_form(step_id="folders", data_schema=vol.Schema(_folder_fields(self._options())))
+
+    async def async_step_client_keys_add(self, user_input: dict | None = None):
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            name = (user_input.get("name") or "").strip()
+            keys = self._keys()
+            if not name:
+                errors = {"name": "name_required"}
+            elif any(key.name == name for key in keys):
+                errors = {"name": "name_in_use"}
+            else:
+                secret, key = new_key(name)
+                # Stored now, so the key works even if the dialog is closed
+                # before the confirmation; only the digest is stored.
+                self.hass.config_entries.async_update_entry(
+                    self._entry,
+                    options={**self._options(), CONF_CLIENT_KEYS: keys_to_options([*keys, key])},
+                )
+                self._new_secret = secret
+                self._new_name = name
+                return await self.async_step_client_keys_created()
+        return self.async_show_form(
+            step_id="client_keys_add",
+            data_schema=vol.Schema({vol.Required("name"): _TEXT}),
+            errors=errors,
+        )
+
+    async def async_step_client_keys_created(self, user_input: dict | None = None):
+        """Show the new secret once. Closing this step forgets it."""
+        if user_input is not None or self._new_secret is None:
+            self._new_secret = None
+            return self._save({})
+        return self.async_show_form(
+            step_id="client_keys_created",
+            data_schema=vol.Schema({}),
+            description_placeholders={"name": self._new_name or "", "secret": self._new_secret},
+        )
+
+    async def async_step_client_keys_revoke(self, user_input: dict | None = None):
+        keys = self._keys()
+        revocable = [key for key in keys if not key.internal]
+        if not revocable:
+            return self.async_abort(reason="no_client_keys")
+        if user_input is not None:
+            revoke = set(user_input.get("keys") or [])
+            kept = [key for key in keys if key.internal or key.key_id not in revoke]
+            return self._save({CONF_CLIENT_KEYS: keys_to_options(kept)})
+
+        runtime = getattr(self._entry, "runtime_data", None)
+        last_seen = getattr(runtime, "last_seen", None)
+
+        def _label(key: ClientKey) -> str:
+            seen = last_seen.get(key.key_id) if last_seen is not None else None
+            return f"{key.name} (last seen {seen[:16].replace('T', ' ')})" if seen else f"{key.name} (never used)"
+
+        return self.async_show_form(
+            step_id="client_keys_revoke",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional("keys", default=[]): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[SelectOptionDict(value=key.key_id, label=_label(key)) for key in revocable],
+                            multiple=True,
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    )
+                }
+            ),
+        )
+
+    async def async_step_recreate_internal_key(self, user_input: dict | None = None):
+        """Replace the loopback key; the library reloads with the new one."""
+        if user_input is not None:
+            secret, internal = new_key(INTERNAL_KEY_NAME, internal=True)
+            others = [key for key in self._keys() if not key.internal]
+            options = {**self._options(), CONF_CLIENT_KEYS: keys_to_options([internal, *others])}
+            self.hass.config_entries.async_update_entry(
+                self._entry,
+                data={**self._entry.data, CONF_INTERNAL_KEY: secret},
+                options=options,
+            )
+            return self.async_create_entry(title="", data=options)
+        return self.async_show_form(step_id="recreate_internal_key", data_schema=vol.Schema({}))
+
+    # -- client ---------------------------------------------------------------
+
+    async def async_step_source(self, user_input: dict | None = None):
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            url, error = await _async_validate_source(
+                self.hass, user_input[CONF_SOURCE_URL], user_input[CONF_SOURCE_KEY]
+            )
+            if error is None:
+                return self._save(
+                    {CONF_SOURCE_URL: url, CONF_SOURCE_KEY: user_input[CONF_SOURCE_KEY].strip()}
+                )
+            errors = {"base": error}
+        return self.async_show_form(
+            step_id="source",
+            data_schema=vol.Schema(_source_fields(self._options())),
+            errors=errors,
+        )
+
+    async def async_step_cache(self, user_input: dict | None = None):
+        if user_input is not None:
+            return self._save(
+                {
+                    CONF_CACHE_CAP_GB: int(user_input[CONF_CACHE_CAP_GB]),
+                    CONF_SYNC_INTERVAL: int(user_input[CONF_SYNC_INTERVAL]),
+                }
+            )
+        opts = self._options()
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_CACHE_CAP_GB, default=opts.get(CONF_CACHE_CAP_GB, DEFAULT_CACHE_CAP_GB)
+                ): NumberSelector(
+                    NumberSelectorConfig(min=1, max=100, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="GB")
+                ),
+                vol.Required(
+                    CONF_SYNC_INTERVAL, default=opts.get(CONF_SYNC_INTERVAL, DEFAULT_SYNC_INTERVAL_MIN)
+                ): NumberSelector(
+                    NumberSelectorConfig(min=1, max=1440, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="min")
+                ),
+            }
+        )
+        return self.async_show_form(step_id="cache", data_schema=schema)

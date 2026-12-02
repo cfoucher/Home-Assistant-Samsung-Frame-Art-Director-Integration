@@ -1,0 +1,289 @@
+"""The frame cache: library files this box needs, downloaded and verified.
+
+Layout: full images directly under the root, thumbnails under ``thumbs/``.
+A file appears under its final name only after its size (and sha256, when
+known) check out: downloads go to ``<name>.<pid>.part`` in the same
+directory and are moved into place with ``os.replace``.
+
+Threading: ``has``, ``names``, ``evict`` and ``sweep_parts`` do blocking file I/O and
+are synchronous; call them from the executor. ``path`` and ``thumb_path``
+are pure. ``fetch`` and ``thumb`` are async and run their file I/O in
+worker threads.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+from pathlib import Path
+from typing import Literal
+
+from .share_client import ShareClient, SourceError
+
+_LOGGER = logging.getLogger(__name__)
+
+CACHE_DIR = Path("/media/frameart_cache")
+THUMB_DIR = CACHE_DIR / "thumbs"
+_THUMBS = "thumbs"
+_PART_SUFFIX = ".part"
+_HASH_BLOCK = 1024 * 1024
+# A thumbnail is a ~420 px JPEG; anything near this is not a thumbnail.
+THUMB_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _check_name(name: str) -> str:
+    """Reject anything that is not a plain file name we would create."""
+    if (
+        not name
+        or name in (".", "..", _THUMBS)
+        or name != os.path.basename(name)
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or name.endswith(_PART_SUFFIX)
+    ):
+        raise ValueError(f"unsafe cache name: {name!r}")
+    return name
+
+
+# Public name: views validate request names with the cache's own rule.
+check_name = _check_name
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while block := handle.read(_HASH_BLOCK):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as err:
+        _LOGGER.warning("Frame cache: cannot remove %s: %s", path.name, err)
+
+
+def _cache_files(directory: Path) -> list[os.DirEntry]:
+    """Regular files in ``directory`` that are not in-flight downloads."""
+    try:
+        with os.scandir(directory) as entries:
+            return [
+                entry
+                for entry in entries
+                if entry.is_file(follow_symlinks=False)
+                and not entry.name.endswith(_PART_SUFFIX)
+            ]
+    except FileNotFoundError:
+        return []
+
+
+class FrameCache:
+    """Verified on-disk cache of library images and thumbnails."""
+
+    def __init__(
+        self,
+        root: Path,
+        cap_bytes: int = 4 * 1024**3,
+        thumb_cap_bytes: int = 200 * 1024**2,
+    ) -> None:
+        self.root = Path(root)
+        self.thumb_dir = self.root / _THUMBS
+        self.cap_bytes = cap_bytes
+        self.thumb_cap_bytes = thumb_cap_bytes
+        # One download per (kind, name) at a time: concurrent requests for the
+        # same thumbnail would otherwise share one ``.part`` path.
+        self._locks: dict[tuple[str, str], list] = {}
+
+    # -- paths --------------------------------------------------------------
+
+    def path(self, name: str) -> Path:
+        return self.root / _check_name(name)
+
+    def thumb_path(self, name: str) -> Path:
+        return self.thumb_dir / _check_name(name)
+
+    def has(self, name: str) -> bool:
+        """Blocking: True when the full image is cached."""
+        return self.path(name).is_file()
+
+    def names(self) -> set[str]:
+        """Blocking: names of every cached full image, from one directory listing."""
+        return {entry.name for entry in _cache_files(self.root)}
+
+    # -- downloads ----------------------------------------------------------
+
+    async def fetch(
+        self, client: ShareClient, name: str, size: int, sha256: str | None
+    ) -> None:
+        """Download a full image into the cache, verified and atomic."""
+        final = self.path(name)
+        async with self._lock("image", name):
+            await self._verified_download(client, "image", name, final, size, sha256)
+
+    async def thumb(self, client: ShareClient, name: str) -> Path:
+        """Return the cached thumbnail, fetching it on a miss."""
+        final = self.thumb_path(name)
+        async with self._lock("thumb", name):
+            if await asyncio.to_thread(_touch_if_present, final):
+                return final
+            await self._verified_download(client, "thumb", name, final, None, None)
+        await asyncio.to_thread(self._evict_thumbs, final.name)
+        return final
+
+    def _lock(self, kind: str, name: str) -> _NamedLock:
+        return _NamedLock(self._locks, (kind, name))
+
+    async def _verified_download(
+        self,
+        client: ShareClient,
+        kind: Literal["image", "thumb"],
+        name: str,
+        final: Path,
+        size: int | None,
+        sha256: str | None,
+    ) -> None:
+        part = final.with_name(f"{final.name}.{os.getpid()}{_PART_SUFFIX}")
+        try:
+            await asyncio.to_thread(final.parent.mkdir, parents=True, exist_ok=True)
+            limit = size if size is not None else (THUMB_MAX_BYTES if kind == "thumb" else None)
+            written = await client.download(kind, name, part, max_bytes=limit)
+            await asyncio.to_thread(_verify_and_place, part, final, written, size, sha256)
+        except BaseException:
+            await _discard(part)
+            raise
+
+    # -- eviction -----------------------------------------------------------
+
+    def evict(self, keep: list[str]) -> list[str]:
+        """Blocking: remove cached images not in ``keep``; return removed names.
+
+        ``keep`` is in priority order. If the remaining files still exceed
+        ``cap_bytes``, files are removed from the end of ``keep`` (lowest
+        priority first) until the cache fits, with a warning.
+        In-flight ``.part`` files and thumbnails are never touched.
+        """
+        wanted = set(keep)
+        removed: list[str] = []
+        sizes: dict[str, int] = {}
+        for entry in _cache_files(self.root):
+            if entry.name in wanted:
+                sizes[entry.name] = entry.stat(follow_symlinks=False).st_size
+            else:
+                _unlink(Path(entry.path))
+                removed.append(entry.name)
+
+        total = sum(sizes.values())
+        if total <= self.cap_bytes:
+            return removed
+
+        dropped: list[str] = []
+        for name in reversed(keep):
+            if total <= self.cap_bytes:
+                break
+            if name in sizes:
+                _unlink(self.root / name)
+                total -= sizes.pop(name)
+                removed.append(name)
+                dropped.append(name)
+        _LOGGER.warning(
+            "Frame cache over its %d byte cap; dropped %d needed file(s) from the "
+            "end of the window: %s",
+            self.cap_bytes,
+            len(dropped),
+            ", ".join(dropped),
+        )
+        return removed
+
+    def _evict_thumbs(self, protect: str) -> list[str]:
+        """Blocking: drop least-recently-used thumbnails while over the cap."""
+        entries = [
+            (entry.stat(follow_symlinks=False), entry)
+            for entry in _cache_files(self.thumb_dir)
+        ]
+        total = sum(stat.st_size for stat, _ in entries)
+        removed: list[str] = []
+        for stat, entry in sorted(entries, key=lambda item: item[0].st_mtime):
+            if total <= self.thumb_cap_bytes:
+                break
+            if entry.name == protect:
+                continue
+            _unlink(Path(entry.path))
+            total -= stat.st_size
+            removed.append(entry.name)
+        return removed
+
+    def sweep_parts(self) -> None:
+        """Blocking: remove stale ``.part`` files left by an earlier run."""
+        for directory in (self.root, self.thumb_dir):
+            try:
+                with os.scandir(directory) as entries:
+                    stale = [
+                        Path(entry.path)
+                        for entry in entries
+                        if entry.name.endswith(_PART_SUFFIX)
+                        and entry.is_file(follow_symlinks=False)
+                    ]
+            except FileNotFoundError:
+                continue
+            for path in stale:
+                _unlink(path)
+
+
+def _touch_if_present(path: Path) -> bool:
+    try:
+        os.utime(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _verify_and_place(
+    part: Path, final: Path, written: int, size: int | None, sha256: str | None
+) -> None:
+    actual = part.stat().st_size
+    if actual != written or (size is not None and actual != size):
+        raise SourceError(
+            f"{final.name}: size mismatch (expected {size}, got {actual})"
+        )
+    if sha256 is not None and _sha256_file(part) != sha256.lower():
+        raise SourceError(f"{final.name}: sha256 mismatch")
+    os.replace(part, final)
+
+
+async def _discard(part: Path) -> None:
+    try:
+        await asyncio.to_thread(part.unlink, missing_ok=True)
+    except BaseException:  # noqa: BLE001 - cancelled again, or unlink failed
+        # Last resort on the loop: a single unlink is cheap.
+        _unlink(part)
+
+
+class _NamedLock:
+    """Per-key asyncio lock; the table entry lives while anyone uses it."""
+
+    def __init__(self, table: dict[tuple[str, str], list], key: tuple[str, str]) -> None:
+        self._table = table
+        self._key = key
+
+    async def __aenter__(self) -> None:
+        slot = self._table.setdefault(self._key, [asyncio.Lock(), 0])
+        slot[1] += 1
+        try:
+            await slot[0].acquire()
+        except BaseException:
+            self._release_slot(slot)
+            raise
+
+    async def __aexit__(self, *exc: object) -> None:
+        slot = self._table[self._key]
+        slot[0].release()
+        self._release_slot(slot)
+
+    def _release_slot(self, slot: list) -> None:
+        slot[1] -= 1
+        if slot[1] == 0:
+            del self._table[self._key]

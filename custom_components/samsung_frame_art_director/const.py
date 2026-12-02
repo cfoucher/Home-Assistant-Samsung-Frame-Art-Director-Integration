@@ -10,6 +10,38 @@ DATA_CLIENT = "client"
 DATA_REAUTH_CONNECTION = "reauth_connection"
 REAUTH_CONNECTION_IP_CONTROL = "ip_control"
 
+# Entry kinds and library roles. Every entry of this domain is either the
+# one library entry (role primary or client) or a frame entry (one per TV).
+CONF_KIND = "kind"
+KIND_LIBRARY = "library"
+KIND_FRAME = "frame"
+LIBRARY_UNIQUE_ID = "library"
+CONF_ROLE = "role"
+ROLE_PRIMARY = "primary"
+ROLE_CLIENT = "client"
+# Client: where the primary's share API is, and this box's key for it.
+CONF_SOURCE_URL = "source_url"
+CONF_SOURCE_KEY = "source_key"
+# Primary: the loopback key the library entry creates and never shows.
+CONF_INTERNAL_KEY = "internal_key"
+INTERNAL_KEY_NAME = "This Home Assistant"
+CONF_CACHE_CAP_GB = "cache_cap_gb"
+DEFAULT_CACHE_CAP_GB = 4
+DEFAULT_THUMB_CAP_MB = 200
+CONF_SYNC_INTERVAL = "sync_interval_min"
+DEFAULT_SYNC_INTERVAL_MIN = 15
+CONF_CLIENT_KEYS = "client_keys"
+CONF_EXPORT_DIR = "export_dir"
+CONF_THUMBS_DIR = "thumbs_dir"
+DEFAULT_LOOPBACK_PORT = 8123
+# Frame prefetch windows (frame entry options).
+CONF_TV_WINDOW = "tv_window"
+CONF_HA_WINDOW = "ha_window"
+DEFAULT_TV_WINDOW = 15
+DEFAULT_HA_WINDOW = 15
+MAX_TV_WINDOW = 50
+MAX_HA_WINDOW = 100
+
 # Pairing / methods / results aligned with official approach
 METHOD_WEBSOCKET = "websocket"
 METHOD_ENCRYPTED = "encrypted"
@@ -40,18 +72,9 @@ CONF_SESSION_ID = "session_id"
 DB_DIR = "samsung_frame_director"
 DB_FILE = "art_library.db"
 
-# Cleanup defaults
-DEFAULT_CLEANUP_MAX_ITEMS = 50
-DEFAULT_CLEANUP_PRESERVE_CURRENT = True
-DEFAULT_CLEANUP_ONLY_INTEGRATION_MANAGED = True
-DEFAULT_CLEANUP_DRY_RUN = False
-
 # Slideshow constants
 CONF_SLIDESHOW_INTERVAL = "slideshow_interval"
-CONF_SLIDESHOW_SOURCE_PATH = "slideshow_source_dir"  # Legacy, kept for folder path default
 CONF_SLIDESHOW_ENABLED = "slideshow_enabled"
-CONF_SLIDESHOW_SOURCE_TYPE = "slideshow_source_type"
-CONF_SLIDESHOW_FILTER = "slideshow_filter"
 # Preconfigured default so enabling the slideshow is a single tap.
 DEFAULT_SLIDESHOW_INTERVAL = 15
 # Friendly slideshow-interval presets (label -> minutes). The option of
@@ -88,10 +111,6 @@ AI_PROVIDER_ANTHROPIC = "anthropic"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
 DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
-
-SLIDESHOW_SOURCE_FOLDER = "folder"
-SLIDESHOW_SOURCE_TAGS = "Tags"
-SLIDESHOW_SOURCE_LIBRARY = "All Library"
 
 # Filesystem folders (configurable; these are the defaults)
 CONF_INBOX_DIR = "inbox_dir"
@@ -173,3 +192,8 @@ def resolve_matte(options) -> str:
     color = options.get(CONF_MATTE_COLOR) or DEFAULT_MATTE_COLOR
     return f"{style}_{color}"
 
+
+# Mass-loss thresholds shared by sync_library's delete guard and the export:
+# more than this many rows, or more than this fraction, needs confirmation.
+BULK_DELETE_MAX_ROWS = 20
+BULK_DELETE_MAX_FRACTION = 0.05

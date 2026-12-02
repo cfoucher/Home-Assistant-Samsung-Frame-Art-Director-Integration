@@ -53,39 +53,62 @@ def _fake_module(tv_type):
 
 async def test_domain_setup_registers_shared_interfaces(hass):
     """The domain owns shared HTTP and action interfaces."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
 
     assert await async_setup(hass, {})
 
-    hass.http.register_view.assert_called_once()
+    registered = {
+        type(call.args[0]).__name__
+        for call in hass.http.register_view.call_args_list
+    }
+    assert registered == {
+        "ShareLibraryView",
+        "ShareImageView",
+        "ShareThumbView",
+        "LocalThumbView",
+        "LocalImageView",
+    }
+    assert hass.http.register_view.call_count == 5
     for action in (
         "set_artmode",
         "upload_art",
         "art_diagnostics",
-        "rotate_art_now",
-        "cleanup_storage",
         "process_inbox",
         "sync_library",
         "tag_untagged",
         "purge_database",
         "toggle_favorite",
         "delete_art",
-        "rotate_favorites",
         "change_gallery_page",
+        "playlist_next",
+        "playlist_previous",
+        "playlist_shuffle",
+        "playlist_move",
+        "playlist_play_next",
+        "playlist_move_to_end",
+        "show_now",
+        "trim_tv",
+        "set_rule",
     ):
         assert hass.services.has_service(DOMAIN, action), action
+    for removed in ("rotate_art_now", "rotate_favorites", "cleanup_storage"):
+        assert not hass.services.has_service(DOMAIN, removed), removed
 
 
 async def test_domain_setup_registers_websocket_interface(hass):
-    """The gallery WebSocket command is owned by domain setup."""
-    hass.http = MagicMock()
+    """The card index WebSocket commands are owned by domain setup."""
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
 
     with patch(
         "homeassistant.components.websocket_api.async_register_command"
     ) as register_command:
         assert await async_setup(hass, {})
 
-    register_command.assert_called_once()
+    commands = sorted(call.args[1]._ws_command for call in register_command.call_args_list)
+    assert commands == [
+        f"{DOMAIN}/frames",
+        f"{DOMAIN}/index",
+    ]
 
 
 async def test_startup_reuses_saved_token_without_token_file_pairing(
@@ -1091,60 +1114,9 @@ async def test_state_poll_and_setting_call_share_one_serialization_lock(hass):
     assert events == ["state-start", "state-end", "brightness"]
 
 
-async def test_cleanup_revalidates_current_art_before_deleting(hass, tmp_path):
-    """A selection between cleanup scan and delete must be preserved."""
-    current_ids = iter(["MY-OTHER", "MY-DELETE"])
-    deleted_ids = []
-
-    class FakeArt:
-        token = "SAVED"
-
-        def get_current(self):
-            return {"content_id": next(current_ids)}
-
-        def available(self):
-            return [{"content_id": "MY-DELETE"}]
-
-        def delete_list(self, content_ids):
-            deleted_ids.extend(content_ids)
-
-        def close(self):
-            return None
-
-    class FakeTV:
-        token = "SAVED"
-
-        def __init__(self, *_args, **_kwargs):
-            self._art = FakeArt()
-
-        def art(self):
-            return self._art
-
-        def close(self):
-            return None
-
-    client = SamsungFrameClient(hass, "frame.local", token="SAVED")
-    client.set_db_path(str(tmp_path / "art.db"))
-    await client.async_track_art(
-        "MY-DELETE",
-        source_file="/media/frame/library/delete.jpg",
-    )
-
-    with patch.dict(sys.modules, {"samsungtvws": _fake_module(FakeTV)}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            preserve_current=True,
-        )
-
-    assert deleted_ids == []
-    assert summary["deleted"] == []
-    assert summary["to_delete"] == []
-    assert "MY-DELETE" in summary["skipped_current"]
-
-
 async def test_setup_stops_before_tv_connection_when_database_init_fails(hass):
     """A broken library database is a visible, retryable setup failure."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"host": "frame.local", "port": 8002, "token": "SAVED"},
@@ -1210,7 +1182,7 @@ async def test_platform_setup_failure_clears_partial_runtime(hass):
 
 async def test_config_entry_owns_and_cleans_up_its_runtime(hass):
     """A loaded entry retains and disconnects its own Frame client."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"host": "frame.local", "port": 8002, "token": "SAVED"},
@@ -1250,7 +1222,7 @@ async def test_config_entry_owns_and_cleans_up_its_runtime(hass):
 
 async def test_action_rejects_an_unknown_target(hass):
     """An action never reports success for an unresolved Frame entity."""
-    hass.http = MagicMock()
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
     assert await async_setup(hass, {})
     entry = MockConfigEntry(
         domain=DOMAIN,

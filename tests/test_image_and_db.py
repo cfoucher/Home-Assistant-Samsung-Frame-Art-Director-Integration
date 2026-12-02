@@ -4,11 +4,10 @@ import io
 import sqlite3
 import sys
 import threading
-import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from PIL import Image
@@ -327,9 +326,13 @@ async def test_upload_image_returns_tv_content_id(hass):
     assert all(art.closed for art in art_clients)
 
 
-async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
+async def test_upload_selection_timeout_does_not_duplicate_upload(hass, caplog):
     """A post-upload selection timeout must not upload the image again."""
     upload_calls = 0
+    select_calls = 0
+    # Selection blocks until its (shortened) timeout has fired, so the
+    # timeout is certain and no other TV call shares the short budget.
+    release_select = threading.Event()
 
     class FakeArt:
         def supported(self):
@@ -344,8 +347,10 @@ async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
             return f"MY-CONTENT-{upload_calls}"
 
         def select_image(self, _content_id, *, show=True):
+            nonlocal select_calls
             assert show is True
-            time.sleep(0.2)
+            select_calls += 1
+            assert release_select.wait(5), "selection was never timed out"
 
         def change_matte(self, *_args, **_kwargs):
             return True
@@ -366,8 +371,21 @@ async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
     client = SamsungFrameClient(hass, "1.2.3.4")
     real_wait_for = asyncio.wait_for
 
+    # The post-upload selection is the only TV call with a 30 s budget
+    # (upload: 120 s, priming and diagnostics: 15 s); only it is shortened.
+    selection_budget = 30
+    shortened = 0
+
     async def short_wait_for(awaitable, timeout):
-        return await real_wait_for(awaitable, timeout=0.05)
+        nonlocal shortened
+        if timeout != selection_budget:
+            return await real_wait_for(awaitable, timeout=timeout)
+        shortened += 1
+        try:
+            return await real_wait_for(awaitable, timeout=0.05)
+        except TimeoutError:
+            release_select.set()
+            raise
 
     with (
         patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}),
@@ -380,6 +398,9 @@ async def test_upload_selection_timeout_does_not_duplicate_upload(hass):
 
     assert content_id == "MY-CONTENT-1"
     assert upload_calls == 1
+    assert shortened == 1
+    assert select_calls == 1
+    assert "Upload selection timed out" in caplog.text
 
 
 @pytest.mark.parametrize("matte", ["none", "shadowbox_polar"])
@@ -964,267 +985,6 @@ async def test_upload_reuses_content_for_equivalent_source_paths(
     assert upload_calls == 1
 
 
-async def test_cleanup_never_deletes_manual_tv_art(hass, tmp_path):
-    """Automatic cleanup only deletes art with integration provenance."""
-    deleted_ids = []
-
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    client.set_db_path(str(tmp_path / "art.db"))
-    await client.async_track_art("MY-MANUAL")
-    await client.async_track_art(
-        "MY-INTEGRATION",
-        source_file="/media/frame/library/managed.jpg",
-    )
-
-    fake_samsungtvws = _cleanup_samsungtvws(
-        ["MY-MANUAL", "MY-INTEGRATION"],
-        deleted_ids,
-    )
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            only_integration_managed=False,
-            preserve_current=False,
-        )
-
-    assert summary["deleted"] == ["MY-INTEGRATION"]
-    assert deleted_ids == ["MY-INTEGRATION"]
-
-
-async def test_cleanup_retries_tv_deletion_without_forgetting_database_state(
-    hass, tmp_path
-):
-    """A failed TV deletion remains tracked and succeeds on a later cleanup."""
-    deletion_fails = True
-    deleted_ids = []
-
-    class FakeArt:
-        def get_current(self):
-            return {"content_id": "MY-OTHER"}
-
-        def available(self):
-            return [{"content_id": "MY-RETRY"}]
-
-        def delete_list(self, content_ids):
-            if deletion_fails:
-                raise ConnectionError("TV rejected batch delete")
-            deleted_ids.extend(content_ids)
-
-        def delete(self, content_id):
-            if deletion_fails:
-                raise ConnectionError("TV rejected delete")
-            deleted_ids.append(content_id)
-
-    class FakeTV:
-        token = "token"
-
-        def __init__(self, *_args, **_kwargs):
-            self._art = FakeArt()
-
-        def art(self):
-            return self._art
-
-        def close(self):
-            return None
-
-    db_path = tmp_path / "art.db"
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    client.set_db_path(str(db_path))
-    await client.async_track_art(
-        "MY-RETRY",
-        source_file="/media/frame/library/retry.jpg",
-    )
-
-    fake_samsungtvws = SimpleNamespace(SamsungTVWS=FakeTV)
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        failed = await client.async_cleanup_storage(
-            max_items=0,
-            preserve_current=False,
-        )
-        with closing(sqlite3.connect(db_path)) as conn, conn:
-            failed_row = conn.execute(
-                "SELECT on_tv, deleted_at FROM art_library WHERE content_id=?",
-                ("MY-RETRY",),
-            ).fetchone()
-
-        deletion_fails = False
-        retried = await client.async_cleanup_storage(
-            max_items=0,
-            preserve_current=False,
-        )
-
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        retried_row = conn.execute(
-            "SELECT on_tv, deleted_at FROM art_library WHERE content_id=?",
-            ("MY-RETRY",),
-        ).fetchone()
-
-    assert failed["deleted"] == []
-    assert failed["errors"]
-    assert failed_row == (1, None)
-    assert retried["deleted"] == ["MY-RETRY"]
-    assert deleted_ids == ["MY-RETRY"]
-    assert retried_row[0] == 0
-    assert retried_row[1] is not None
-
-
-async def test_cleanup_max_items_counts_only_managed_tv_art(hass, tmp_path):
-    """Manual TV art must not force managed art below its configured limit."""
-    deleted_ids = []
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    client.set_db_path(str(tmp_path / "art.db"))
-    for content_id in ("MY-MANAGED-1", "MY-MANAGED-2"):
-        await client.async_track_art(
-            content_id,
-            source_file=f"/media/frame/library/{content_id}.jpg",
-        )
-
-    available_ids = ["MY-MANUAL-1", "MY-MANUAL-2", "MY-MANAGED-1", "MY-MANAGED-2"]
-    fake_samsungtvws = _cleanup_samsungtvws(available_ids, deleted_ids)
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        summary = await client.async_cleanup_storage(
-            max_items=2,
-            preserve_current=False,
-        )
-
-    assert summary["to_delete"] == []
-    assert summary["deleted"] == []
-    assert deleted_ids == []
-
-
-@pytest.mark.parametrize("dry_run", [False, True])
-async def test_cleanup_preserving_unknown_current_art_fails_closed(
-    hass, tmp_path, dry_run
-):
-    """Cleanup must not plan or perform deletion when current art is unknown."""
-    deleted_ids = []
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    client.set_db_path(str(tmp_path / "art.db"))
-    await client.async_track_art(
-        "MY-MANAGED",
-        source_file="/media/frame/library/managed.jpg",
-    )
-
-    fake_samsungtvws = _cleanup_samsungtvws(["MY-MANAGED"], deleted_ids)
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            preserve_current=True,
-            dry_run=dry_run,
-        )
-
-    assert summary["to_delete"] == []
-    assert summary["deleted"] == []
-    assert summary["errors"] == [
-        "Current artwork could not be determined; deletion aborted"
-    ]
-    assert deleted_ids == []
-
-
-@pytest.mark.parametrize("dry_run", [False, True])
-async def test_cleanup_aborts_when_current_art_becomes_unknown_before_deletion(
-    hass, tmp_path, dry_run
-):
-    """A partial second TV response must not bypass current-art protection."""
-    deleted_ids = []
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    client.set_db_path(str(tmp_path / "art.db"))
-    await client.async_track_art(
-        "MY-MANAGED",
-        source_file="/media/frame/library/managed.jpg",
-    )
-
-    fake_samsungtvws = _cleanup_samsungtvws(
-        ["MY-MANAGED"],
-        deleted_ids,
-        current_ids=["MY-OTHER", None],
-    )
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            preserve_current=True,
-            dry_run=dry_run,
-        )
-
-    assert summary["to_delete"] == []
-    assert summary["deleted"] == []
-    assert summary["errors"] == [
-        "Current artwork could not be revalidated; deletion aborted"
-    ]
-    assert deleted_ids == []
-
-
-@pytest.mark.parametrize("dry_run", [False, True])
-async def test_cleanup_revalidates_changed_current_art_in_both_modes(
-    hass, tmp_path, dry_run
-):
-    """Dry-run and destructive planning protect the same latest current art."""
-    deleted_ids = []
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    client.set_db_path(str(tmp_path / "art.db"))
-    await client.async_track_art(
-        "MY-MANAGED",
-        source_file="/media/frame/library/managed.jpg",
-    )
-
-    fake_samsungtvws = _cleanup_samsungtvws(
-        ["MY-MANAGED"],
-        deleted_ids,
-        current_ids=["MY-OTHER", "MY-MANAGED"],
-    )
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            preserve_current=True,
-            dry_run=dry_run,
-        )
-
-    assert summary["to_delete"] == []
-    assert summary["deleted"] == []
-    assert summary["errors"] == []
-    assert summary["skipped_current"] == ["MY-OTHER", "MY-MANAGED"]
-    assert deleted_ids == []
-
-
-async def test_cleanup_without_provenance_db_deletes_nothing(hass):
-    """Cleanup fails closed when no provenance database is configured."""
-    deleted_ids = []
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    fake_samsungtvws = _cleanup_samsungtvws(["MY-MANUAL"], deleted_ids)
-
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            only_integration_managed=False,
-            preserve_current=False,
-        )
-
-    assert summary["to_delete"] == []
-    assert summary["deleted"] == []
-    assert deleted_ids == []
-
-
-async def test_cleanup_dry_run_excludes_manual_tv_art(hass, tmp_path):
-    """The reported dry-run scenario contains no manual deletion candidates."""
-    deleted_ids = []
-    client = SamsungFrameClient(hass, "1.2.3.4", token="token")
-    client.set_db_path(str(tmp_path / "art.db"))
-    await client.async_track_art("MY-MANUAL")
-    fake_samsungtvws = _cleanup_samsungtvws(["MY-MANUAL"], deleted_ids)
-
-    with patch.dict(sys.modules, {"samsungtvws": fake_samsungtvws}):
-        summary = await client.async_cleanup_storage(
-            max_items=0,
-            only_integration_managed=False,
-            preserve_current=False,
-            dry_run=True,
-        )
-
-    assert summary["to_delete"] == []
-    assert summary["deleted"] == []
-    assert deleted_ids == []
-
-
 async def test_get_state_reports_unavailable_without_tv(hass):
     """A failed poll must make the coordinator unavailable, not look empty."""
     client = SamsungFrameClient(hass, "127.0.0.1")
@@ -1437,15 +1197,25 @@ async def test_delete_art_refuses_a_tracked_out_of_root_file(hass, tmp_path):
     assert outside.exists()
     assert str(outside) in await client.async_get_local_art_paths()
 
+async def test_library_hides_a_tracked_symlink_that_escapes_allowed_roots(
+    hass,
+    tmp_path,
+):
+    """Tracking a symlink does not let previews escape the library boundary."""
+    hass.config.config_dir = str(tmp_path / "config")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"outside")
+    link = Path(hass.config.path("www", "escape.png"))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(outside)
+    except OSError as err:
+        pytest.skip(f"symlinks unavailable: {err}")
 
-async def test_folder_rotation_rejects_a_prefix_collision(hass):
-    """A similarly named directory cannot pass the folder rotation boundary."""
-    client = SamsungFrameClient(hass, "1.2.3.4")
-    config_root = Path(hass.config.path())
-    outside = config_root.with_name(f"{config_root.name}-outside-rotation")
-    outside.mkdir(parents=True, exist_ok=True)
-    (outside / "art.jpg").write_bytes(_jpeg(10, 10))
-    client.async_upload_image = AsyncMock()
+    frame_client = SamsungFrameClient(hass, "frame.local")
+    frame_client.set_db_path(str(tmp_path / "frame-art.db"))
+    await frame_client.async_add_local_art(
+        str(link), "test", "escape", 1, 1, outside.stat().st_size
+    )
 
-    assert await client.async_rotate_from_folder(str(outside)) is False
-    client.async_upload_image.assert_not_awaited()
+    assert (await frame_client.async_get_library_data())["items"] == []

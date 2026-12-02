@@ -1,0 +1,262 @@
+// Loads the dashboard card into Node with just enough of a browser to run it.
+//
+// The card is a plain custom element. It is evaluated with `new Function`, so
+// its objects share this realm's prototypes (deepStrictEqual works on them),
+// and the browser globals it uses are passed in as parameters instead of being
+// put on globalThis.
+
+import { readFileSync } from "node:fs";
+
+export const CARD_PATH = new URL(
+  "../../custom_components/samsung_frame_art_director/www/frame-art-browser.js",
+  import.meta.url,
+);
+export const DOMAIN = "samsung_frame_art_director";
+
+class FakeNode {
+  constructor() {
+    this.innerHTML = "";
+    this.children = [];
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  querySelector() {
+    return null;
+  }
+  querySelectorAll() {
+    return [];
+  }
+  appendChild(node) {
+    this.children.push(node);
+    return node;
+  }
+}
+
+export function makeStorage(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    data,
+    getItem: (key) => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => data.set(key, String(value)),
+    removeItem: (key) => data.delete(key),
+  };
+}
+
+// Timers never hold the test process open.
+function unrefTimeout(fn, ms, ...args) {
+  const timer = setTimeout(fn, ms, ...args);
+  if (timer && timer.unref) timer.unref();
+  return timer;
+}
+
+export function loadCard({ storage = makeStorage() } = {}) {
+  const source = readFileSync(CARD_PATH, "utf8");
+  const defined = {};
+  const env = {
+    HTMLElement: class {
+      attachShadow() {
+        this.shadowRoot = new FakeNode();
+        return this.shadowRoot;
+      }
+    },
+    customElements: {
+      define(name, cls) {
+        defined[name] = cls;
+      },
+      get(name) {
+        return defined[name];
+      },
+    },
+    window: {},
+    document: {
+      visibilityState: "visible",
+      addEventListener() {},
+      removeEventListener() {},
+      createElement() {
+        return { innerHTML: "", content: { firstElementChild: null } };
+      },
+    },
+    localStorage: storage,
+    setTimeout: unrefTimeout,
+    clearTimeout,
+  };
+  const names = Object.keys(env);
+  const factory = new Function(...names, `${source}\n;return FrameArtBrowser;`);
+  const Card = factory(...names.map((name) => env[name]));
+  return { Card, env, defined, storage };
+}
+
+// Let queued promise chains and zero-delay timers run.
+export async function flush(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+export const FRAME_A = {
+  entry_id: "entryA",
+  title: "Living Room",
+  media_player: "media_player.living_room_frame",
+};
+export const FRAME_B = {
+  entry_id: "entryB",
+  title: "Parents",
+  media_player: "media_player.parents_frame",
+};
+
+// Registry for one frame: display entries (hass.entities) and full entries.
+export function frameRegistry(frame, slug, device) {
+  const suffixes = {
+    rotation_rule: `text.${slug}_rotation_rule`,
+    next: `button.${slug}_next`,
+    previous: `button.${slug}_previous`,
+    shuffle: `button.${slug}_shuffle`,
+    trim_tv: `button.${slug}_trim_tv_now`,
+    tv_window: `number.${slug}_tv_window`,
+    ha_window: `number.${slug}_ha_window`,
+    playlist: `sensor.${slug}_playlist`,
+    slideshow_enabled: `switch.${slug}_slideshow`,
+    interval_preset: `select.${slug}_slideshow_interval_preset`,
+    matte_style: `select.${slug}_matte_style`,
+    matte_color: `select.${slug}_matte_color`,
+    art_brightness: `number.${slug}_art_brightness`,
+  };
+  const display = {
+    [frame.media_player]: { entity_id: frame.media_player, platform: DOMAIN, device_id: device },
+  };
+  const full = {
+    [frame.media_player]: {
+      entity_id: frame.media_player,
+      platform: DOMAIN,
+      device_id: device,
+      config_entry_id: frame.entry_id,
+      unique_id: `duid-${frame.entry_id}`,
+    },
+  };
+  for (const [suffix, entityId] of Object.entries(suffixes)) {
+    display[entityId] = { entity_id: entityId, platform: DOMAIN, device_id: device };
+    full[entityId] = {
+      entity_id: entityId,
+      platform: DOMAIN,
+      device_id: device,
+      config_entry_id: frame.entry_id,
+      unique_id: `${frame.entry_id}_${suffix}`,
+    };
+  }
+  return { display, full, ids: suffixes };
+}
+
+export function librarySyncRegistry() {
+  const entityId = "sensor.frame_curator_library_library_sync";
+  return {
+    display: { [entityId]: { entity_id: entityId, platform: DOMAIN, device_id: "libdev" } },
+    full: {
+      [entityId]: {
+        entity_id: entityId,
+        platform: DOMAIN,
+        device_id: "libdev",
+        config_entry_id: "libentry",
+        unique_id: "libentry_library_sync",
+      },
+    },
+    entityId,
+  };
+}
+
+export function makeIndex(entryId, overrides = {}) {
+  const frame = {
+    entry_id: entryId,
+    rule: "winter",
+    cursor: 0,
+    playlist: ["b.jpg"],
+    favorites: ["c.jpg"],
+    on_tv: ["b.jpg"],
+    ...(overrides.frame || {}),
+  };
+  const items = overrides.items || [
+    { id: "a.jpg", title: "a", tags: ["summer"] },
+    { id: "b.jpg", title: "b", tags: ["winter", "snow"] },
+    { id: "c.jpg", title: "c", tags: ["black-and-white"] },
+  ];
+  return {
+    generated: overrides.generated || "2026-12-01T10:00:00+00:00",
+    frame,
+    items: items.map((item) => ({
+      processed_at: "2026-11-01T00:00:00",
+      cached: true,
+      thumb: `/thumb/${item.id}`,
+      full: `/full/${item.id}`,
+      description: "",
+      width: 3840,
+      height: 2160,
+      ...item,
+    })),
+    tags: overrides.tags || [
+      { tag: "black-and-white", count: 1 },
+      { tag: "snow", count: 1 },
+      { tag: "summer", count: 1 },
+      { tag: "winter", count: 1 },
+    ],
+  };
+}
+
+// A fake `hass` recording every websocket message and service call.
+export function makeHass({
+  frames = [FRAME_A],
+  display = {},
+  full = {},
+  states = {},
+  indexes = {},
+  getEntries,
+  service,
+} = {}) {
+  const calls = { ws: [], services: [] };
+  const hass = {
+    states,
+    entities: display,
+    calls,
+    async callWS(msg) {
+      calls.ws.push(msg);
+      if (msg.type === `${DOMAIN}/frames`) return frames;
+      if (msg.type === `${DOMAIN}/index`) {
+        const index = indexes[msg.entry_id];
+        if (!index) throw { code: "not_found", message: "No loaded frame with that entry_id" };
+        return typeof index === "function" ? index() : JSON.parse(JSON.stringify(index));
+      }
+      if (msg.type === "config/entity_registry/get_entries") {
+        if (getEntries) return getEntries(msg);
+        const result = {};
+        for (const id of msg.entity_ids) result[id] = full[id] || null;
+        return result;
+      }
+      if (msg.type === "config/entity_registry/list_for_display") {
+        return {
+          entity_categories: {},
+          entities: Object.values(display).map((e) => ({ ei: e.entity_id, pl: e.platform, di: e.device_id })),
+        };
+      }
+      throw { code: "unknown_command", message: msg.type };
+    },
+    async callService(domain, name, data, target, notifyOnError, returnResponse) {
+      calls.services.push({ domain, service: name, data, target, returnResponse });
+      if (service) return service({ domain, service: name, data, target, returnResponse });
+      return { context: {} };
+    },
+  };
+  return hass;
+}
+
+export function serviceCalls(hass, domain, name) {
+  return hass.calls.services.filter((c) => c.domain === domain && (!name || c.service === name));
+}
+
+// A card pinned and loaded against the given hass.
+export async function mountCard(hass, config = {}, options = {}) {
+  const loaded = loadCard(options);
+  const card = new loaded.Card();
+  card.setConfig({ type: "custom:frame-art-browser", ...config });
+  card.hass = hass;
+  card.connectedCallback();
+  await flush();
+  return { card, ...loaded };
+}

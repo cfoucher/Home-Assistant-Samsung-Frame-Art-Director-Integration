@@ -1,0 +1,441 @@
+"""Library entry setup and unload: replica, cache, sync and the primary's duties."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.samsung_frame_art_director.const import (
+    CONF_CLIENT_KEYS,
+    CONF_INTERNAL_KEY,
+    CONF_KIND,
+    CONF_ROLE,
+    CONF_SOURCE_KEY,
+    CONF_SOURCE_URL,
+    DOMAIN,
+    KIND_FRAME,
+    KIND_LIBRARY,
+    ROLE_CLIENT,
+    ROLE_PRIMARY,
+)
+from custom_components.samsung_frame_art_director.library_runtime import (
+    LibraryRuntime,
+    PrimaryState,
+)
+from custom_components.samsung_frame_art_director.roles import (
+    entry_kind,
+    frame_entries,
+    library_entry,
+    library_runtime,
+)
+from custom_components.samsung_frame_art_director.share_api import (
+    ShareContext,
+    get_share_context,
+)
+from custom_components.samsung_frame_art_director.share_auth import (
+    keys_from_options,
+    keys_to_options,
+    new_key,
+)
+
+pytestmark = pytest.mark.no_library
+
+SHARE = "/api/samsung_frame_art_director/share/library"
+LOOPBACK = "http://127.0.0.1:8123"
+
+
+@pytest.fixture
+def cache_root(tmp_path):
+    root = tmp_path / "frameart_cache"
+    root.mkdir()
+    (root / "stale.jpg.123.part").write_bytes(b"partial")
+    with patch(
+        "custom_components.samsung_frame_art_director.library_runtime.CACHE_DIR", root
+    ):
+        yield root
+
+
+@pytest.fixture
+async def http(hass, tmp_path):
+    assert await async_setup_component(hass, "http", {})
+    hass.config.api = None
+    # The default testing config dir is shared by every test run; databases
+    # left there by other tests would hide what library setup creates.
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    hass.config.config_dir = str(config_dir)
+    return hass
+
+
+def _primary(tmp_path):
+    secret, internal = new_key("This Home Assistant", internal=True)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=4,
+        unique_id="library",
+        data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_PRIMARY, CONF_INTERNAL_KEY: secret},
+        options={
+            "library_dir": str(tmp_path / "FrameArt" / "library"),
+            "inbox_dir": str(tmp_path / "FrameArt" / "inbox"),
+            CONF_CLIENT_KEYS: keys_to_options([internal]),
+        },
+    )
+    return entry, secret, internal
+
+
+def _client_entry():
+    return MockConfigEntry(
+        domain=DOMAIN,
+        version=4,
+        unique_id="library",
+        data={CONF_KIND: KIND_LIBRARY, CONF_ROLE: ROLE_CLIENT},
+        options={
+            CONF_SOURCE_URL: "https://primary.example",
+            CONF_SOURCE_KEY: "CLIENT-SECRET",
+            "cache_cap_gb": 2,
+            "sync_interval_min": 30,
+        },
+    )
+
+
+async def test_roles_helpers(hass):
+    library = _client_entry()
+    library.add_to_hass(hass)
+    legacy = MockConfigEntry(domain=DOMAIN, data={"host": "h"})
+    legacy.add_to_hass(hass)
+    frame = MockConfigEntry(domain=DOMAIN, data={CONF_KIND: KIND_FRAME, "host": "i"})
+    frame.add_to_hass(hass)
+    assert library_entry(hass) is library
+    assert entry_kind(legacy) == KIND_FRAME
+    assert entry_kind(library) == KIND_LIBRARY
+    assert frame_entries(hass) == [legacy, frame]
+    assert library_runtime(hass) is None
+
+
+async def test_primary_setup_and_unload(http, hass, tmp_path, cache_root, aioclient_mock):
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    entry, secret, internal = _primary(tmp_path)
+    entry.add_to_hass(hass)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+
+    runtime = entry.runtime_data
+    assert isinstance(runtime, LibraryRuntime)
+    assert library_runtime(hass) is runtime
+    assert runtime.role == ROLE_PRIMARY
+    assert runtime.replica_path == hass.config.path("samsung_frame_director", "library_replica.db")
+    assert os.path.exists(runtime.replica_path)
+    assert runtime.cache.root == cache_root
+    assert not (cache_root / "stale.jpg.123.part").exists()
+
+    primary = runtime.primary
+    assert isinstance(primary, PrimaryState)
+    assert primary.db_path == hass.config.path("samsung_frame_director", "art_library.db")
+    assert primary.library_dir == str(tmp_path / "FrameArt" / "library")
+    assert os.path.normpath(primary.thumbs_dir) == str(tmp_path / "FrameArt" / ".thumbs")
+    assert os.path.normpath(primary.export_dir) == str(tmp_path / "FrameArt" / ".export")
+    assert [key.key_id for key in primary.keys] == [internal.key_id]
+    assert primary.watcher is not None
+    assert primary.exporter is not None
+
+    # One library change reaches both the loopback sync and the export.
+    with (
+        patch.object(runtime.sync, "request_run") as request_run,
+        patch.object(primary.exporter, "async_request") as export_request,
+    ):
+        primary.watcher._on_change()
+    request_run.assert_called_once_with()
+    export_request.assert_called_once_with()
+
+    context = get_share_context(hass)
+    assert isinstance(context, ShareContext)
+    assert context.db_path == primary.db_path
+    assert context.library_dir == primary.library_dir
+    assert context.thumbs_dir == primary.thumbs_dir
+    assert context.keys == primary.keys
+    assert context.last_seen is not None
+
+    # The sync reads its own share API over loopback with the internal key.
+    assert aioclient_mock.call_count >= 1
+    method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert str(url).startswith(LOOPBACK + SHARE)
+    assert headers["Authorization"] == f"Bearer {secret}"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert get_share_context(hass) is None
+    assert library_runtime(hass) is None
+
+
+async def test_primary_without_frames_creates_db_and_serves(
+    http, hass, tmp_path, cache_root, aioclient_mock, hass_client_no_auth
+):
+    """A primary with no TVs of its own still serves its (empty) library."""
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    db_path = hass.config.path("samsung_frame_director", "art_library.db")
+    assert not os.path.exists(db_path)
+    entry, secret, _ = _primary(tmp_path)
+    entry.add_to_hass(hass)
+    assert frame_entries(hass) == []
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(local_art)")}
+    assert {"local_art", "library_meta", "local_art_deleted"} <= tables
+    assert {"file_path", "tags", "is_favorite", "name", "sha256", "revision"} <= columns
+
+    client = await hass_client_no_auth()
+    resp = await client.get(SHARE, headers={"Authorization": f"Bearer {secret}"})
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["full"] is True
+    assert body["rows"] == []
+    assert body["deleted"] == []
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_primary_starts_backfill_and_unload_cancels_it(
+    http, hass, tmp_path, cache_root, aioclient_mock
+):
+    import asyncio
+
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    entry, _, _ = _primary(tmp_path)
+    entry.add_to_hass(hass)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    seen = []
+
+    async def fake_backfill(_hass, primary):
+        seen.append(primary)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with patch(
+        "custom_components.samsung_frame_art_director.library_runtime.async_backfill",
+        fake_backfill,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await asyncio.wait_for(started.wait(), 5)
+    assert seen == [entry.runtime_data.primary]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await asyncio.wait_for(cancelled.wait(), 5)
+
+
+async def test_key_change_updates_share_context_without_reload(
+    http, hass, tmp_path, cache_root, aioclient_mock
+):
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    entry, _, internal = _primary(tmp_path)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data
+
+    _, parents = new_key("Parents")
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.options, CONF_CLIENT_KEYS: keys_to_options([internal, parents])},
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data is runtime
+    assert [key.key_id for key in get_share_context(hass).keys] == [
+        internal.key_id,
+        parents.key_id,
+    ]
+    assert [key.key_id for key in runtime.primary.keys] == [internal.key_id, parents.key_id]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_client_setup_uses_configured_source(http, hass, cache_root, aioclient_mock):
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data
+    assert runtime.role == ROLE_CLIENT
+    assert runtime.primary is None
+    assert runtime.cache.cap_bytes == 2 * 1024**3
+    assert get_share_context(hass) is None
+    _method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert str(url).startswith("https://primary.example" + SHARE)
+    assert headers["Authorization"] == "Bearer CLIENT-SECRET"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert library_runtime(hass) is None
+
+
+async def test_frame_registry_feeds_the_sync(http, hass, cache_root, aioclient_mock):
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data
+
+    view = MagicMock()
+    runtime.register_frame("frame-1", view)
+    assert runtime.sync._frames() == [view]
+    runtime.unregister_frame("frame-1")
+    runtime.unregister_frame("frame-1")
+    assert runtime.sync._frames() == []
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_library_setup_reloads_loaded_frames(http, hass, cache_root, aioclient_mock):
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    loaded = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "a"})
+    loaded.add_to_hass(hass)
+    loaded.mock_state(hass, ConfigEntryState.LOADED)
+    waiting = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "b"})
+    waiting.add_to_hass(hass)
+    waiting.mock_state(hass, ConfigEntryState.SETUP_RETRY)
+
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+    with patch.object(hass.config_entries, "async_schedule_reload") as reload:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    reloaded = [call.args[0] for call in reload.call_args_list]
+    assert sorted(reloaded) == sorted([loaded.entry_id, waiting.entry_id])
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    # The stand-in frames have no runtime to unload at teardown.
+    loaded.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    waiting.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_library_setup_does_not_reload_attached_frames(
+    http, hass, cache_root, aioclient_mock
+):
+    """A frame that attached to the new runtime during setup is not reloaded;
+    a library reload reloads each detached frame exactly once."""
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    attached = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "a"})
+    attached.add_to_hass(hass)
+    attached.mock_state(hass, ConfigEntryState.LOADED)
+    attached.runtime_data = SimpleNamespace(frame=SimpleNamespace(library=None))
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+    real_forward = hass.config_entries.async_forward_entry_setups
+
+    async def forward_and_attach(config_entry, platforms):
+        # Boot order: the frame sets up (and attaches) while the library awaits.
+        if attached.runtime_data.frame.library is None:
+            attached.runtime_data.frame.library = config_entry.runtime_data
+        return await real_forward(config_entry, platforms)
+
+    with (
+        patch.object(hass.config_entries, "async_forward_entry_setups", forward_and_attach),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert reload.call_args_list == []
+
+        # A library reload: the frame holds the old runtime and is reloaded once.
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    assert [call.args[0] for call in reload.call_args_list] == [attached.entry_id]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    attached.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_library_unload_reloads_loaded_frames(http, hass, cache_root, aioclient_mock):
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.client is not None
+    loaded = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "a"})
+    loaded.add_to_hass(hass)
+    loaded.mock_state(hass, ConfigEntryState.LOADED)
+    idle = MockConfigEntry(domain=DOMAIN, version=4, data={CONF_KIND: KIND_FRAME, "host": "b"})
+    idle.add_to_hass(hass)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as reload:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert [call.args[0] for call in reload.call_args_list] == [loaded.entry_id]
+    loaded.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_share_view_touches_last_seen(http, hass, tmp_path, hass_client_no_auth):
+    from custom_components.samsung_frame_art_director.share_api import (
+        SHARE_CONTEXT_KEY,
+        register_share_views,
+    )
+
+    register_share_views(hass)
+    secret, key = new_key("Parents")
+    last_seen = MagicMock()
+    hass.data.setdefault(DOMAIN, {})[SHARE_CONTEXT_KEY] = ShareContext(
+        db_path=str(tmp_path / "missing.db"),
+        library_dir=str(tmp_path),
+        thumbs_dir=str(tmp_path),
+        keys=[key],
+        last_seen=last_seen,
+    )
+    client = await hass_client_no_auth()
+    await client.get(SHARE, headers={"Authorization": "Bearer nope"})
+    last_seen.touch.assert_not_called()
+    await client.get(SHARE, headers={"Authorization": f"Bearer {secret}"})
+    last_seen.touch.assert_called_once_with(key.key_id)
+
+
+async def test_migrate_v3_frame_gets_kind(hass):
+    from custom_components.samsung_frame_art_director import async_migrate_entry
+
+    entry = MockConfigEntry(domain=DOMAIN, version=3, data={"host": "h"}, options={"a": 1})
+    entry.add_to_hass(hass)
+    assert await async_migrate_entry(hass, entry)
+    assert entry.version == 4
+    # The library split itself is covered in test_migration_v4.py.
+    assert entry.data[CONF_KIND] == KIND_FRAME
+    assert entry.data["host"] == "h"
+    assert entry.options == {"a": 1}
+
+
+def test_keys_roundtrip():
+    _, key = new_key("x")
+    assert keys_from_options({CONF_CLIENT_KEYS: keys_to_options([key])}) == [key]
+
+
+async def test_runtime_keys_namespace(hass):
+    # A frame registry entry is per runtime, never shared between runtimes.
+    one = LibraryRuntime(ROLE_CLIENT, "r", SimpleNamespace(), SimpleNamespace(), None)
+    two = LibraryRuntime(ROLE_CLIENT, "r", SimpleNamespace(), SimpleNamespace(), None)
+    one.register_frame("a", object())
+    assert two.frames == {}
