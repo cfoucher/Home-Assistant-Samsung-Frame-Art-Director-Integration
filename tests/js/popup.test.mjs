@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FRAME_A, frameRegistry, makeHass, makeIndex, mountCard } from "./helpers.mjs";
+import { FRAME_A, flush, frameRegistry, loadCard, makeHass, makeIndex, mountCard } from "./helpers.mjs";
 
 async function card() {
   const a = frameRegistry(FRAME_A, "living_room_frame", "devA");
@@ -102,5 +102,47 @@ test("disconnect while open restores; reconnect locks again", async () => {
   c.connectedCallback();
   assert.equal(html.style.overflow, "hidden");
   c._closeLightbox();
+  assert.equal(html.style.overflow, "auto");
+});
+
+test("two cards share one scroll lock: closing A keeps B locked", async () => {
+  const a = frameRegistry(FRAME_A, "living_room_frame", "devA");
+  const hass = makeHass({ display: a.display, full: a.full, indexes: { entryA: makeIndex("entryA") } });
+  // One page: both cards come from the same loaded module and share a document.
+  const { Card, env } = loadCard();
+  const make = async () => {
+    const c = new Card();
+    c.setConfig({ type: "custom:frame-art-browser" });
+    c.hass = hass;
+    c.connectedCallback();
+    await flush();
+    return c;
+  };
+  const cardA = await make();
+  const cardB = await make();
+  const { documentElement: html, body } = env.document;
+  html.style.overflow = "auto";
+  body.style.overflow = "";
+
+  tileClick(cardA, "a.jpg");
+  tileClick(cardB, "b.jpg");
+  assert.equal(html.style.overflow, "hidden");
+
+  cardA._closeLightbox();
+  assert.equal(html.style.overflow, "hidden", "B's popup is still open");
+  assert.equal(body.style.overflow, "hidden");
+
+  cardB._closeLightbox();
+  assert.equal(html.style.overflow, "auto");
+  assert.equal(body.style.overflow, "");
+
+  // Disconnect while open releases that card's share only once.
+  tileClick(cardA, "a.jpg");
+  cardA.disconnectedCallback();
+  cardA.disconnectedCallback();
+  assert.equal(html.style.overflow, "auto");
+  tileClick(cardB, "b.jpg");
+  assert.equal(html.style.overflow, "hidden");
+  cardB._closeLightbox();
   assert.equal(html.style.overflow, "auto");
 });

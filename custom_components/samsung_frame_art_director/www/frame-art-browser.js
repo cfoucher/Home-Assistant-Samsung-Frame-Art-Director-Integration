@@ -71,6 +71,8 @@ class FrameArtBrowser extends HTMLElement {
   static FAV_VIEW = "fav";
   // Not a possible tag name (tags never contain a NUL).
   static ROTATION_VIEW = "\u0000rotation";
+  // Page scroll lock shared by every card on the page (see _syncScrollLock).
+  static _scroll = { count: 0, saved: null };
 
   constructor() {
     super();
@@ -1470,15 +1472,26 @@ class FrameArtBrowser extends HTMLElement {
   // The page behind the photo popup must not scroll. Home Assistant scrolls
   // the document, so lock <html> and <body> while the popup is open and put
   // their previous inline values back when it closes or the card goes away.
+  // Several cards share one page: a count of open popups, with the page's
+  // own values saved at 0 -> 1 and put back only at 1 -> 0.
   _syncScrollLock() {
     const want = !!this._lightbox && !this._detached;
-    const targets = [document.documentElement, document.body].filter((el) => el && el.style);
+    const shared = FrameArtBrowser._scroll;
     if (want && !this._scrollLock) {
-      this._scrollLock = targets.map((el) => [el, el.style.overflow]);
-      for (const el of targets) el.style.overflow = "hidden";
+      this._scrollLock = true;
+      shared.count += 1;
+      if (shared.count === 1) {
+        const targets = [document.documentElement, document.body].filter((el) => el && el.style);
+        shared.saved = targets.map((el) => [el, el.style.overflow]);
+        for (const el of targets) el.style.overflow = "hidden";
+      }
     } else if (!want && this._scrollLock) {
-      for (const [el, previous] of this._scrollLock) el.style.overflow = previous;
-      this._scrollLock = null;
+      this._scrollLock = false;
+      shared.count = Math.max(0, shared.count - 1);
+      if (shared.count === 0 && shared.saved) {
+        for (const [el, previous] of shared.saved) el.style.overflow = previous;
+        shared.saved = null;
+      }
     }
   }
 
