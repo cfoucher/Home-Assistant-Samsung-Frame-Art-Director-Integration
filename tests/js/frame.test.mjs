@@ -90,10 +90,10 @@ test("single frame needs no config", async () => {
   assert.deepEqual(indexCalls, [{ type: `${DOMAIN}/index`, entry_id: "entryA" }]);
   const html = card.shadowRoot.innerHTML;
   assert.match(html, /<h3 class="title">Frame Curator<\/h3>/);
-  assert.match(html, /All <span class="c">3<\/span>/);
-  assert.match(html, /Favorites <span class="c">1<\/span>/);
+  assert.match(html, /<span class="lbl">All<\/span><span class="c">3<\/span>/);
+  assert.match(html, /<span class="lbl">Favorites<\/span><span class="c">1<\/span>/);
   // A one-item playlist still gets the chip: no 3-match minimum.
-  assert.match(html, /Current Rotation <span class="c">1<\/span>/);
+  assert.match(html, /<span class="lbl">Current Rotation<\/span><span class="c">1<\/span>/);
 });
 
 test("current rotation view lists the playlist in play order", async () => {
@@ -248,7 +248,7 @@ test("favorite and send use name", async () => {
   ]);
   assert.equal(serviceCalls(hass, DOMAIN, "upload_art").length, 0);
   assert.equal(item.fav, true);
-  assert.match(card.shadowRoot.innerHTML, /Favorites <span class="c">2<\/span>/);
+  assert.match(card.shadowRoot.innerHTML, /<span class="lbl">Favorites<\/span><span class="c">2<\/span>/);
 });
 
 test("cache key includes the frame entry id", async () => {
@@ -274,7 +274,7 @@ test("old config keys are ignored", async () => {
   for (const key of ["rule_entity", "include_entity", "exclude_entity", "filter_entity", "marker"]) {
     assert.equal(card._config[key], undefined, key);
   }
-  assert.match(card.shadowRoot.innerHTML, /All <span class="c">3<\/span>/);
+  assert.match(card.shadowRoot.innerHTML, /<span class="lbl">All<\/span><span class="c">3<\/span>/);
 });
 
 test("playlist and library sync changes refresh the index", async () => {

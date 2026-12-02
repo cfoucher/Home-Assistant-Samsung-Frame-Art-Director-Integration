@@ -32,7 +32,7 @@ test("header items come in order: title, pills, filter, settings, refresh", asyn
   const h = head(card.shadowRoot.innerHTML);
   assert.match(
     h,
-    /^\s*<h3 class="title">Art<\/h3>\s*<div class="views">\s*<button class="chip [^"]*" data-act="all">All <span class="c">\d+<\/span><\/button>\s*<button class="chip [^"]*" data-act="favs">Favorites <span class="c">\d+<\/span><\/button>\s*<button class="chip marker [^"]*" data-act="rotation">Current Rotation <span class="c">\d+<\/span><\/button>\s*<\/div>\s*<input class="search"[^>]*>\s*<button class="hbtn" data-act="builder"[^>]*><svg[^]*?<\/svg><\/button>\s*<button class="hbtn" data-act="refresh"[^>]*><svg[^]*?<\/svg><\/button>\s*$/,
+    /^\s*<h3 class="title">Art<\/h3>\s*<div class="views">\s*<button class="chip [^"]*" data-act="all"><span class="lbl">All<\/span><span class="c">\d+<\/span><\/button>\s*<button class="chip [^"]*" data-act="favs"><span class="lbl">Favorites<\/span><span class="c">\d+<\/span><\/button>\s*<button class="chip marker [^"]*" data-act="rotation"><span class="lbl">Current Rotation<\/span><span class="c">\d+<\/span><\/button>\s*<\/div>\s*<input class="search"[^>]*>\s*<button class="hbtn" data-act="builder"[^>]*><svg[^]*?<\/svg><\/button>\s*<button class="hbtn" data-act="refresh"[^>]*><svg[^]*?<\/svg><\/button>\s*$/,
   );
   // The tag row no longer holds the view chips or the tools.
   const html = card.shadowRoot.innerHTML;
@@ -122,4 +122,19 @@ test("header controls keep working", async () => {
   assert.equal(loads, 1);
   // The filter keeps its class, so the live tag filter still finds it.
   assert.match(head(card.shadowRoot.innerHTML), /<input class="search" type="search" placeholder="Filter tags" aria-label="Filter tags">/);
+});
+
+test("narrow pills: the label ellipsizes in its own span, the count stays", async () => {
+  const card = await mounted();
+  const h = head(card.shadowRoot.innerHTML);
+  for (const label of ["All", "Favorites", "Current Rotation"]) {
+    assert.match(h, new RegExp(`<span class="lbl">${label}</span><span class="c">\\d+</span></button>`));
+  }
+  const css = card.shadowRoot.innerHTML;
+  const lbl = rule(css, ".views .chip .lbl");
+  assert.ok(lbl, "label rule");
+  for (const decl of [/overflow:\s*hidden/, /text-overflow:\s*ellipsis/, /white-space:\s*nowrap/, /min-width:\s*0/]) {
+    assert.match(lbl, decl);
+  }
+  assert.match(rule(css, ".views .chip .c"), /flex:\s*0 0 auto/);
 });

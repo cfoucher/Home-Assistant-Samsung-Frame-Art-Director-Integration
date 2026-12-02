@@ -153,3 +153,88 @@ test("touch drag follows the same rule; events outside overlays are left alone",
   const outside = el(["tile"], el(["grid"], null));
   assert.equal(wheel(c, outside, 40), false);
 });
+
+// -- 2.0.3 review ------------------------------------------------------------
+
+test("pinch-zoom (two touches) is never prevented and resets the touch origin", async () => {
+  const { c } = await card();
+  const { scroll, tile } = tree();
+  scroll.scrollTop = 0;
+  const send = (type, ys) => {
+    const event = {
+      target: tile,
+      touches: ys.map((y) => ({ clientY: y })),
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    c.shadowRoot.dispatch(type, event);
+    return event.defaultPrevented;
+  };
+  send("touchstart", [300]);
+  // A second finger lands and both move down: at the top this would leak,
+  // but it is a pinch, so the browser must get it.
+  assert.equal(send("touchmove", [340, 200]), false);
+  assert.equal(c._touchY, null);
+  // The pinch must not leave a stale origin for the next one-finger move.
+  assert.equal(send("touchmove", [380]), false);
+});
+
+test("wheel with ctrl (zoom, trackpad pinch) or mostly horizontal is left alone", async () => {
+  const { c } = await card();
+  const { overlay } = tree();
+  const send = (extra) => {
+    const event = {
+      target: overlay,
+      deltaY: 40,
+      deltaX: 0,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      ...extra,
+    };
+    c.shadowRoot.dispatch("wheel", event);
+    return event.defaultPrevented;
+  };
+  assert.equal(send({ ctrlKey: true }), false);
+  assert.equal(send({ deltaX: 60, deltaY: 10 }), false);
+  assert.equal(send({ deltaX: 10, deltaY: 40 }), true, "a vertical wheel on the backdrop is still stopped");
+});
+
+test("a frame reset with the builder open releases the lock", async () => {
+  const { c, html } = await card();
+  act(c, "builder");
+  assert.equal(html.style.overflow, "hidden");
+  c._resetFrame();
+  assert.equal(html.style.overflow, "auto");
+});
+
+test("a config error render releases the lock", async () => {
+  const { c, html } = await card();
+  act(c, "all");
+  assert.equal(html.style.overflow, "hidden");
+  c._configError = "No Frame Curator frame is loaded.";
+  c._render();
+  assert.equal(html.style.overflow, "auto");
+});
+
+test("_scrollable uses the computed overflow when getComputedStyle exists", async () => {
+  const a = frameRegistry(FRAME_A, "living_room_frame", "devA");
+  const hass = makeHass({ display: a.display, full: a.full, indexes: { entryA: makeIndex("entryA") } });
+  const { card: c, env } = await mountCard(hass);
+  const overflow = new Map();
+  env.window.getComputedStyle = (node) => ({ overflowY: overflow.get(node) || "visible" });
+  // A scroller the class fallback would not recognise.
+  const overlay = el(["overlay"], null);
+  const list = el(["list"], overlay, { scrollTop: 100, scrollHeight: 1000, clientHeight: 400 });
+  const tile = el(["tile"], list);
+  overflow.set(list, "auto");
+  assert.equal(wheel(c, tile, 40), false, "overflow-y: auto and room to scroll");
+  overflow.set(list, "hidden");
+  assert.equal(wheel(c, tile, 40), true, "overflow-y: hidden cannot scroll");
+  // A .scroll element with overflow visible is not a scroller in the live path.
+  const scroll = el(["scroll"], overlay, { scrollTop: 100, scrollHeight: 1000, clientHeight: 400 });
+  assert.equal(wheel(c, el(["tile"], scroll), 40), true);
+});

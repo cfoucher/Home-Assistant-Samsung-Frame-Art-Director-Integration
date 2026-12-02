@@ -145,8 +145,8 @@ class FrameArtBrowser extends HTMLElement {
     this._index = null;
     this._view = null;
     this._lightbox = null;
-    this._syncScrollLock();
     this._builder = false;
+    this._syncScrollLock();
     this._builderLoaded = false;
     this._lastRule = null;
     this._lastWrittenRule = null;
@@ -1115,7 +1115,8 @@ class FrameArtBrowser extends HTMLElement {
 
   _render() {
     if (this._configError) {
-      // A config error replaces the whole card.
+      // A config error replaces the whole card, overlays included.
+      this._syncScrollLock();
       this.shadowRoot.innerHTML = `
         <style>
           :host { display: block; }
@@ -1145,9 +1146,9 @@ class FrameArtBrowser extends HTMLElement {
       : [];
 
     const pills = [
-      `<button class="chip ${this._view === FrameArtBrowser.ALL_VIEW ? "active" : ""}" data-act="all">All <span class="c">${total}</span></button>`,
-      `<button class="chip ${this._view === FrameArtBrowser.FAV_VIEW ? "active" : ""}" data-act="favs">Favorites <span class="c">${favCount}</span></button>`,
-      `<button class="chip marker ${this._view === FrameArtBrowser.ROTATION_VIEW ? "active" : ""}" data-act="rotation">Current Rotation <span class="c">${rotationCount}</span></button>`,
+      `<button class="chip ${this._view === FrameArtBrowser.ALL_VIEW ? "active" : ""}" data-act="all"><span class="lbl">All</span><span class="c">${total}</span></button>`,
+      `<button class="chip ${this._view === FrameArtBrowser.FAV_VIEW ? "active" : ""}" data-act="favs"><span class="lbl">Favorites</span><span class="c">${favCount}</span></button>`,
+      `<button class="chip marker ${this._view === FrameArtBrowser.ROTATION_VIEW ? "active" : ""}" data-act="rotation"><span class="lbl">Current Rotation</span><span class="c">${rotationCount}</span></button>`,
     ].join("");
     const searchInput = `<input class="search" type="search" placeholder="Filter tags" aria-label="Filter tags">`;
     const tagChips = tags
@@ -1245,7 +1246,8 @@ class FrameArtBrowser extends HTMLElement {
         .head .title { grid-area: title; margin: 0; height: var(--fab-header-h); line-height: var(--fab-header-h); font-size: 1.5rem; font-weight: 600; white-space: nowrap; }
         .head .views { grid-area: views; display: flex; align-items: center; gap: var(--fab-header-gap); min-width: 0; }
         .views .chip { flex: 1 1 auto; min-width: 0; box-sizing: border-box; height: var(--fab-header-h); display: inline-flex; align-items: center; justify-content: center; padding: 0 16px; border: 1px solid var(--divider-color); border-radius: 999px; font-size: 1rem; font-weight: 500; white-space: nowrap; overflow: hidden; }
-        .views .chip .c { font-size: .85rem; }
+        .views .chip .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+        .views .chip .c { flex: 0 0 auto; font-size: .85rem; }
         .head .search { grid-area: search; min-width: 0; width: 100%; box-sizing: border-box; height: var(--fab-header-h); padding: 0 16px; border: 1px solid var(--divider-color); border-radius: 999px; font-size: 1rem; background: var(--card-background-color); color: var(--primary-text-color); }
         .head .hbtn { box-sizing: border-box; width: var(--fab-header-h); height: var(--fab-header-h); padding: 0; border: 1px solid var(--divider-color); border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--card-background-color); color: var(--primary-text-color); cursor: pointer; }
         .head .hbtn:hover { background: var(--secondary-background-color); }
@@ -1503,7 +1505,9 @@ class FrameArtBrowser extends HTMLElement {
   _syncScrollLock() {
     // Any overlay: a view (All, Favorites, a tag, Current rotation), the
     // builder, or the photo popup.
-    const want = (!!this._lightbox || !!this._view || !!this._builder) && !this._detached;
+    // A config error renders no overlay at all.
+    const want = (!!this._lightbox || !!this._view || !!this._builder)
+      && !this._detached && !this._configError;
     const shared = FrameArtBrowser._scroll;
     if (want && !this._scrollLock) {
       this._scrollLock = true;
@@ -1560,6 +1564,10 @@ class FrameArtBrowser extends HTMLElement {
   }
 
   _onOverlayWheel(event) {
+    // Browser zoom and trackpad pinch arrive as ctrl+wheel; a mostly
+    // horizontal wheel does not scroll the page vertically.
+    if (event.ctrlKey) return;
+    if (Math.abs(event.deltaX || 0) > Math.abs(event.deltaY || 0)) return;
     this._guardOverlayScroll(event, event.deltaY || 0);
   }
 
@@ -1569,6 +1577,11 @@ class FrameArtBrowser extends HTMLElement {
   }
 
   _onOverlayTouchMove(event) {
+    // Pinch-zoom (two or more fingers) always belongs to the browser.
+    if (event.touches && event.touches.length > 1) {
+      this._touchY = null;
+      return;
+    }
     const touch = event.touches && event.touches[0];
     if (!touch || this._touchY === null || this._touchY === undefined) return;
     // A finger moving up scrolls the content down.
