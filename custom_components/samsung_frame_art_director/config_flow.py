@@ -118,6 +118,10 @@ def _normalize_host(raw: str) -> str:
     return host.strip()
 
 
+# hassfest rejects URLs inside strings.json, so the example comes in as a placeholder.
+SOURCE_URL_PLACEHOLDERS = {"example_url": "https://frameart.example.com"}
+
+
 def _normalize_source_url(raw: str) -> str | None:
     """Return the primary's base URL without a trailing slash, or None if unusable."""
     url = (raw or "").strip().rstrip("/")
@@ -290,6 +294,7 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
             step_id="library_client",
             data_schema=vol.Schema(_source_fields(defaults)),
             errors=errors,
+            description_placeholders=SOURCE_URL_PLACEHOLDERS,
         )
 
     async def async_step_frame(self, user_input: dict | None = None):
@@ -844,6 +849,7 @@ class LibraryOptionsFlow(config_entries.OptionsFlow):
             step_id="source",
             data_schema=vol.Schema(_source_fields(self._options())),
             errors=errors,
+            description_placeholders=SOURCE_URL_PLACEHOLDERS,
         )
 
     async def async_step_cache(self, user_input: dict | None = None):

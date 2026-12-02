@@ -41,7 +41,7 @@
           "source_key": "Client key"
         },
         "data_description": {
-          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_url": "The primary's public address, for example {example_url}.",
           "source_key": "The key created in the primary's library options (Add a client key)."
         }
       },
@@ -112,7 +112,7 @@
       "ip_control_unavailable": "IP Control ist im aktuellen Zustand des TVs nicht verfügbar. Aktiviere IP Remote, verlasse den Art Mode und versuche es erneut.",
       "ip_control_pairing_failed": "Der TV hat eine unerwartete IP-Control-Antwort gesendet. Es wurde kein Token gespeichert.",
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "invalid_url": "Enter an address that starts with http or https, without a user name or password.",
       "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online."
     },
     "abort": {
@@ -231,7 +231,7 @@
           "source_key": "Client key"
         },
         "data_description": {
-          "source_url": "The primary's public address, for example https://frameart.example.com.",
+          "source_url": "The primary's public address, for example {example_url}.",
           "source_key": "The key created in the primary's library options (Add a client key)."
         }
       },
@@ -249,7 +249,7 @@
     },
     "error": {
       "invalid_auth": "The primary refused this client key.",
-      "invalid_url": "Enter an http:// or https:// address without a user name or password.",
+      "invalid_url": "Enter an address that starts with http or https, without a user name or password.",
       "cannot_reach_source": "Cannot reach the primary. Check the URL and that it is online.",
       "name_required": "Enter a name.",
       "name_in_use": "A key with this name already exists."
