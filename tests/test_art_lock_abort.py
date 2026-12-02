@@ -273,3 +273,187 @@ async def test_unload_with_a_stuck_worker_finishes_in_bounded_time(hass):
         assert await _art_call(client, lambda: "x") is None
     finally:
         release.set()
+
+
+# -- review fixes --------------------------------------------------------------
+
+
+def _jpeg_bytes() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 36), "navy").save(buffer, "JPEG")
+    return buffer.getvalue()
+
+
+async def test_reset_during_an_upload_stops_the_old_holder(hass):
+    """Reset frees the lock; the upload holding it must start no more TV I/O.
+
+    The upload holds the Art lock across several workers and swallows the
+    priming error. Before the fix it went on to ``_upload_once`` (a worker the
+    reset never saw) while the new holder's status read ran beside it.
+    """
+    state = {
+        "active": 0,
+        "max_active": 0,
+        "events": [],
+        "pairs": [],
+        "prime_blocked": threading.Event(),
+        "upload_release": threading.Event(),
+        "block_prime": True,
+    }
+    guard = threading.Lock()
+
+    def enter(name):
+        with guard:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+            state["events"].append(name)
+
+    def leave():
+        with guard:
+            state["active"] -= 1
+
+    class FakeArt:
+        def __init__(self):
+            ours, theirs = socket.socketpair()
+            state["pairs"].append((ours, theirs))
+            self.connection = _BlockingConnection(ours)
+
+        def supported(self):
+            return True
+
+        def get_artmode(self):
+            enter("get_artmode")
+            try:
+                if state["block_prime"]:
+                    state["block_prime"] = False
+                    state["prime_blocked"].set()
+                    self.connection.sock.recv(1)  # until the reset shuts it
+                    return None
+                return "on"
+            finally:
+                leave()
+
+        def upload(self, *_args, **_kwargs):
+            enter("upload-start")
+            try:
+                state["upload_release"].wait(3)
+                return "MY-1"
+            finally:
+                leave()
+
+        def close(self):
+            self.connection.close()
+
+    class FakeTV:
+        token = None
+
+        def __init__(self, *_args, **_kwargs):
+            self._art = FakeArt()
+
+        def art(self):
+            return self._art
+
+        def close(self):
+            return None
+
+    client = SamsungFrameClient(hass, "frame.local")
+    try:
+        with patch.dict(sys.modules, {"samsungtvws": SimpleNamespace(SamsungTVWS=FakeTV)}):
+            upload = asyncio.create_task(client.async_upload_image(_jpeg_bytes()))
+            for _ in range(200):
+                if state["prime_blocked"].is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert state["prime_blocked"].is_set()
+
+            await asyncio.wait_for(client.async_reset_connection(), timeout=5)
+            status = await asyncio.wait_for(client.async_get_artmode_status(), timeout=5)
+            state["upload_release"].set()
+            try:
+                await asyncio.wait_for(upload, timeout=5)
+            except api_module.TvOperationAborted:
+                pass
+
+        assert status == "on"
+        assert "upload-start" not in state["events"], state["events"]
+        assert state["max_active"] == 1
+        assert not client._art_lock.locked()
+    finally:
+        state["upload_release"].set()
+        _cleanup(state)
+
+
+def _websocket_server():
+    """A local server that completes the websocket handshake, then stays silent."""
+    import base64
+    import hashlib
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    seen = {"closed": threading.Event()}
+
+    def serve():
+        conn, _ = server.accept()
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += conn.recv(4096)
+        key = next(
+            line.split(b":", 1)[1].strip()
+            for line in data.split(b"\r\n")
+            if line.lower().startswith(b"sec-websocket-key")
+        )
+        accept = base64.b64encode(
+            hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+        )
+        conn.sendall(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+        )
+        # Silent: the client's startup loop waits for ms.channel.connect.
+        conn.settimeout(10)
+        try:
+            if conn.recv(1) == b"":
+                seen["closed"].set()
+        except OSError:
+            seen["closed"].set()
+        conn.close()
+        server.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1], seen
+
+
+async def test_abort_reaches_a_connection_that_is_still_opening(hass, caplog, socket_enabled):
+    """Abort during samsungtvws open(): the socket is closed, the worker ends.
+
+    ``open()`` runs create_connection and a startup recv loop and assigns
+    ``self.connection`` only at the end, so closing ``client.connection``
+    reached nothing in that window.
+    """
+    port, seen = _websocket_server()
+    client = SamsungFrameClient(hass, "127.0.0.1")
+    ended = threading.Event()
+
+    def opening():
+        tv = client._make_tv(port=port, timeout=30)
+        try:
+            tv.open()
+        finally:
+            ended.set()
+
+    with patch.object(api_module, "ABORT_DRAIN_SECONDS", 3):
+        started = asyncio.get_running_loop().time()
+        try:
+            await client._async_run_blocking_contained(opening, 0.5, name="opening")
+        except TimeoutError:
+            pass
+        elapsed = asyncio.get_running_loop().time() - started
+    assert ended.is_set(), "the worker is still blocked in open()"
+    assert elapsed < 2.5
+    assert "did not stop" not in caplog.text
+    assert seen["closed"].wait(3)

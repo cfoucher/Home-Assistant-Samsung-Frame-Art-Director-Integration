@@ -124,10 +124,9 @@ class _ActiveOp:
 
 
 def _discard_worker_result(worker: asyncio.Task) -> None:
-    """Retrieve an abandoned worker's outcome so nothing is logged or reused."""
+    """Retrieve an aborted worker's outcome; its result is never used."""
     if not worker.cancelled():
-        err = worker.exception()
-        _LOGGER.debug("Abandoned TV worker finished late: %r", err)
+        _LOGGER.debug("Aborted TV worker ended with: %r", worker.exception())
 
 
 # Suffixes of third-party timeout types. ``samsungtvws`` raises
@@ -266,6 +265,8 @@ class SamsungFrameClient:
         if abort is not None:
             # A late worker of an aborted operation opens nothing new.
             abort.check()
+            # Reach the websocket during open()'s startup loop too.
+            io_abort.hook_sdk_connect()
             return abort.track(SamsungTVWS(self._host, **kwargs))
         return SamsungTVWS(self._host, **kwargs)
 
@@ -341,6 +342,10 @@ class SamsungFrameClient:
         op = _ActiveOp(name or getattr(fn, "__qualname__", "TV operation"))
         if self._closing:
             raise TvOperationAborted(f"{op.name}: the TV connection is closed")
+        if self._art_lock.stale():
+            # A reset took the Art lock back from this caller: it may hold the
+            # lock no longer, so it must not start TV I/O beside the new holder.
+            raise TvOperationAborted(f"{op.name}: the TV connection was reset")
         self._active_ops.add(op)
         token = io_abort.CURRENT.set(op.abort)
         try:
@@ -373,8 +378,7 @@ class SamsungFrameClient:
             except asyncio.CancelledError:
                 pass
         if worker.done():
-            if not worker.cancelled():
-                worker.exception()  # retrieved: a failure after the abort is expected
+            _discard_worker_result(worker)
             _LOGGER.debug(
                 "TV operation %s on %s %s after %.1f s; its I/O was aborted",
                 op.name,
@@ -415,6 +419,9 @@ class SamsungFrameClient:
         stuck_since = self._art_lock.held_since
         forced = False
         if stuck_since is not None:
+            # The current holder may start no further TV I/O, even one its
+            # error handling would otherwise go on to after the aborted call.
+            self._art_lock.revoke()
             for _ in range(20):
                 if self._art_lock.held_since != stuck_since:
                     break
@@ -2128,6 +2135,8 @@ class SamsungFrameClient:
                             ART_OPERATION_TIMEOUT_SECONDS,
                         )
                         await asyncio.sleep(0.3)
+                    except TvOperationAborted:
+                        raise
                     except Exception:
                         pass
 
@@ -2155,6 +2164,8 @@ class SamsungFrameClient:
                                 lambda content_id=uploaded_content_id: _select_once(content_id),
                                 30,
                             )
+                        except TvOperationAborted:
+                            raise
                         except TimeoutError:
                             _LOGGER.warning(
                                 "Upload selection timed out on host=%s for content_id=%s; "
@@ -2177,11 +2188,15 @@ class SamsungFrameClient:
                             max_ids=1
                         )
                         _LOGGER.debug("Upload post-check on %s: current=%s", self._host, diag_ok.get("current"))
+                    except TvOperationAborted:
+                        raise
                     except Exception:
                         pass
                     if res:
                         return str(res)
                     break
+                except TvOperationAborted:
+                    raise
                 except TimeoutError:
                     # asyncio.to_thread cannot cancel the synchronous upload.
                     # Retrying could therefore create a duplicate if the TV
