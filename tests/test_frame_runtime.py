@@ -1164,3 +1164,32 @@ async def test_legacy_current_upload_passes_accept_legacy(hass, frame, tv, libra
     assert kwargs["accept_legacy"] is True
     _replica_shape(replica_path, "b.jpg", 3000, 2160)
     assert (await frame._upload_kwargs("b.jpg"))["accept_legacy"] is False
+
+
+async def test_uploads_read_the_replica_in_one_query_without_schema_work(hass, frame, tv, replica_path):
+    """_uploaded() runs on every display and plan: no schema step, no per-row reads."""
+    from custom_components.samsung_frame_art_director import replica as replica_mod
+
+    tv.resize_mode = "smart"
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _replica_shape(replica_path, name, 3000, 2160, NARROW_FOCUS)
+        _upload_row(frame, name, f"MY_{name}", "old")
+    with (
+        patch.object(replica_mod, "ensure_replica_schema", side_effect=AssertionError("schema step per call")),
+        patch.object(replica_mod, "row", side_effect=AssertionError("one query per row")),
+    ):
+        _current, stale = await frame._uploads()
+    assert sorted(name for name, _ in stale) == ["a.jpg", "b.jpg", "c.jpg"]
+
+
+def test_replica_rows_by_name_batches(tmp_path):
+    from custom_components.samsung_frame_art_director import replica as replica_mod
+
+    with closing(sqlite3.connect(tmp_path / "r.db")) as conn:
+        replica_mod.ensure_replica_schema(conn)
+        conn.executemany(
+            "INSERT INTO replica (name, revision) VALUES (?, 1)", [(f"n{i}",) for i in range(1200)]
+        )
+        rows = replica_mod.rows_by_name(conn, [f"n{i}" for i in range(0, 1200, 2)] + ["missing"])
+    assert sorted(rows) == sorted(f"n{i}" for i in range(0, 1200, 2))
+    assert rows["n10"]["name"] == "n10"

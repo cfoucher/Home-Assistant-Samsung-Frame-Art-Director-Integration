@@ -250,6 +250,16 @@ class FrameRuntime:
 
         self._playlist, self._rule, self._auto_shuffle = await self._db(_load)
 
+        def _replica_schema() -> None:
+            # Once here, not on every crop lookup (the library creates it too).
+            with sqlite_connection(self.library.replica_path) as conn:
+                replica.ensure_replica_schema(conn)
+
+        try:
+            await self.hass.async_add_executor_job(_replica_schema)
+        except (sqlite3.Error, OSError, TypeError) as err:
+            _LOGGER.debug("Frame %s: replica schema check failed: %s", self.entry.title, err)
+
     def auto_shuffle(self) -> bool:
         """Whether a wrapping forward step reshuffles the playlist first."""
         return self._auto_shuffle
@@ -318,9 +328,9 @@ class FrameRuntime:
         mode = self._fit_mode()
 
         def _read():
+            # The schema exists since async_load; this runs on every display.
             with sqlite_connection(self.library.replica_path) as conn:
-                replica.ensure_replica_schema(conn)
-                return [replica.row(conn, name) for name in wanted]
+                return list(replica.rows_by_name(conn, wanted).values())
 
         result: dict[str, tuple[crop_mod.Placement, str, bool]] = {}
         for row in await self.hass.async_add_executor_job(_read):
