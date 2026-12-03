@@ -202,18 +202,10 @@ def _parse_analysis(text: str) -> tuple[list[str], str, Any]:
     Exactly the keys ``tags`` and ``description``, plus an optional ``focus``
     that is validated separately and never fails tagging.
     """
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("Duplicate JSON field")
-            result[key] = value
-        return result
-
     if len(text) > 8192:
         raise ValueError("Tagging response is too large")
     try:
-        parsed = json.loads(text, object_pairs_hook=unique_keys)
+        parsed = json.loads(text, object_pairs_hook=_unique_keys)
     except RecursionError:
         raise ValueError("Tagging response is too deeply nested") from None
     if not isinstance(parsed, dict) or set(parsed) not in (

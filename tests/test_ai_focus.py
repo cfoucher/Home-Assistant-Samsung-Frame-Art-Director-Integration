@@ -255,3 +255,12 @@ async def test_add_and_tag_local_art_write_focus(hass, tmp_path):
     with client._get_db() as conn:
         rows = {row["name"]: row["focus"] for row in conn.execute("SELECT name, focus FROM local_art")}
     assert _json.loads(rows["a.jpg"]) == focus and _json.loads(rows["b.jpg"]) == focus
+
+
+def test_both_parsers_reject_duplicate_keys():
+    """One module-level _unique_keys guards the tagging and focus-only answers."""
+    with pytest.raises(ValueError, match="Duplicate"):
+        ai._parse_analysis('{"tags": ["a"], "tags": ["b"], "description": "d"}')
+    with pytest.raises(ValueError, match="Duplicate"):
+        ai._parse_focus_only('{"box_2d": [0, 0, 1, 1], "box_2d": [0, 0, 2, 2], "subject": "s"}')
+    assert not hasattr(ai._parse_analysis, "unique_keys")
