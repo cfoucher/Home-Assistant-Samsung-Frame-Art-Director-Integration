@@ -264,3 +264,54 @@ async def test_window_items_come_first(hass, library):
     await _run(hass, library, _Analyzer(), limit=1, priority=lambda: ["new-narrow.jpg"])
     assert _focus(library, "new-narrow.jpg") == FOCUS
     assert _focus(library, "old-narrow.jpg") is None
+
+
+# -- final review: read errors never mark a row ---------------------------------
+
+
+async def test_a_read_error_backs_off_and_never_stores_a_marker(hass, library):
+    from custom_components.samsung_frame_art_director import focus_backfill
+
+    async def unreadable(self, file_path, analyzer):
+        raise OSError("No such file or directory")
+
+    analyzer = _Analyzer()
+    statuses: list[FocusStatus] = []
+    with patch.object(focus_backfill.FocusBackfill, "_read", unreadable):
+        _job, sleeps = await _run(hass, library, analyzer, limit=4, statuses=statuses)
+    assert _focus(library, "old-narrow.jpg") is None
+    assert analyzer.calls == 0
+    # Backs off (30, 60, 120, 240), never the 2 s request pace.
+    assert sleeps.delays == [30.0, 60.0, 120.0, 240.0]
+    assert statuses[-1].state == "backoff" and "No such file" in statuses[-1].last_error
+
+
+async def test_an_unmounted_library_marks_nothing_and_does_not_spin(hass, library, tmp_path):
+    import shutil
+
+    shutil.rmtree(tmp_path / "lib")  # the media mount is gone: every read fails
+    analyzer = _Analyzer()
+    _job, sleeps = await _run(hass, library, analyzer, limit=8)
+    with closing(sqlite3.connect(library)) as conn:
+        markers = conn.execute("SELECT COUNT(*) FROM local_art WHERE focus LIKE '%\"none\"%'").fetchone()[0]
+    assert markers == 0
+    assert analyzer.calls == 0
+    assert min(sleeps.delays) >= 30.0 and sleeps.delays[-1] == 3600.0  # capped back-off
+
+
+async def test_a_read_error_then_success_resets_the_back_off(hass, library):
+    from custom_components.samsung_frame_art_director import focus_backfill
+
+    real = focus_backfill.FocusBackfill._read
+    calls = {"n": 0}
+
+    async def flaky(self, file_path, analyzer):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("mid-sync")
+        return await real(self, file_path, analyzer)
+
+    with patch.object(focus_backfill.FocusBackfill, "_read", flaky):
+        _job, sleeps = await _run(hass, library, _Analyzer(), limit=3)
+    assert sleeps.delays[:3] == [30.0, 2.0, 2.0]
+    assert _focus(library, "old-narrow.jpg") == FOCUS

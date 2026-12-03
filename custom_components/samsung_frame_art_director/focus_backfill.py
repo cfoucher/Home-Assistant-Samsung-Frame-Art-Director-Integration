@@ -7,9 +7,10 @@ pause in between. Images in a frame's TV or HA window go first, so they get
 their box before they are uploaded again; the rest go oldest first.
 
 * A provider error (rate limit, outage, key) backs off exponentially.
-* An answer without a usable box, or a file that cannot be read, is tried
-  three times (counted in memory); then a "no box" marker is stored
-  (``crop.no_box_marker``). Placement treats the marker like no focus, and
+* A provider answer without a usable box (none, malformed or invalid JSON)
+  is tried three times (counted in memory); then a "no box" marker is stored
+  (``crop.no_box_marker``). A file that cannot be read (a dropped media mount,
+  a file mid-sync) is never marked: it backs off and is retried. Placement treats the marker like no focus, and
   the back-fill never sends that image again, unless the model setting
   changes (the marker records its model).
 * Any other failure (a locked database, ...) is logged, backs off and the
@@ -124,7 +125,10 @@ class FocusBackfill:
         self._on_status = on_status
         self._priority = priority
         self.status = FocusStatus()
+        # Provider answers without a usable box, per image (marker at 3).
         self._attempts: dict[str, int] = {}
+        # Read failures, per image: logged and backed off, never marked.
+        self._read_errors: dict[str, int] = {}
         self._backoff = 0.0
 
     def _publish(self, **changes: Any) -> None:
@@ -176,10 +180,16 @@ class FocusBackfill:
         name, file_path = row
         try:
             data = await self._read(file_path, analyzer)
-        except Exception as err:  # noqa: BLE001 - counts as a failed try
-            _LOGGER.debug("Smart crop: cannot read %s: %s", name, err)
-            await self._failed_try(name, model)
+        except Exception as err:  # noqa: BLE001 - a local problem, never a marker
+            # A dropped media mount or a file mid-sync is not the AI's answer:
+            # never store a marker for it; back off so the next pass waits.
+            self._read_errors[name] = self._read_errors.get(name, 0) + 1
+            _LOGGER.debug(
+                "Smart crop: cannot read %s (%d times): %s", name, self._read_errors[name], err
+            )
+            await self._back_off(f"cannot read {name}: {err}")
             return False
+        self._read_errors.pop(name, None)
         result = await analyzer.analyze_focus(data, api_key=api_key)
         focus = result.get("focus") if isinstance(result, dict) else None
         if focus is None:
