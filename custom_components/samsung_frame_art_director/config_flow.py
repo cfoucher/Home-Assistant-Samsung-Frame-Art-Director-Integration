@@ -42,6 +42,7 @@ from .const import (
     CONF_CLIENT_KEYS,
     CONF_DUID,
     CONF_ENABLE_ART_SETTINGS,
+    CONF_FOCUS_BACKFILL,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_MODEL,
     CONF_INBOX_DIR,
@@ -61,6 +62,7 @@ from .const import (
     DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_CACHE_CAP_GB,
     DEFAULT_ENABLE_ART_SETTINGS,
+    DEFAULT_FOCUS_BACKFILL,
     DEFAULT_GEMINI_MODEL,
     DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
@@ -75,6 +77,7 @@ from .const import (
     REAUTH_CONNECTION_IP_CONTROL,
     RESIZE_MODE_CROP,
     RESIZE_MODE_FIT,
+    RESIZE_MODE_SMART,
     RESULT_AUTH_MISSING,
     RESULT_CANNOT_CONNECT,
     RESULT_INVALID_PIN,
@@ -196,6 +199,10 @@ def _ai_fields(opts) -> dict:
             CONF_ANTHROPIC_MODEL,
             default=_model_default(AI_PROVIDER_ANTHROPIC, CONF_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_MODEL),
         ): _TEXT,
+        vol.Optional(
+            CONF_FOCUS_BACKFILL,
+            default=opts.get(CONF_FOCUS_BACKFILL, DEFAULT_FOCUS_BACKFILL),
+        ): BooleanSelector(),
     }
 
 
@@ -219,6 +226,8 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
     """Add the library (primary or client) or a frame (one TV)."""
 
     VERSION = 4
+    # 4.2 (2.0.4): Image fit 'crop' users moved to 'smart' (migration.py).
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         self._host: str | None = None
@@ -671,7 +680,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 vol.Optional(CONF_RESIZE_MODE, default=opts.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE)): SelectSelector(
                     SelectSelectorConfig(
                         options=[
-                            SelectOptionDict(value=RESIZE_MODE_CROP, label="Crop to fill (may trim edges)"),
+                            SelectOptionDict(value=RESIZE_MODE_SMART, label="Smart (crop around the subject; blurred sides when it cannot fit)"),
+                    SelectOptionDict(value=RESIZE_MODE_CROP, label="Crop to fill (may trim edges)"),
                             SelectOptionDict(value=RESIZE_MODE_FIT, label="Fit (letterbox, keeps whole image)"),
                         ],
                         mode=SelectSelectorMode.DROPDOWN,

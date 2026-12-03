@@ -126,6 +126,7 @@ def test_since_none_forces_full_with_row_keys(tmp_path):
         "height",
         "file_size",
         "sha256",
+        "focus",
         "revision",
     }
     assert cs.epoch == epoch_of(conn)

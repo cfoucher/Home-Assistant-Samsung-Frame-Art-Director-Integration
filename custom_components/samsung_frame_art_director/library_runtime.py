@@ -8,6 +8,7 @@ its frames take exactly the client path.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import os
@@ -20,12 +21,18 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.start import async_at_started
 
 from .cache import CACHE_DIR, FrameCache
 from .const import (
+    CONF_AI_MODEL,
+    CONF_AI_PROVIDER,
     CONF_CACHE_CAP_GB,
     CONF_EXPORT_DIR,
+    CONF_FOCUS_BACKFILL,
+    CONF_GEMINI_API_KEY,
+    CONF_GEMINI_MODEL,
     CONF_INBOX_DIR,
     CONF_INTERNAL_KEY,
     CONF_LIBRARY_DIR,
@@ -37,6 +44,7 @@ from .const import (
     DB_DIR,
     DB_FILE,
     DEFAULT_CACHE_CAP_GB,
+    DEFAULT_FOCUS_BACKFILL,
     DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
     DEFAULT_LOOPBACK_PORT,
@@ -48,6 +56,7 @@ from .const import (
 )
 from .database import sqlite_connection
 from .export import ExportScheduler
+from .focus_backfill import SIGNAL_FOCUS_STATUS, FocusBackfill
 from .library_db import prepare_library_database
 from .replica import REPLICA_FILE, ensure_replica_schema
 from .roles import LIBRARY_RUNTIME_KEY, frame_entries
@@ -56,6 +65,7 @@ from .share_auth import ClientKey, LastSeen, keys_from_options
 from .share_client import ShareClient
 from .sync import FrameSyncView, LibrarySync, RevisionWatcher
 from .thumbs import async_backfill
+from .windows import needed_set
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -94,6 +104,10 @@ class LibraryRuntime:
     # Frames that feed the sync's needed set, by frame entry id.
     frames: dict[str, FrameSyncView] = field(default_factory=dict)
     last_seen: LastSeen | None = None
+    # The smart-crop back-fill (primary only) and its running task.
+    focus: FocusBackfill | None = None
+    focus_task: asyncio.Task | None = None
+    focus_settings: tuple = ()
     unsubs: list[Callable[[], None]] = field(default_factory=list)
     # Settings that need a reload when they change (see _snapshot).
     snapshot: tuple = ()
@@ -243,6 +257,8 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         last_seen=last_seen,
         snapshot=_snapshot(entry),
     )
+    if primary is not None:
+        runtime.focus = _focus_backfill(hass, entry, primary.db_path, frames)
     entry.runtime_data = runtime
     data = hass.data.setdefault(DOMAIN, {})
     data[LIBRARY_RUNTIME_KEY] = runtime
@@ -268,6 +284,8 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 f"{DOMAIN} thumbnail backfill",
             )
             runtime.unsubs.append(backfill.cancel)
+            _restart_focus(hass, entry, runtime)
+            runtime.unsubs.append(lambda: _stop_focus(runtime))
 
     runtime.unsubs.append(async_at_started(hass, _start))
     entry.async_on_unload(entry.add_update_listener(_async_library_updated))
@@ -283,6 +301,63 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # left alone.
     _reload_detached_frames(hass, runtime, include_retry=True)
     return True
+
+
+def _focus_backfill(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    db_path: str,
+    frames: dict[str, FrameSyncView],
+) -> FocusBackfill:
+    """The primary's smart-crop back-fill, using the library's AI settings."""
+
+    def _analyzer():
+        from .curator import ContentCurator
+
+        return ContentCurator(hass, entry, None)._build_analyzer()
+
+    def _status(status) -> None:
+        async_dispatcher_send(hass, SIGNAL_FOCUS_STATUS, status)
+
+    def _window_names() -> list[str]:
+        # The frames' TV and HA windows: these get their box before re-upload.
+        return needed_set([(view.playlist(), view.windows()) for view in frames.values()])
+
+    return FocusBackfill(hass, db_path, _analyzer, on_status=_status, priority=_window_names)
+
+
+def _focus_settings(entry: ConfigEntry) -> tuple:
+    """The options the back-fill depends on; a change restarts it."""
+    options = entry.options
+    return (
+        options.get(CONF_FOCUS_BACKFILL, DEFAULT_FOCUS_BACKFILL),
+        options.get(CONF_AI_PROVIDER),
+        options.get(CONF_GEMINI_API_KEY),
+        options.get(CONF_GEMINI_MODEL),
+        options.get(CONF_AI_MODEL),
+    )
+
+
+def _stop_focus(runtime: LibraryRuntime) -> None:
+    task, runtime.focus_task = runtime.focus_task, None
+    if task is not None:
+        task.cancel()
+
+
+@callback
+def _restart_focus(hass: HomeAssistant, entry: ConfigEntry, runtime: LibraryRuntime) -> None:
+    """(Re)start the back-fill with the current options, or report it off."""
+    _stop_focus(runtime)
+    runtime.focus_settings = _focus_settings(entry)
+    focus = runtime.focus
+    if focus is None:
+        return
+    if not entry.options.get(CONF_FOCUS_BACKFILL, DEFAULT_FOCUS_BACKFILL):
+        focus._publish(state="disabled", last_error=None)
+        return
+    runtime.focus_task = hass.async_create_background_task(
+        focus.run(), f"{DOMAIN} smart crop back-fill"
+    )
 
 
 def _attached(frame: ConfigEntry, runtime: LibraryRuntime | None) -> bool:
@@ -356,6 +431,8 @@ async def _async_library_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
     primary = runtime.primary
     if primary is None:
         return
+    if runtime.focus is not None and _focus_settings(entry) != runtime.focus_settings:
+        _restart_focus(hass, entry, runtime)
     keys = keys_from_options(entry.options)
     removed = {key.key_id for key in primary.keys} - {key.key_id for key in keys}
     primary.keys = keys

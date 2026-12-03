@@ -12,8 +12,9 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from . import crop as crop_mod
 from . import frame_store, io_abort, library_db
 from .cache import CACHE_DIR
 from .cache import check_name as check_cache_name
@@ -41,6 +42,9 @@ except Exception:
     pass
 
 _LOGGER = logging.getLogger(__name__)
+
+# async_track_art: keep the stored crop fingerprint (a plain select re-tracks).
+_KEEP: Any = object()
 
 CONNECTION_ATTEMPT_TIMEOUT_SECONDS = 10
 # The tokenless REST endpoint only has to answer, so it gets a shorter
@@ -194,7 +198,7 @@ class SamsungFrameClient:
         # Loop-safe callback to persist a refreshed token (set by the integration)
         self._token_persister = None
         # Image preprocessing preference: "crop" (center-crop) or "fit" (letterbox)
-        self._resize_mode = "crop"
+        self._resize_mode = crop_mod.MODE_SMART
         # Directories whose uploads are library items (see frame_store.upload_name).
         self._name_dirs: list[str] = [str(CACHE_DIR), DEFAULT_LIBRARY_DIR]
         self._name_roots: tuple[str, ...] | None = None
@@ -226,8 +230,13 @@ class SamsungFrameClient:
         self._local_db_path = path
 
     def set_resize_mode(self, mode: str) -> None:
-        """Set image preprocessing mode: 'crop' (center-crop) or 'fit' (pad)."""
-        self._resize_mode = "fit" if str(mode).lower() == "fit" else "crop"
+        """Set image fit: 'smart' (subject-aware), 'crop' (centre) or 'fit' (black bars)."""
+        mode = str(mode).lower()
+        self._resize_mode = mode if mode in crop_mod.MODES else crop_mod.MODE_SMART
+
+    @property
+    def resize_mode(self) -> str:
+        return self._resize_mode
 
     def set_token_persister(self, persister) -> None:
         """Register a callback used to persist a refreshed token.
@@ -816,8 +825,18 @@ class SamsungFrameClient:
 
 
 
-    async def async_track_art(self, content_id: str, tags: str | None = None, source_file: str | None = None) -> None:
-        """Track a new upload in the local DB with optional tags and source_file."""
+    async def async_track_art(
+        self,
+        content_id: str,
+        tags: str | None = None,
+        source_file: str | None = None,
+        crop_fp: Any = _KEEP,
+    ) -> None:
+        """Track an upload in the local DB (tags, source file, crop fingerprint).
+
+        `crop_fp` is written as given (None too) by the upload paths. When it
+        is not passed (re-tracking a plain select), the stored one is kept.
+        """
         if not self._db_path or not content_id:
             return
         if source_file:
@@ -828,6 +847,7 @@ class SamsungFrameClient:
             )
         
         await self._ensure_db()
+        keep = crop_fp is _KEEP
 
         def _track():
             from datetime import datetime
@@ -840,17 +860,18 @@ class SamsungFrameClient:
                     # Upsert: if exists, just update last_displayed, on_tv, tags, and source_file
                     conn.execute(
                         """
-                        INSERT INTO art_library (content_id, created_at, last_displayed_at, on_tv, tags, source_file, name)
-                        VALUES (?, ?, ?, 1, ?, ?, ?)
+                        INSERT INTO art_library (content_id, created_at, last_displayed_at, on_tv, tags, source_file, name, crop_fp)
+                        VALUES (?, ?, ?, 1, ?, ?, ?, ?)
                         ON CONFLICT(content_id) DO UPDATE SET
                             last_displayed_at = excluded.last_displayed_at,
                             on_tv = 1,
                             deleted_at = NULL,
                             tags = COALESCE(excluded.tags, art_library.tags),
                             source_file = COALESCE(excluded.source_file, art_library.source_file),
-                            name = COALESCE(excluded.name, art_library.name)
+                            name = COALESCE(excluded.name, art_library.name),
+                            crop_fp = CASE WHEN ? THEN art_library.crop_fp ELSE excluded.crop_fp END
                         """,
-                        (content_id, now_ts, now_ts, tags, source_file, name),
+                        (content_id, now_ts, now_ts, tags, source_file, name, None if keep else crop_fp, keep),
                     )
                     conn.commit()
             except Exception as e:
@@ -1895,12 +1916,15 @@ class SamsungFrameClient:
             ART_OPERATION_TIMEOUT_SECONDS,
         )
 
-    async def async_preprocess_image(self, image_bytes: bytes) -> bytes:
-        """Resize to 3840x2160 and return JPEG bytes.
+    async def async_preprocess_image(
+        self, image_bytes: bytes, placement: crop_mod.Placement | None = None
+    ) -> bytes:
+        """Fit the image to 3840x2160 and return JPEG bytes.
 
-        Mode 'crop' scales to fill then center-crops (may trim edges); mode
-        'fit' scales to fit and pads with black (letterbox), preserving the
-        whole image — better for portraits/posters.
+        ``placement`` (from ``crop.place``, decided by the frame from the
+        library's size and focus) wins; without it the fit mode decides from
+        the pixels alone: 'smart' (no focus known), 'crop' (centre crop) or
+        'fit' (black bars). See ``crop.py``.
         """
         try:
             from PIL import Image
@@ -1912,48 +1936,12 @@ class SamsungFrameClient:
 
         def _process() -> bytes:
             with Image.open(io.BytesIO(image_bytes)) as im:  # type: ignore
-                im_converted = im.convert("RGB")
-
-                target_w, target_h = 3840, 2160
-                src_w, src_h = im_converted.width, im_converted.height
-                src_ratio = src_w / src_h
-                tgt_ratio = target_w / target_h
-
-                if mode == "fit":
-                    # Scale to fit entirely, then pad to target (letterbox).
-                    if src_ratio > tgt_ratio:
-                        new_w = target_w
-                        new_h = max(1, round(target_w / src_ratio))
-                    else:
-                        new_h = target_h
-                        new_w = max(1, round(target_h * src_ratio))
-                    resized = im_converted.resize((new_w, new_h), Image.LANCZOS)
-                    canvas = Image.new("RGB", (target_w, target_h), (0, 0, 0))
-                    canvas.paste(resized, ((target_w - new_w) // 2, (target_h - new_h) // 2))
-                    result = canvas
-                else:
-                    # Scale to fill, then center-crop.
-                    if src_ratio > tgt_ratio:
-                        scale = target_h / src_h
-                        new_w = int(src_w * scale)
-                        new_h = target_h
-                    else:
-                        scale = target_w / src_w
-                        new_w = target_w
-                        new_h = int(src_h * scale)
-                    resized = im_converted.resize((new_w, new_h), Image.LANCZOS)
-                    left = (new_w - target_w) // 2
-                    top = (new_h - target_h) // 2
-                    result = resized.crop((left, top, left + target_w, top + target_h))
-
-                out = io.BytesIO()
-                result.save(out, format="JPEG", quality=85, optimize=True, progressive=True)
-                return out.getvalue()
+                chosen = placement or crop_mod.place(im.width, im.height, None, mode)
+                return crop_mod.to_jpeg(crop_mod.render(im, chosen))
 
         import io
 
         return await asyncio.to_thread(_process)
-
     async def async_upload_image(
         self,
         image_bytes: bytes,
@@ -1961,6 +1949,9 @@ class SamsungFrameClient:
         source_file: str | None = None,
         tags: str | None = None,
         select: bool = True,
+        placement: crop_mod.Placement | None = None,
+        crop_fp: str | None = None,
+        accept_legacy: bool = False,
     ) -> str | None:
         """Upload an image, select it, and return the TV content ID.
 
@@ -1989,9 +1980,10 @@ class SamsungFrameClient:
                             SELECT content_id
                             FROM art_library
                             WHERE source_file = ?
+                              AND (crop_fp IS ? OR (? AND crop_fp IS NULL))
                             ORDER BY COALESCE(last_displayed_at, created_at) DESC
                             """,
-                            (source_file,),
+                            (source_file, crop_fp, bool(accept_legacy)),
                         ).fetchall()
                     return [str(row[0]) for row in rows]
                 except Exception as err:  # noqa: BLE001
@@ -2019,6 +2011,7 @@ class SamsungFrameClient:
                     selected_content_id,
                     tags=tags,
                     source_file=source_file,
+                    crop_fp=crop_fp,
                 )
                 _LOGGER.info(
                     "Upload: reused existing content_id=%s for source=%s on host=%s",
@@ -2042,7 +2035,7 @@ class SamsungFrameClient:
                 return existing_content_id
 
         try:
-            processed = await self.async_preprocess_image(image_bytes)
+            processed = await self.async_preprocess_image(image_bytes, placement=placement)
         except Exception as err:  # noqa: BLE001 - local decode, never the TV
             # Pillow's UnidentifiedImageError is an OSError; callers must not
             # mistake a bad file for a TV that stopped answering.
@@ -2150,6 +2143,7 @@ class SamsungFrameClient:
                             res,
                             tags=tags,
                             source_file=source_file,
+                            crop_fp=crop_fp,
                         )
                         return str(res)
                     if res:
@@ -2157,6 +2151,7 @@ class SamsungFrameClient:
                             res,
                             tags=tags,
                             source_file=source_file,
+                            crop_fp=crop_fp,
                         )
                         try:
                             uploaded_content_id = str(res)
@@ -2285,8 +2280,10 @@ class SamsungFrameClient:
         _LOGGER.info("Diagnostics(Art): %s", data)
         return data
 
-    async def async_add_local_art(self, file_path, tags, description, width, height, file_size):
-        """Add -local only- art to the database."""
+    async def async_add_local_art(
+        self, file_path, tags, description, width, height, file_size, focus: dict | None = None
+    ):
+        """Add -local only- art to the database (with the AI focus box, if any)."""
         await self._ensure_db()
 
         def _add():
@@ -2294,10 +2291,19 @@ class SamsungFrameClient:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO local_art 
-                    (file_path, tags, description, processed_at, width, height, file_size)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (file_path, tags, description, processed_at, width, height, file_size, focus)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (file_path, tags, description, __import__("datetime").datetime.now().isoformat(), width, height, file_size)
+                    (
+                        file_path,
+                        tags,
+                        description,
+                        __import__("datetime").datetime.now().isoformat(),
+                        width,
+                        height,
+                        file_size,
+                        crop_mod.dump_focus(focus),
+                    ),
                 )
         await self.hass.async_add_executor_job(_add)
 
@@ -2312,16 +2318,23 @@ class SamsungFrameClient:
                 )]
         return await self.hass.async_add_executor_job(_read)
 
-    async def async_tag_local_art(self, path: str, tags: str, description: str) -> bool:
-        """Tag an existing untagged row without replacing favorites or metadata."""
+    async def async_tag_local_art(
+        self, path: str, tags: str, description: str, focus: dict | None = None
+    ) -> bool:
+        """Tag an existing untagged row without replacing favorites or metadata.
+
+        An AI focus is stored only where the row has none (a manual crop or
+        an earlier focus is never replaced here).
+        """
         await self._ensure_db()
 
         def _update():
             with self._get_db() as conn:
                 cursor = conn.execute(
-                    "UPDATE local_art SET tags=?, description=? "
+                    "UPDATE local_art SET tags=?, description=?, "
+                    "focus=COALESCE(focus, ?) "
                     "WHERE file_path=? AND TRIM(COALESCE(tags, '')) = ''",
-                    (tags, description, path),
+                    (tags, description, crop_mod.dump_focus(focus), path),
                 )
                 return cursor.rowcount > 0
         return await self.hass.async_add_executor_job(_update)

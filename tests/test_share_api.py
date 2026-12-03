@@ -425,3 +425,23 @@ async def test_malformed_key_skipped(primary_setup, hass, hass_client_no_auth, c
 async def test_register_share_views_is_idempotent(http_ready):
     register_share_views(http_ready)
     register_share_views(http_ready)
+
+
+async def test_library_carries_focus_and_a_focus_change_is_a_delta(
+    primary_setup, hass_client_no_auth
+):
+    """2.0.4: ``focus`` rides the share API; changing it is a library change."""
+    import json as _json
+
+    client = await hass_client_no_auth()
+    body = await (await get(client, "library", KEY)).json()
+    assert all("focus" in row for row in body["rows"])
+    focus = {"box": [0.3, 0.0, 0.7, 0.7], "source": "ai"}
+    with closing(sqlite3.connect(primary_setup.db_path)) as conn:
+        conn.execute("UPDATE local_art SET focus = ? WHERE name = 'a.jpg'", (_json.dumps(focus),))
+        conn.commit()
+    delta = await (
+        await get(client, f"library?since={body['revision']}&epoch={body['epoch']}", KEY)
+    ).json()
+    assert [row["name"] for row in delta["rows"]] == ["a.jpg"]
+    assert _json.loads(delta["rows"][0]["focus"]) == focus

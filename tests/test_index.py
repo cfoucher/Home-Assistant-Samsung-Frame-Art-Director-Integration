@@ -137,6 +137,9 @@ async def test_index_shape_and_flags(hass, ws, frame, library, hass_client_no_au
         "playlist": ["a.jpg", "b c.jpg", "d.png"],
         "favorites": ["b c.jpg"],
         "on_tv": ["a.jpg"],
+        # 2.0.4: the frame's fit mode; crops are edited on the primary only.
+        "fit": "smart",
+        "crop_edit": False,
     }
     items = {item["id"]: item for item in result["items"]}
     assert set(items) == {"a.jpg", "b c.jpg", "d.png", "e#1?.jpg"}

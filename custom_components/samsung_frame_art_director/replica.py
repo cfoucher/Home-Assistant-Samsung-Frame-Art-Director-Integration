@@ -34,11 +34,18 @@ def ensure_replica_schema(conn: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS replica ("
         "name TEXT PRIMARY KEY, tags TEXT, description TEXT, "
         "processed_at TEXT, width INT, height INT, file_size INT, "
-        "sha256 TEXT, revision INT)"
+        "sha256 TEXT, focus TEXT, revision INT)"
     )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS replica_meta (key TEXT PRIMARY KEY, value TEXT)"
     )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(replica)")}
+    for column in ROW_FIELDS:
+        if column not in columns:
+            # A field this replica never stored (2.0.4: ``focus``): rows the
+            # primary sent before are missing it, so the next sync is full.
+            conn.execute(f"ALTER TABLE replica ADD COLUMN {column} TEXT")
+            conn.execute("DELETE FROM replica_meta WHERE key = 'revision'")
 
 
 def replica_state(conn: sqlite3.Connection) -> tuple[str | None, int | None]:
@@ -160,3 +167,18 @@ def names_by_processed_at(conn: sqlite3.Connection) -> list[str]:
             "SELECT name FROM replica ORDER BY processed_at, name"
         )
     ]
+
+
+def rows_by_name(conn: sqlite3.Connection, names) -> dict[str, dict]:
+    """Replica rows for ``names`` (unknown names are absent), in batched queries."""
+    wanted = list(dict.fromkeys(names))
+    result: dict[str, dict] = {}
+    for start in range(0, len(wanted), 500):
+        chunk = wanted[start : start + 500]
+        marks = ", ".join("?" for _ in chunk)
+        for item in conn.execute(
+            f"SELECT {_COLUMNS} FROM replica WHERE name IN ({marks})", chunk
+        ):
+            row = _as_dict(item)
+            result[row["name"]] = row
+    return result

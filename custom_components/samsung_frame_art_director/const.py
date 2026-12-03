@@ -94,6 +94,10 @@ CONF_GEMINI_API_KEY = "gemini_api_key"
 CONF_OPENAI_API_KEY = "openai_api_key"
 CONF_ANTHROPIC_API_KEY = "anthropic_api_key"
 CONF_AI_PROVIDER = "ai_provider"
+# 2.0.4: find a subject box for existing non-16:9 images in the background
+# (library primary; needs a provider that supports it, i.e. Gemini).
+CONF_FOCUS_BACKFILL = "focus_backfill"
+DEFAULT_FOCUS_BACKFILL = True
 CONF_AI_MODEL = "ai_model"  # Legacy shared override; read for migration only.
 CONF_GEMINI_MODEL = "gemini_model"
 CONF_OPENAI_MODEL = "openai_model"
@@ -125,9 +129,13 @@ DEFAULT_ENABLE_ART_SETTINGS = True
 
 # Image preprocessing
 CONF_RESIZE_MODE = "resize_mode"
-RESIZE_MODE_CROP = "crop"   # scale-to-fill then center-crop (default; may trim edges)
+RESIZE_MODE_CROP = "crop"   # scale-to-fill then center-crop (may trim edges)
 RESIZE_MODE_FIT = "fit"     # scale-to-fit then pad (letterbox; preserves whole image)
-DEFAULT_RESIZE_MODE = RESIZE_MODE_CROP
+# 2.0.4: crop around the AI subject box (or a manual crop); show the whole
+# image with blurred sides when the subject cannot fit 16:9.
+RESIZE_MODE_SMART = "smart"
+RESIZE_MODES = (RESIZE_MODE_SMART, RESIZE_MODE_CROP, RESIZE_MODE_FIT)
+DEFAULT_RESIZE_MODE = RESIZE_MODE_SMART
 
 # Matte (the digital passe-partout border the Frame draws around art).
 # A matte id is "{style}_{color}" (e.g. "shadowbox_polar"), or "none".

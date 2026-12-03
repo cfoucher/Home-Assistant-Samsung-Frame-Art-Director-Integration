@@ -6,7 +6,7 @@ import os
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -425,7 +425,8 @@ async def test_migrate_v3_frame_gets_kind(hass):
     # The library split itself is covered in test_migration_v4.py.
     assert entry.data[CONF_KIND] == KIND_FRAME
     assert entry.data["host"] == "h"
-    assert entry.options == {"a": 1}
+    # 4.2 (2.0.4): the old default fit (crop) becomes smart.
+    assert entry.options == {"a": 1, "resize_mode": "smart"}
 
 
 def test_keys_roundtrip():
@@ -439,3 +440,78 @@ async def test_runtime_keys_namespace(hass):
     two = LibraryRuntime(ROLE_CLIENT, "r", SimpleNamespace(), SimpleNamespace(), None)
     one.register_frame("a", object())
     assert two.frames == {}
+
+
+# -- smart-crop back-fill (2.0.4) ------------------------------------------------
+
+
+async def _setup_with_fake_focus(hass, entry):
+    import asyncio
+
+    runs = []
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def fake_run(self):
+        runs.append(self)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with (
+        patch("custom_components.samsung_frame_art_director.library_runtime.async_backfill", AsyncMock()),
+        patch("custom_components.samsung_frame_art_director.focus_backfill.FocusBackfill.run", fake_run),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return runs, started, cancelled
+
+
+async def test_primary_runs_the_focus_backfill_and_shows_its_sensor(
+    http, hass, tmp_path, cache_root, aioclient_mock
+):
+    import asyncio
+
+    from homeassistant.helpers import entity_registry as er
+
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    entry, _, _ = _primary(tmp_path)
+    entry.add_to_hass(hass)
+    runs, started, cancelled = await _setup_with_fake_focus(hass, entry)
+    await asyncio.wait_for(started.wait(), 5)
+    assert runs == [entry.runtime_data.focus]
+    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_smart_crop")
+    assert entity_id is not None
+    state = hass.states.get(entity_id)
+    assert set(state.attributes) >= {"focus_pending", "focus_done", "focus_skipped", "last_error"}
+    # Window items first: the job asks the frames for their needed set.
+    assert entry.runtime_data.focus._priority() == []
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await asyncio.wait_for(cancelled.wait(), 5)
+
+
+async def test_focus_backfill_option_off_does_not_run(http, hass, tmp_path, cache_root, aioclient_mock):
+    aioclient_mock.get(LOOPBACK + SHARE, status=304)
+    entry, _, _ = _primary(tmp_path)
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "focus_backfill": False})
+    runs, _started, _cancelled = await _setup_with_fake_focus(hass, entry)
+    assert runs == []
+    assert entry.runtime_data.focus.status.state == "disabled"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_client_never_runs_the_focus_backfill(http, hass, cache_root, aioclient_mock):
+    from homeassistant.helpers import entity_registry as er
+
+    aioclient_mock.get("https://primary.example" + SHARE, status=304)
+    entry = _client_entry()
+    entry.add_to_hass(hass)
+    runs, _started, _cancelled = await _setup_with_fake_focus(hass, entry)
+    assert runs == []
+    assert entry.runtime_data.focus is None
+    assert er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_smart_crop") is None
+    assert await hass.config_entries.async_unload(entry.entry_id)

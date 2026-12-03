@@ -41,6 +41,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util import dt as dt_util
 
+from . import crop as crop_mod
 from . import frame_store, replica, roles
 from .cache import check_name
 from .const import CONF_DUID, DOMAIN
@@ -165,13 +166,32 @@ def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str]]:
     return favourites, uploaded
 
 
+def _crop_fields(row: dict, mode: str) -> dict[str, Any]:
+    """The frame's crop decision for the card (2.0.4), or None for an unknown size."""
+    focus = crop_mod.parse_focus(row.get("focus"))
+    width, height = row.get("width"), row.get("height")
+    decision = None
+    if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+        decision = crop_mod.as_payload(crop_mod.place(width, height, focus, mode))
+    return {
+        "crop": decision,
+        "focus_source": focus.get("source") if focus else None,
+        "focus_box": focus.get("box") if focus else None,
+        "keep_whole": bool(focus and focus.get("keep_whole")),
+    }
+
+
 def build_index_data(
-    replica_path: str, frame_db_path: str, cache_names: Callable[[], set[str]]
+    replica_path: str,
+    frame_db_path: str,
+    cache_names: Callable[[], set[str]],
+    mode: str = crop_mod.MODE_SMART,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
     """Blocking: (items, tag summary, favourites, on-TV names).
 
     Items carry no URLs; they are signed per caller. ``cached`` comes from
-    one listing of the cache directory.
+    one listing of the cache directory. ``crop`` is the decision for this
+    frame's fit ``mode``.
     """
     with sqlite_connection(replica_path) as conn:
         replica.ensure_replica_schema(conn)
@@ -200,6 +220,7 @@ def build_index_data(
                 "description": row["description"] or "",
                 "width": row["width"],
                 "height": row["height"],
+                **_crop_fields(row, mode),
             }
         )
     summary = [
@@ -276,11 +297,15 @@ class CardIndex:
             playlist = frame.playlist()
             rule = frame.rule()
             library = frame.library
+            mode = getattr(frame, "_fit_mode", lambda: crop_mod.MODE_SMART)()
+            if mode not in crop_mod.MODES:
+                mode = crop_mod.MODE_SMART
             items, tags, favourites, on_tv = await self.hass.async_add_executor_job(
                 build_index_data,
                 library.replica_path,
                 frame.db_path,
                 library.cache.names,
+                mode,
             )
             built = _Built(
                 frame=frame,
@@ -292,6 +317,10 @@ class CardIndex:
                     "playlist": list(playlist.names),
                     "favorites": favourites,
                     "on_tv": on_tv,
+                    # 2.0.4: the frame's Image fit, and whether this box can
+                    # edit crops (the library primary; clients are read-only).
+                    "fit": mode,
+                    "crop_edit": getattr(library, "primary", None) is not None,
                 },
                 items=items,
                 tags=tags,

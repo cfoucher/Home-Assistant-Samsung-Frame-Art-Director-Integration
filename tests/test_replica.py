@@ -29,6 +29,7 @@ def _row(name: str, revision: int, **overrides) -> dict:
         "height": 2160,
         "file_size": 1000,
         "sha256": "ab" * 32,
+        "focus": None,
         "revision": revision,
     }
     data.update(overrides)

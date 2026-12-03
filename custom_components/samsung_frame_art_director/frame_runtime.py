@@ -40,6 +40,7 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
+from . import crop as crop_mod
 from . import frame_store, migration, replica
 from . import playlist as pl
 from .const import (
@@ -249,6 +250,16 @@ class FrameRuntime:
 
         self._playlist, self._rule, self._auto_shuffle = await self._db(_load)
 
+        def _replica_schema() -> None:
+            # Once here, not on every crop lookup (the library creates it too).
+            with sqlite_connection(self.library.replica_path) as conn:
+                replica.ensure_replica_schema(conn)
+
+        try:
+            await self.hass.async_add_executor_job(_replica_schema)
+        except (sqlite3.Error, OSError, TypeError) as err:
+            _LOGGER.debug("Frame %s: replica schema check failed: %s", self.entry.title, err)
+
     def auto_shuffle(self) -> bool:
         """Whether a wrapping forward step reshuffles the playlist first."""
         return self._auto_shuffle
@@ -301,8 +312,74 @@ class FrameRuntime:
     def _matte(self) -> str:
         return resolve_matte(self.entry.options)
 
+    def _fit_mode(self) -> str:
+        mode = getattr(self.client, "resize_mode", None)
+        return mode if mode in crop_mod.MODES else crop_mod.MODE_SMART
+
+    async def _crops(self, names) -> dict[str, tuple[crop_mod.Placement, str, bool]]:
+        """(placement, fingerprint, legacy-current) per name whose size the library knows.
+
+        Names with an unknown size are absent: their upload is fitted from
+        the pixels and carries no fingerprint.
+        """
+        wanted = [name for name in names if name]
+        if not wanted:
+            return {}
+        mode = self._fit_mode()
+
+        def _read():
+            # The schema exists since async_load; this runs on every display.
+            with sqlite_connection(self.library.replica_path) as conn:
+                return list(replica.rows_by_name(conn, wanted).values())
+
+        result: dict[str, tuple[crop_mod.Placement, str, bool]] = {}
+        for row in await self.hass.async_add_executor_job(_read):
+            if not row or not isinstance(row.get("width"), int) or not isinstance(row.get("height"), int):
+                continue
+            placement = crop_mod.place(
+                row["width"], row["height"], crop_mod.parse_focus(row.get("focus")), mode
+            )
+            legacy = crop_mod.legacy_current(placement, mode, row["width"], row["height"])
+            result[row["name"]] = (placement, crop_mod.fingerprint(placement, mode), legacy)
+        return result
+
+    async def _uploads(self) -> tuple[dict[str, str], list[tuple[str, str]]]:
+        """(current uploads by name, stale (name, content ID) pairs).
+
+        An upload is current when it was made with today's crop decision for
+        its name. One from before 2.0.4 (no fingerprint) is current only when
+        the decision could not have changed (see ``crop.legacy_current``).
+        """
+        rows = await self._db(frame_store.uploads)
+        crops = await self._crops({name for name, _cid, _fp in rows})
+        fresh: dict[str, str] = {}
+        stale: list[tuple[str, str]] = []
+        stamps: list[tuple[str, str]] = []
+        for name, content_id, crop_fp in rows:
+            _placement, wanted, legacy = crops.get(name, (None, None, True))
+            if crop_fp == wanted or (crop_fp is None and legacy):
+                fresh[name] = content_id
+                if crop_fp is None and wanted is not None:
+                    # Judged against today's fit mode: record that decision so
+                    # a later mode switch makes this copy stale.
+                    stamps.append((wanted, content_id))
+            else:
+                stale.append((name, content_id))
+        if stamps:
+            await self._db(frame_store.stamp_crop_fp, stamps)
+        return fresh, stale
+
     async def _uploaded(self) -> dict[str, str]:
-        return await self._db(frame_store.uploaded_by_name)
+        fresh, _stale = await self._uploads()
+        return fresh
+
+    async def _upload_kwargs(self, name: str) -> dict[str, Any]:
+        """The crop for an upload of ``name`` (nothing when its size is unknown)."""
+        placement, crop_fp, legacy = (await self._crops([name])).get(name, (None, None, True))
+        if placement is None:
+            return {}
+        # A pre-2.0.4 copy with the same pixels may be reused (see _uploads).
+        return {"placement": placement, "crop_fp": crop_fp, "accept_legacy": legacy}
 
     async def _cached_path(self, name: str, fetch: bool = True):
         """The cache path for ``name``, fetching it first when allowed; else None."""
@@ -366,7 +443,9 @@ class FrameRuntime:
             return False
         try:
             return bool(
-                await self.client.async_upload_image(data, matte=matte, source_file=str(path))
+                await self.client.async_upload_image(
+                    data, matte=matte, source_file=str(path), **await self._upload_kwargs(name)
+                )
             )
         except Exception as err:  # noqa: BLE001
             # A bad image arrives as ArtworkDecodeError (a ValueError): skipped.
@@ -565,11 +644,11 @@ class FrameRuntime:
                 self._notify()
 
     async def _plan(self):
-        uploaded = await self._uploaded()
+        uploaded, stale = await self._uploads()
         favourites = await self._db(frame_store.favorites)
         snapshot = self.playlist()
         current_id = uploaded.get(pl.current(snapshot) or "")
-        return plan_tv(snapshot, self._windows, uploaded, current_id, favourites)
+        return plan_tv(snapshot, self._windows, uploaded, current_id, favourites, stale)
 
     async def _fill(self) -> None:
         plan = await self._plan()
@@ -586,7 +665,11 @@ class FrameRuntime:
                 continue
             try:
                 await self.client.async_upload_image(
-                    data, matte=matte, source_file=str(path), select=False
+                    data,
+                    matte=matte,
+                    source_file=str(path),
+                    select=False,
+                    **await self._upload_kwargs(name),
                 )
             except Exception as err:  # noqa: BLE001
                 if _tv_gone(err):

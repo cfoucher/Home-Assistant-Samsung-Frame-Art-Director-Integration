@@ -44,12 +44,15 @@ from .const import (
     CONF_MATTE_STYLE,
     CONF_OPENAI_API_KEY,
     CONF_OPENAI_MODEL,
+    CONF_RESIZE_MODE,
     DEFAULT_LIBRARY_DIR,
     DEFAULT_MATTE_COLOR,
     DEFAULT_MATTE_STYLE,
     DOMAIN,
     KIND_FRAME,
     MATTE_STYLE_NONE,
+    RESIZE_MODE_CROP,
+    RESIZE_MODE_SMART,
 )
 from .database import sqlite_connection
 from .playlist import Playlist
@@ -113,14 +116,30 @@ REMOVED_OPTION_KEYS = (
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Migrate an entry to version 4. Idempotent; refuses newer versions."""
+    """Migrate an entry to version 4.2. Idempotent; refuses newer versions."""
     if entry.version > 4:
         return False
     if entry.version < 3:
         _migrate_to_v3(hass, entry)
     if entry.version == 3:
         _migrate_to_v4(hass, entry)
+    if entry.version == 4 and entry.minor_version < 2:
+        _migrate_to_v4_2(hass, entry)
     return True
+
+
+def _migrate_to_v4_2(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """2.0.4: frames on Image fit 'crop' (the old default) move to 'smart'.
+
+    Only this once: a user who picks Crop again afterwards keeps it.
+    """
+    options = dict(entry.options or {})
+    if entry.data.get(CONF_KIND) == KIND_FRAME and options.get(
+        CONF_RESIZE_MODE, RESIZE_MODE_CROP
+    ) == RESIZE_MODE_CROP:
+        options[CONF_RESIZE_MODE] = RESIZE_MODE_SMART
+    hass.config_entries.async_update_entry(entry, options=options, minor_version=2)
+    _LOGGER.info("Migrated config entry %s to version 4.2", entry.entry_id)
 
 
 def _migrate_to_v3(hass: HomeAssistant, entry: ConfigEntry) -> None:

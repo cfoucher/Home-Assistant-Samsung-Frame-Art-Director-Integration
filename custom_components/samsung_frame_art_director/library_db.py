@@ -30,6 +30,8 @@ ROW_FIELDS = (
     "height",
     "file_size",
     "sha256",
+    # 2.0.4 smart crop: the AI subject box and/or a manual crop (crop.py).
+    "focus",
     "revision",
 )
 
@@ -37,7 +39,7 @@ ROW_FIELDS = (
 # deliberately absent so the trigger's own write cannot re-fire it, and
 # ``is_favorite`` is no longer part of the shared library.
 _TRACKED_COLUMNS = (
-    "tags, description, processed_at, width, height, file_size, sha256, file_path"
+    "tags, description, processed_at, width, height, file_size, sha256, file_path, focus"
 )
 
 _NEXT = (
@@ -133,6 +135,7 @@ def ensure_revision_schema(conn: sqlite3.Connection) -> None:
         ("sha256", "TEXT"),
         ("revision", "INTEGER"),
         ("name", "TEXT"),
+        ("focus", "TEXT"),
     ):
         if column not in cols:
             _LOGGER.info("DB Sync: adding '%s' column to local_art", column)
@@ -156,6 +159,13 @@ def ensure_revision_schema(conn: sqlite3.Connection) -> None:
     )
 
     _backfill(conn)
+
+    # A trigger from before 2.0.4 does not watch `focus`: replace it.
+    trigger = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'local_art_rev_upd'"
+    ).fetchone()
+    if trigger and "focus" not in (trigger[0] or ""):
+        conn.execute("DROP TRIGGER local_art_rev_upd")
 
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS local_art_name ON local_art(name)"
@@ -370,3 +380,34 @@ def changes_since(
     return ChangeSet(
         epoch=current, revision=revision, rows=rows, deleted=deleted, full=full
     )
+
+
+# -- focus (2.0.4 smart crop) ---------------------------------------------------
+
+
+def get_focus(conn: sqlite3.Connection, name: str) -> dict | None:
+    """The validated focus of ``name``, or None (absent, unknown or invalid)."""
+    from .crop import parse_focus
+
+    row = conn.execute("SELECT focus FROM local_art WHERE name = ?", (name,)).fetchone()
+    return parse_focus(row[0]) if row else None
+
+
+def set_focus(conn: sqlite3.Connection, name: str, focus: dict | None) -> bool:
+    """Store ``focus`` (or clear it). True when the row exists; the caller commits."""
+    from .crop import dump_focus
+
+    cursor = conn.execute(
+        "UPDATE local_art SET focus = ? WHERE name = ?", (dump_focus(focus), name)
+    )
+    return cursor.rowcount > 0
+
+
+def set_ai_focus(conn: sqlite3.Connection, name: str, focus: dict) -> bool:
+    """Store an AI focus unless a manual choice exists (manual always wins)."""
+    current = get_focus(conn, name)
+    if current is not None and current.get("source") == "manual":
+        return False
+    if current == focus:
+        return False
+    return set_focus(conn, name, focus)

@@ -150,3 +150,17 @@ def test_needed_set_uses_best_rank_across_frames():
 def test_needed_set_empty():
     assert needed_set([]) == []
     assert needed_set([(Playlist([], -1), WindowConfig())]) == []
+
+
+def test_plan_tv_trims_stale_crop_copies():
+    """2.0.4: uploads made with an older crop are deleted, with three exceptions."""
+    p = Playlist(["a", "b", "c"], 0)
+    cfg = WindowConfig(tv=2, ha=0, back=0)
+    uploaded = {"b": "B_NEW", "c": "C_NEW"}
+    stale = [("a", "A_OLD"), ("b", "B_OLD"), ("fav", "FAV_OLD"), ("c", "C_FAVID"), ("x", "SHOWING")]
+    plan = plan_tv(p, cfg, uploaded, "SHOWING", {"fav", "C_FAVID"}, stale)
+    # a: the current item's old copy stays until the cursor moves; fav: a
+    # favourite's last copy stays; C_FAVID: a content-ID favourite; SHOWING:
+    # the image on screen.
+    assert plan.delete == ["B_OLD"]
+    assert plan.upload == ["a"]

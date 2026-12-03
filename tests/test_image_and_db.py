@@ -1219,3 +1219,110 @@ async def test_library_hides_a_tracked_symlink_that_escapes_allowed_roots(
     )
 
     assert (await frame_client.async_get_library_data())["items"] == []
+
+
+# -- 2.0.4 smart crop ---------------------------------------------------------
+
+
+async def test_smart_mode_is_the_default_and_shows_a_narrow_image_whole(hass):
+    from custom_components.samsung_frame_art_director.const import DEFAULT_RESIZE_MODE
+
+    assert DEFAULT_RESIZE_MODE == "smart"
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_resize_mode("smart")
+    assert client.resize_mode == "smart"
+    # A white 3000x2160 image without focus trims 22%: blurred sides, not black bars.
+    buffer = io.BytesIO()
+    Image.new("RGB", (3000, 2160), (240, 240, 240)).save(buffer, "JPEG")
+    out = await client.async_preprocess_image(buffer.getvalue())
+    with Image.open(io.BytesIO(out)) as image:
+        assert image.size == (3840, 2160)
+        side = image.getpixel((30, 1080))
+        assert 60 < side[0] < 200
+
+
+async def test_preprocess_honours_a_given_placement(hass):
+    from custom_components.samsung_frame_art_director.crop import Placement
+
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_resize_mode("smart")
+    image = Image.new("RGB", (3000, 2160))
+    image.paste((255, 0, 0), (0, 0, 3000, 1080))
+    image.paste((0, 0, 255), (0, 1080, 3000, 2160))
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG")
+    # Bottom window (y 0.219..1): the red/blue edge (source y 0.5) lands at
+    # output row ~777; a centre or top window would put row 1000 in red.
+    window = (0.0, 1 - (3000 * 9 / 16) / 2160, 1.0, 1.0)
+    out = await client.async_preprocess_image(buffer.getvalue(), placement=Placement("crop", window))
+    with Image.open(io.BytesIO(out)) as result:
+        assert result.getpixel((1920, 1000))[2] > 200
+        assert result.getpixel((1920, 400))[0] > 200
+
+
+def test_unknown_resize_mode_falls_back_to_smart(hass):
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    for mode, expected in (("fit", "fit"), ("crop", "crop"), ("SMART", "smart"), ("bogus", "smart")):
+        client.set_resize_mode(mode)
+        assert client.resize_mode == expected
+
+
+async def test_upload_reuses_only_a_copy_with_the_same_crop(hass, tmp_path):
+    """2.0.4: a source uploaded with another crop is not reused."""
+    from custom_components.samsung_frame_art_director.api import ArtworkDecodeError
+
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(tmp_path / "art_library_x.db"))
+    await client.async_initialize_database()
+    source = "/media/frameart_cache/a.jpg"
+    await client.async_track_art("MY_OLD", source_file=source, crop_fp="old")
+    await client.async_track_art("MY_NEW", source_file=source, crop_fp="new")
+    seen = []
+
+    async def select(ids, **_kwargs):
+        seen.append(list(ids))
+        return ids[0]
+
+    client._async_select_image_id = select
+    assert await client.async_upload_image(b"x", source_file=source, crop_fp="new") == "MY_NEW"
+    assert seen == [["MY_NEW"]]
+
+    seen.clear()
+
+    async def no_decode(*_args, **_kwargs):
+        raise ArtworkDecodeError("stop before the TV")
+
+    client.async_preprocess_image = no_decode
+    with pytest.raises(ArtworkDecodeError):
+        await client.async_upload_image(b"x", source_file=source, crop_fp="other")
+    assert seen == []
+
+
+async def test_reuse_accepts_a_legacy_row_when_told_and_track_keeps_the_fingerprint(hass, tmp_path):
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(tmp_path / "art_library_y.db"))
+    await client.async_initialize_database()
+    source = "/media/frameart_cache/b.jpg"
+    await client.async_track_art("MY_LEGACY", source_file=source)  # pre-2.0.4: no fingerprint
+    seen = []
+
+    async def select(ids, **_kwargs):
+        seen.append(list(ids))
+        return ids[0]
+
+    client._async_select_image_id = select
+    assert await client.async_upload_image(b"x", source_file=source, crop_fp="fp1", accept_legacy=True) == "MY_LEGACY"
+    assert seen == [["MY_LEGACY"]]
+
+    def fp(content_id):
+        with client._get_db() as conn:
+            return conn.execute("SELECT crop_fp FROM art_library WHERE content_id = ?", (content_id,)).fetchone()[0]
+
+    # Reused with a fingerprint: it is written, not merged with COALESCE.
+    assert fp("MY_LEGACY") == "fp1"
+    # A plain select re-tracks without a fingerprint: it is kept.
+    await client.async_track_art("MY_LEGACY")
+    assert fp("MY_LEGACY") == "fp1"
+    # An explicit None is written as is.
+    await client.async_track_art("MY_LEGACY", crop_fp=None)
+    assert fp("MY_LEGACY") is None

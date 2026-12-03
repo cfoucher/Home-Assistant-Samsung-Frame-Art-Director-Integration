@@ -70,6 +70,35 @@ popup); 2.0.2 locked it only for the photo popup. After installing, the card
 resource must read `?v=2.0.3`; open Current rotation and scroll with the
 wheel and by touch: the list scrolls, the dashboard behind it does not.
 
+## 2.0.4: smart crop
+
+- **Image fit Smart** (new default): each image is cropped to 16:9 around the
+  subject Gemini found, or shown whole with blurred sides when the subject
+  cannot fit. Frames on Crop (or the old unset default) move to Smart once
+  (config entry 4.2); Crop and Fit stay available.
+- `local_art.focus` (subject box, manual crop or Show whole) travels with the
+  library to every box. A client replica re-syncs fully once after upgrading.
+- Gemini tagging returns the box with the tags. A background **Smart crop
+  back-fill** on the primary (library option, on by default) finds it for
+  existing non-16:9 images: one request every 2 s, with back-off. Progress is
+  on `sensor.<library>_smart_crop_back_fill`.
+- The card's photo popup shows the crop window. On the primary, drag it and
+  select Save crop, or choose Show whole or Reset to AI; the same is available
+  as the `set_crop` service.
+- Uploads carry a crop fingerprint. A changed crop is uploaded again the next
+  time the image is shown or filled, and the old copy is trimmed. Uploads of
+  non-16:9 images made before 2.0.4 are uploaded again once.
+
+After installing, verify:
+
+- the card resource reads `?v=2.0.4`, and the frames' Image fit shows Smart;
+- `candy-heart-cane.jpg`, once its box exists (back-fill or Save crop), shows
+  the whole heart on the TV the next time it is shown;
+- the Smart Crop Back-fill sensor's `focus_done` goes up and its state ends
+  `done`, with no repeating `last_error`;
+- a crop saved in the card changes the TV image after the next show, and a
+  client shows the same crop window after its next sync.
+
 ## Steps
 
 1. Bump `version` in

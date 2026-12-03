@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import random
 import sqlite3
 import sys
@@ -1006,3 +1007,215 @@ async def test_wrap_reshuffle_keeps_new_order_when_the_skip_walk_lands_later(has
     assert _saved(frame) == Playlist(expected.names, 1)
     assert _shown(frame) == [second]
     tv.async_select_content.assert_awaited_once_with(f"MY_{second[0].upper()}", "none")
+
+
+# -- smart crop: the upload fingerprint (2.0.4) -----------------------------------
+
+from custom_components.samsung_frame_art_director import crop as crop_mod  # noqa: E402
+
+NARROW_FOCUS = {"box": [0.3, 0.0, 0.7, 0.7], "source": "ai"}
+
+
+def _replica_shape(replica_path, name, width, height, focus=None):
+    with closing(sqlite3.connect(replica_path)) as conn, conn:
+        conn.execute(
+            "UPDATE replica SET width = ?, height = ?, focus = ? WHERE name = ?",
+            (width, height, json.dumps(focus) if focus else None, name),
+        )
+
+
+def _upload_row(frame, name, content_id, crop_fp):
+    with closing(sqlite3.connect(frame.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO art_library (content_id, created_at, on_tv, source_file, name, crop_fp) "
+            "VALUES (?, '2026-01-01', 1, ?, ?, ?)",
+            (content_id, f"/media/frameart_cache/{name}", name, crop_fp),
+        )
+
+
+def _expected(width, height, focus, mode="smart"):
+    placement = crop_mod.place(width, height, focus, mode)
+    return placement, crop_mod.fingerprint(placement, mode)
+
+
+async def test_matching_crop_fingerprint_selects_without_upload(hass, frame, tv, library, replica_path):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", 3000, 2160, NARROW_FOCUS)
+    _placement, fp = _expected(3000, 2160, NARROW_FOCUS)
+    _upload_row(frame, "b.jpg", "MY_B", fp)
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+    tv.async_select_content.assert_awaited_once_with("MY_B", "none")
+    tv.async_upload_image.assert_not_awaited()
+
+
+async def test_changed_focus_reuploads_with_the_new_crop(hass, frame, tv, library, replica_path):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", 3000, 2160, NARROW_FOCUS)
+    _upload_row(frame, "b.jpg", "MY_OLD", "an-old-fingerprint")
+    _cache(library, "b.jpg", b"B-BYTES")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+    tv.async_select_content.assert_not_awaited()
+    placement, fp = _expected(3000, 2160, NARROW_FOCUS)
+    call = tv.async_upload_image.await_args
+    assert call.args[0] == b"B-BYTES"
+    assert call.kwargs["placement"] == placement
+    assert call.kwargs["crop_fp"] == fp
+    assert frame.playlist().cursor == 1
+
+
+@pytest.mark.parametrize(
+    ("size", "fresh"),
+    [((3840, 2160), True), ((None, None), True), ((3000, 2160), False)],
+)
+async def test_pre_2_0_4_uploads_count_as_current_only_when_the_crop_cannot_differ(
+    hass, frame, tv, library, replica_path, size, fresh
+):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", *size)
+    _upload_row(frame, "b.jpg", "MY_LEGACY", None)
+    _cache(library, "b.jpg", b"B")
+    frame.fill_and_trim = AsyncMock()
+
+    await frame.tick()
+    if fresh:
+        tv.async_select_content.assert_awaited_once_with("MY_LEGACY", "none")
+        tv.async_upload_image.assert_not_awaited()
+    else:
+        tv.async_select_content.assert_not_awaited()
+        tv.async_upload_image.assert_awaited_once()
+
+
+async def test_trim_deletes_stale_crop_copies_but_not_the_one_on_screen(
+    hass, frame, tv, library, replica_path
+):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _replica_shape(replica_path, name, 3000, 2160, NARROW_FOCUS)
+    _placement, fp = _expected(3000, 2160, NARROW_FOCUS)
+    _upload_row(frame, "a.jpg", "MY_A_STALE_SHOWING", "old")
+    _upload_row(frame, "b.jpg", "MY_B_STALE", "old")
+    _upload_row(frame, "b.jpg", "MY_B_FRESH", fp)
+    _upload_row(frame, "c.jpg", "MY_C", fp)
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _cache(library, name, b"x")
+    # The cursor item's newest copy is what the TV shows, stale or not.
+    plan = await frame._plan()
+    assert plan.upload == ["a.jpg"]  # the stale a.jpg needs a fresh copy
+    assert plan.delete == ["MY_B_STALE"]  # the stale copy showing now stays
+
+
+# -- review fixes: pre-2.0.4 uploads whose pixels would not change ------------------
+
+
+@pytest.mark.parametrize(
+    ("size", "mode", "fresh"),
+    [
+        ((3500, 2160), "smart", True),  # 8.8% trim, no focus: the old centre crop
+        ((3500, 2160), "crop", True),
+        ((3000, 2160), "fit", True),  # the old letterbox
+        ((3000, 2160), "smart", False),  # now blurred sides: different pixels
+    ],
+)
+async def test_legacy_upload_is_current_when_the_pixels_would_match(
+    hass, frame, tv, library, replica_path, size, mode, fresh
+):
+    tv.resize_mode = mode
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", *size)
+    _upload_row(frame, "b.jpg", "MY_LEGACY", None)
+    current, stale = await frame._uploads()
+    assert ("b.jpg" in current) is fresh
+    assert (("b.jpg", "MY_LEGACY") in stale) is not fresh
+
+
+async def test_live_mix_does_not_reupload_the_8_9_percent_images(hass, frame, tv, replica_path):
+    """487 images at 3500x2160 (no focus yet) keep their pre-2.0.4 uploads."""
+    tv.resize_mode = "smart"
+    names = [f"t{i:03d}.jpg" for i in range(487)]
+    with closing(sqlite3.connect(replica_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO replica (name, tags, processed_at, width, height, revision) VALUES (?, '', '2026', 3500, 2160, 1)",
+            [(name,) for name in names],
+        )
+        conn.execute("INSERT INTO replica (name, tags, processed_at, width, height, revision) VALUES ('blur.jpg', '', '2026', 3000, 2160, 1)")
+    with closing(sqlite3.connect(frame.db_path)) as conn, conn:
+        frame_store.ensure_frame_schema(conn)
+        conn.executemany(
+            "INSERT INTO art_library (content_id, created_at, on_tv, name) VALUES (?, '2026', 1, ?)",
+            [(f"MY_{i}", name) for i, name in enumerate([*names, "blur.jpg"])],
+        )
+    current, stale = await frame._uploads()
+    assert len(current) == 487 and "blur.jpg" not in current
+    assert stale == [("blur.jpg", "MY_487")]
+
+
+async def test_legacy_current_upload_passes_accept_legacy(hass, frame, tv, library, replica_path):
+    tv.resize_mode = "smart"
+    _replica_shape(replica_path, "b.jpg", 3500, 2160)
+    kwargs = await frame._upload_kwargs("b.jpg")
+    assert kwargs["accept_legacy"] is True
+    _replica_shape(replica_path, "b.jpg", 3000, 2160)
+    assert (await frame._upload_kwargs("b.jpg"))["accept_legacy"] is False
+
+
+async def test_uploads_read_the_replica_in_one_query_without_schema_work(hass, frame, tv, replica_path):
+    """_uploaded() runs on every display and plan: no schema step, no per-row reads."""
+    from custom_components.samsung_frame_art_director import replica as replica_mod
+
+    tv.resize_mode = "smart"
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _replica_shape(replica_path, name, 3000, 2160, NARROW_FOCUS)
+        _upload_row(frame, name, f"MY_{name}", "old")
+    with (
+        patch.object(replica_mod, "ensure_replica_schema", side_effect=AssertionError("schema step per call")),
+        patch.object(replica_mod, "row", side_effect=AssertionError("one query per row")),
+    ):
+        _current, stale = await frame._uploads()
+    assert sorted(name for name, _ in stale) == ["a.jpg", "b.jpg", "c.jpg"]
+
+
+def test_replica_rows_by_name_batches(tmp_path):
+    from custom_components.samsung_frame_art_director import replica as replica_mod
+
+    with closing(sqlite3.connect(tmp_path / "r.db")) as conn:
+        replica_mod.ensure_replica_schema(conn)
+        conn.executemany(
+            "INSERT INTO replica (name, revision) VALUES (?, 1)", [(f"n{i}",) for i in range(1200)]
+        )
+        rows = replica_mod.rows_by_name(conn, [f"n{i}" for i in range(0, 1200, 2)] + ["missing"])
+    assert sorted(rows) == sorted(f"n{i}" for i in range(0, 1200, 2))
+    assert rows["n10"]["name"] == "n10"
+
+
+async def test_legacy_rows_are_stamped_so_a_later_mode_switch_marks_them_stale(
+    hass, frame, tv, replica_path
+):
+    """A migrated Smart user's pre-2.0.4 centre crop is current, then stale in Fit."""
+    tv.resize_mode = "smart"
+    _replica_shape(replica_path, "b.jpg", 3500, 2160)  # 8.8% trim: the old centre crop
+    _upload_row(frame, "b.jpg", "MY_LEGACY", None)
+
+    current, stale = await frame._uploads()
+    assert current == {"b.jpg": "MY_LEGACY"} and stale == []
+    _placement, smart_fp = _expected(3500, 2160, None, "smart")
+
+    def stored():
+        with closing(sqlite3.connect(frame.db_path)) as conn:
+            return conn.execute("SELECT crop_fp FROM art_library WHERE content_id = 'MY_LEGACY'").fetchone()[0]
+
+    assert stored() == smart_fp, "stamped with today's fingerprint"
+    await frame._uploads()  # idempotent
+    assert stored() == smart_fp
+
+    tv.resize_mode = "fit"
+    current, stale = await frame._uploads()
+    assert current == {} and stale == [("b.jpg", "MY_LEGACY")]
+    assert stored() == smart_fp, "a stale row is not restamped"
