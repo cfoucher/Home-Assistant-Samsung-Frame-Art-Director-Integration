@@ -270,6 +270,7 @@ async def test_window_items_come_first(hass, library):
 
 
 async def test_a_read_error_backs_off_and_never_stores_a_marker(hass, library):
+    """Every candidate unreadable: one paced try each, then back-off; no marker."""
     from custom_components.samsung_frame_art_director import focus_backfill
 
     async def unreadable(self, file_path, analyzer):
@@ -278,11 +279,12 @@ async def test_a_read_error_backs_off_and_never_stores_a_marker(hass, library):
     analyzer = _Analyzer()
     statuses: list[FocusStatus] = []
     with patch.object(focus_backfill.FocusBackfill, "_read", unreadable):
-        _job, sleeps = await _run(hass, library, analyzer, limit=4, statuses=statuses)
-    assert _focus(library, "old-narrow.jpg") is None
+        _job, sleeps = await _run(hass, library, analyzer, limit=5, statuses=statuses)
+    assert _focus(library, "old-narrow.jpg") is None and _focus(library, "new-narrow.jpg") is None
     assert analyzer.calls == 0
-    # Backs off (30, 60, 120, 240), never the 2 s request pace.
-    assert sleeps.delays == [30.0, 60.0, 120.0, 240.0]
+    # Two candidates: each fails once at the request pace, then all have
+    # failed, so the job backs off (30, 60, 120).
+    assert sleeps.delays == [2.0, 2.0, 30.0, 60.0, 120.0]
     assert statuses[-1].state == "backoff" and "No such file" in statuses[-1].last_error
 
 
@@ -291,15 +293,39 @@ async def test_an_unmounted_library_marks_nothing_and_does_not_spin(hass, librar
 
     shutil.rmtree(tmp_path / "lib")  # the media mount is gone: every read fails
     analyzer = _Analyzer()
-    _job, sleeps = await _run(hass, library, analyzer, limit=8)
+    _job, sleeps = await _run(hass, library, analyzer, limit=10)
     with closing(sqlite3.connect(library)) as conn:
         markers = conn.execute("SELECT COUNT(*) FROM local_art WHERE focus LIKE '%\"none\"%'").fetchone()[0]
     assert markers == 0
     assert analyzer.calls == 0
-    assert min(sleeps.delays) >= 30.0 and sleeps.delays[-1] == 3600.0  # capped back-off
+    # Never a tight loop: the request pace while untried rows remain, then back-off to the cap.
+    assert min(sleeps.delays) >= 2.0
+    assert sleeps.delays[-1] == 3600.0 and sleeps.delays.count(2.0) == 2  # one per candidate
 
 
-async def test_a_read_error_then_success_resets_the_back_off(hass, library):
+async def test_a_missing_file_does_not_hold_up_healthy_rows(hass, library, tmp_path):
+    """Head of line: the oldest row's file is missing; the others go ahead promptly."""
+    (tmp_path / "lib" / "old-narrow.jpg").unlink()
+    extra = tmp_path / "lib" / "extra-narrow.jpg"
+    extra.write_bytes(_jpeg(300, 216))
+    with closing(sqlite3.connect(library)) as conn, conn:
+        conn.execute(
+            "INSERT INTO local_art (file_path, width, height, processed_at) VALUES (?, 300, 216, '2026-01-06')",
+            (str(extra),),
+        )
+    analyzer = _Analyzer()
+    _job, sleeps = await _run(hass, library, analyzer, limit=4)
+    assert _focus(library, "new-narrow.jpg") == FOCUS
+    assert _focus(library, "extra-narrow.jpg") == FOCUS
+    assert _focus(library, "old-narrow.jpg") is None  # never marked
+    assert analyzer.calls == 2
+    # The read error, then both healthy rows at the request pace: no 30 s+ wait
+    # until only the unreadable row is left.
+    assert sleeps.delays[:3] == [2.0, 2.0, 2.0]
+    assert sleeps.delays[3] == 30.0
+
+
+async def test_a_read_error_then_success_clears_it(hass, library):
     from custom_components.samsung_frame_art_director import focus_backfill
 
     real = focus_backfill.FocusBackfill._read
@@ -312,6 +338,8 @@ async def test_a_read_error_then_success_resets_the_back_off(hass, library):
         return await real(self, file_path, analyzer)
 
     with patch.object(focus_backfill.FocusBackfill, "_read", flaky):
-        _job, sleeps = await _run(hass, library, _Analyzer(), limit=3)
-    assert sleeps.delays[:3] == [30.0, 2.0, 2.0]
-    assert _focus(library, "old-narrow.jpg") == FOCUS
+        job, sleeps = await _run(hass, library, _Analyzer(), limit=3)
+    # old-narrow failed once, new-narrow went first, then old-narrow was retried.
+    assert sleeps.delays == [2.0, 2.0, 2.0]
+    assert _focus(library, "old-narrow.jpg") == FOCUS and _focus(library, "new-narrow.jpg") == FOCUS
+    assert job._read_errors == {}

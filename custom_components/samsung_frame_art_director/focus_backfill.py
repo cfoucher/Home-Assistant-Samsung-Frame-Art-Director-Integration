@@ -10,7 +10,9 @@ their box before they are uploaded again; the rest go oldest first.
 * A provider answer without a usable box (none, malformed or invalid JSON)
   is tried three times (counted in memory); then a "no box" marker is stored
   (``crop.no_box_marker``). A file that cannot be read (a dropped media mount,
-  a file mid-sync) is never marked: it backs off and is retried. Placement treats the marker like no focus, and
+  a file mid-sync) is never marked: it moves to the back of the queue so the
+  other images go ahead; the job backs off only when every remaining
+  candidate has failed to read, and a later good read clears it. Placement treats the marker like no focus, and
   the back-fill never sends that image again, unless the model setting
   changes (the marker records its model).
 * Any other failure (a locked database, ...) is logged, backs off and the
@@ -67,7 +69,10 @@ def needs_focus(width: Any, height: Any) -> bool:
 
 
 def _scan(
-    db_path: str, model: str | None, priority: list[str]
+    db_path: str,
+    model: str | None,
+    priority: list[str],
+    failing: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, str] | None, int, int, int]:
     """Blocking: (next (name, file_path) or None, pending, done, skipped).
 
@@ -94,7 +99,8 @@ def _scan(
         pending += 1
         queue.append((name, file_path))
     rank = {name: index for index, name in enumerate(priority)}
-    queue.sort(key=lambda item: rank.get(item[0], len(rank)))
+    # Unreadable names go last: a missing file must not hold up the queue.
+    queue.sort(key=lambda item: (item[0] in failing, rank.get(item[0], len(rank))))
     return (queue[0] if queue else None), pending, done, skipped
 
 
@@ -166,7 +172,7 @@ class FocusBackfill:
         model = getattr(analyzer, "model_name", None)
         priority = list(self._priority()) if self._priority is not None else []
         row, pending, done, skipped = await self.hass.async_add_executor_job(
-            _scan, self.db_path, model, priority
+            _scan, self.db_path, model, priority, frozenset(self._read_errors)
         )
         counts = {"pending": pending, "done": done, "skipped": skipped}
         if analyzer is None or not getattr(analyzer, "supports_focus", False):
@@ -183,11 +189,19 @@ class FocusBackfill:
         except Exception as err:  # noqa: BLE001 - a local problem, never a marker
             # A dropped media mount or a file mid-sync is not the AI's answer:
             # never store a marker for it; back off so the next pass waits.
+            # Failing names sort last, so this one was chosen only when every
+            # remaining candidate has already failed to read: then back off
+            # (an unmounted library). Otherwise move on at the request pace.
+            all_failing = name in self._read_errors
             self._read_errors[name] = self._read_errors.get(name, 0) + 1
             _LOGGER.debug(
                 "Smart crop: cannot read %s (%d times): %s", name, self._read_errors[name], err
             )
-            await self._back_off(f"cannot read {name}: {err}")
+            if all_failing:
+                await self._back_off(f"cannot read {name}: {err}")
+            else:
+                self._publish(last_error=f"cannot read {name}: {err}")
+                await self._sleep(REQUEST_INTERVAL)
             return False
         self._read_errors.pop(name, None)
         result = await analyzer.analyze_focus(data, api_key=api_key)
