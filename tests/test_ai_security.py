@@ -12,6 +12,7 @@ from PIL import Image
 
 from custom_components.samsung_frame_art_director.ai import (
     AI_REQUEST_ERROR,
+    GEMINI_TAGGING_SCHEMA,
     TAGGING_SCHEMA,
     _normalized_analysis,
     create_analyzer,
@@ -479,7 +480,8 @@ async def test_defaults_request_native_schema(provider, response, model):
     result = await analyzer.analyze_image(_png_bytes(), "Describe this image", api_key="key")
     assert result["tags"] == ["calm", "blue", "abstract"]
     if provider == "gemini":
-        assert session.json["generationConfig"]["responseJsonSchema"] == TAGGING_SCHEMA
+        # 2.0.4: the tagging schema plus an optional focus box.
+        assert session.json["generationConfig"]["responseJsonSchema"] == GEMINI_TAGGING_SCHEMA
         assert "thinkingConfig" not in session.json["generationConfig"]
     elif provider == "openai":
         assert session.json["response_format"]["json_schema"]["schema"] == TAGGING_SCHEMA

@@ -269,6 +269,7 @@ class ContentCurator:
 
                 tags = ",".join(result.get("tags", []))
                 description = result.get("description", "")
+                focus = result.get("focus")
 
                 _LOGGER.info("Process Inbox: validated '%s' (cloud tagging=%s)", filename, analyzer is not None)
 
@@ -309,6 +310,7 @@ class ContentCurator:
                     width=image.width,
                     height=image.height,
                     file_size=image.file_size,
+                    focus=focus,
                 )
                 processed_count += 1
                 await async_index_new_file(self.hass, dest_path)
@@ -519,6 +521,7 @@ class ContentCurator:
                         width=image.width,
                         height=image.height,
                         file_size=image.file_size,
+                        focus=result.get("focus"),
                     )
                     added_count += 1
                     _LOGGER.info("Sync Library: Added '%s' -> Tags: %s", os.path.basename(path), tags)
@@ -573,7 +576,9 @@ class ContentCurator:
                             break
                         continue
                     tags = ",".join(result.get("tags", []))
-                    if tags and await self.api.async_tag_local_art(path, tags, result.get("description", "")):
+                    if tags and await self.api.async_tag_local_art(
+                        path, tags, result.get("description", ""), focus=result.get("focus")
+                    ):
                         summary["tagged"] += 1
                     else:
                         summary["skipped"] += 1

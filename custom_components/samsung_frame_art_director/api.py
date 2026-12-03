@@ -2258,8 +2258,10 @@ class SamsungFrameClient:
         _LOGGER.info("Diagnostics(Art): %s", data)
         return data
 
-    async def async_add_local_art(self, file_path, tags, description, width, height, file_size):
-        """Add -local only- art to the database."""
+    async def async_add_local_art(
+        self, file_path, tags, description, width, height, file_size, focus: dict | None = None
+    ):
+        """Add -local only- art to the database (with the AI focus box, if any)."""
         await self._ensure_db()
 
         def _add():
@@ -2267,10 +2269,19 @@ class SamsungFrameClient:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO local_art 
-                    (file_path, tags, description, processed_at, width, height, file_size)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (file_path, tags, description, processed_at, width, height, file_size, focus)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (file_path, tags, description, __import__("datetime").datetime.now().isoformat(), width, height, file_size)
+                    (
+                        file_path,
+                        tags,
+                        description,
+                        __import__("datetime").datetime.now().isoformat(),
+                        width,
+                        height,
+                        file_size,
+                        crop_mod.dump_focus(focus),
+                    ),
                 )
         await self.hass.async_add_executor_job(_add)
 
@@ -2285,16 +2296,23 @@ class SamsungFrameClient:
                 )]
         return await self.hass.async_add_executor_job(_read)
 
-    async def async_tag_local_art(self, path: str, tags: str, description: str) -> bool:
-        """Tag an existing untagged row without replacing favorites or metadata."""
+    async def async_tag_local_art(
+        self, path: str, tags: str, description: str, focus: dict | None = None
+    ) -> bool:
+        """Tag an existing untagged row without replacing favorites or metadata.
+
+        An AI focus is stored only where the row has none (a manual crop or
+        an earlier focus is never replaced here).
+        """
         await self._ensure_db()
 
         def _update():
             with self._get_db() as conn:
                 cursor = conn.execute(
-                    "UPDATE local_art SET tags=?, description=? "
+                    "UPDATE local_art SET tags=?, description=?, "
+                    "focus=COALESCE(focus, ?) "
                     "WHERE file_path=? AND TRIM(COALESCE(tags, '')) = ''",
-                    (tags, description, path),
+                    (tags, description, crop_mod.dump_focus(focus), path),
                 )
                 return cursor.rowcount > 0
         return await self.hass.async_add_executor_job(_update)
