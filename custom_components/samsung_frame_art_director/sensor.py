@@ -263,6 +263,8 @@ class SmartCropSensor(SensorEntity):
         return {
             "focus_pending": self._status.pending,
             "focus_done": self._status.done,
+            # The AI found no usable box: shown by the no-focus rule, not resent.
+            "focus_skipped": self._status.skipped,
             "last_error": self._status.last_error,
         }
 

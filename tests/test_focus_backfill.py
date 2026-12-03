@@ -65,9 +65,10 @@ class _Analyzer:
     max_image_pixels = 40_000_000
     max_image_dimension = 16_384
 
-    def __init__(self, answers=None):
+    def __init__(self, answers=None, model="g"):
         self.answers = list(answers or [])
         self.calls = 0
+        self.model_name = model
 
     async def analyze_focus(self, data, *, api_key):
         self.calls += 1
@@ -91,11 +92,11 @@ class _Sleeps:
             raise _Stop
 
 
-class _Stop(Exception):
-    pass
+class _Stop(BaseException):
+    """Ends a test run like a cancel does: the job's error guard must not catch it."""
 
 
-async def _run(hass, db, analyzer, limit, statuses=None):
+async def _run(hass, db, analyzer, limit, statuses=None, priority=None):
     sleeps = _Sleeps(limit)
     job = FocusBackfill(
         hass,
@@ -103,6 +104,7 @@ async def _run(hass, db, analyzer, limit, statuses=None):
         lambda: (analyzer, "key", None),
         sleep=sleeps,
         on_status=(statuses.append if statuses is not None else None),
+        priority=priority,
     )
     with pytest.raises(_Stop):
         await job.run()
@@ -145,15 +147,6 @@ async def test_backfill_backs_off_on_provider_errors_and_resumes(hass, library):
     assert statuses[-1].last_error is None
 
 
-async def test_backfill_skips_a_row_without_a_usable_box(hass, library):
-    analyzer = _Analyzer([{"error": "AI provider returned no usable focus box"}])
-    _job, sleeps = await _run(hass, library, analyzer, limit=2)
-    # The oldest row is skipped for this run; the next one is filled.
-    assert _focus(library, "old-narrow.jpg") is None
-    assert _focus(library, "new-narrow.jpg") == FOCUS
-    assert sleeps.delays[0] == 2.0
-
-
 async def test_restart_resumes_from_rows_without_focus(hass, library):
     analyzer = _Analyzer()
     await _run(hass, library, analyzer, limit=1)  # one row, then stopped
@@ -182,4 +175,92 @@ async def test_status_counts_on_start(hass, library):
     statuses: list[FocusStatus] = []
     job = FocusBackfill(hass, library, lambda: (None, "", None), sleep=MagicMock(), on_status=statuses.append)
     await job.run()
-    assert (statuses[-1].pending, statuses[-1].done) == (2, 1)
+    assert (statuses[-1].pending, statuses[-1].done, statuses[-1].skipped) == (2, 1, 0)
+
+
+# -- review fixes ------------------------------------------------------------------
+
+NO_BOX = {"error": "AI provider returned no usable focus box"}
+
+
+async def test_a_row_without_a_box_gets_a_marker_after_three_tries(hass, library):
+    analyzer = _Analyzer([NO_BOX, NO_BOX, NO_BOX])
+    statuses: list[FocusStatus] = []
+    job, sleeps = await _run(hass, library, analyzer, limit=5, statuses=statuses)
+    marker = _focus(library, "old-narrow.jpg")
+    assert marker["none"] is True and marker["source"] == "ai" and marker["model"] == "g"
+    assert "box" not in marker
+    assert _focus(library, "new-narrow.jpg") == FOCUS
+    assert analyzer.calls == 4  # 3 tries + the next row
+    # The idle pass after that sends nothing again: the cost is bounded.
+    assert sleeps.delays[-1] == job.idle_seconds
+    last = statuses[-1]
+    assert (last.state, last.pending, last.skipped, last.done) == ("done", 0, 1, 2)
+
+
+async def test_marker_rows_are_not_resent_after_idle(hass, library):
+    analyzer = _Analyzer([NO_BOX, NO_BOX, NO_BOX])
+    # 3 tries (2 s each), the next row, idle, then a second pass and idle again.
+    await _run(hass, library, analyzer, limit=6)
+    assert analyzer.calls == 4
+
+
+async def test_a_model_change_requeues_marker_rows(hass, library):
+    await _run(hass, library, _Analyzer([NO_BOX, NO_BOX, NO_BOX]), limit=5)
+    newer = _Analyzer(model="g2")
+    await _run(hass, library, newer, limit=1)
+    assert newer.calls == 1
+    assert _focus(library, "old-narrow.jpg") == FOCUS
+
+
+async def test_marker_means_no_box_for_placement():
+    from custom_components.samsung_frame_art_director import crop
+
+    marker = crop.parse_focus('{"source": "ai", "none": true, "model": "g", "at": "t"}')
+    assert marker == {"source": "ai", "none": True, "model": "g", "at": "t"}
+    # 3500x2160 trims 8.8%: centre crop; 3000x2160 trims 22%: blurred sides.
+    assert crop.place(3500, 2160, marker, "smart") == crop.place(3500, 2160, None, "smart")
+    assert crop.place(3000, 2160, marker, "smart").kind == "blur"
+    assert crop.parse_focus('{"source": "manual", "none": true}') is None
+    assert crop.parse_focus('{"source": "ai", "none": true, "box": [0, 0, 1, 1]}') is None
+
+
+async def test_an_unexpected_error_backs_off_and_continues(hass, library):
+    from custom_components.samsung_frame_art_director import focus_backfill
+
+    real = focus_backfill._scan
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kwargs)
+
+    statuses: list[FocusStatus] = []
+    with patch.object(focus_backfill, "_scan", flaky):
+        _job, sleeps = await _run(hass, library, _Analyzer(), limit=2, statuses=statuses)
+    assert sleeps.delays[0] == 30.0
+    assert any(s.state == "backoff" and "locked" in (s.last_error or "") for s in statuses)
+    assert _focus(library, "old-narrow.jpg") == FOCUS
+
+
+async def test_cancel_still_stops_the_job(hass, library):
+    import asyncio
+
+    async def never(_seconds):
+        await asyncio.Event().wait()
+
+    job = FocusBackfill(hass, library, lambda: (_Analyzer(), "k", None), sleep=never)
+    task = asyncio.create_task(job.run())
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_window_items_come_first(hass, library):
+    # new-narrow.jpg is in a frame's window: it is filled before the older row.
+    await _run(hass, library, _Analyzer(), limit=1, priority=lambda: ["new-narrow.jpg"])
+    assert _focus(library, "new-narrow.jpg") == FOCUS
+    assert _focus(library, "old-narrow.jpg") is None

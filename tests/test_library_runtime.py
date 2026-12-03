@@ -486,7 +486,9 @@ async def test_primary_runs_the_focus_backfill_and_shows_its_sensor(
     entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_smart_crop")
     assert entity_id is not None
     state = hass.states.get(entity_id)
-    assert set(state.attributes) >= {"focus_pending", "focus_done", "last_error"}
+    assert set(state.attributes) >= {"focus_pending", "focus_done", "focus_skipped", "last_error"}
+    # Window items first: the job asks the frames for their needed set.
+    assert entry.runtime_data.focus._priority() == []
     assert await hass.config_entries.async_unload(entry.entry_id)
     await asyncio.wait_for(cancelled.wait(), 5)
 

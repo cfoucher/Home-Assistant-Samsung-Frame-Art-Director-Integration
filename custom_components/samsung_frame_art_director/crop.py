@@ -71,6 +71,11 @@ def valid_box(box: Any) -> list[float] | None:
     return [x0, y0, x1, y1]
 
 
+def no_box_marker(model: str, at: str) -> dict:
+    """Stored when the AI gave no usable box: placement treats it as no focus."""
+    return {"source": SOURCE_AI, "none": True, "model": model, "at": at}
+
+
 def focus_from_ai(box_2d: Any, subject: Any, model: str, at: str) -> dict | None:
     """Convert a Gemini ``[ymin, xmin, ymax, xmax]`` (0-1000) box, or None."""
     if not isinstance(box_2d, list | tuple) or len(box_2d) != 4:
@@ -104,6 +109,12 @@ def parse_focus(raw: Any) -> dict | None:
     if source not in (SOURCE_AI, SOURCE_MANUAL):
         return None
     result: dict[str, Any] = {}
+    if raw.get("none") is True:
+        # The back-fill's "no usable box" marker (AI only, never with a box):
+        # placement treats it like no focus; the back-fill does not resend it.
+        if source != SOURCE_AI or any(key in raw for key in ("box", "crop", "fit")):
+            return None
+        result["none"] = True
     if "box" in raw:
         box = valid_box(raw["box"])
         if box is None:

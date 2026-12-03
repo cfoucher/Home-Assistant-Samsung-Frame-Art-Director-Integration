@@ -65,6 +65,7 @@ from .share_auth import ClientKey, LastSeen, keys_from_options
 from .share_client import ShareClient
 from .sync import FrameSyncView, LibrarySync, RevisionWatcher
 from .thumbs import async_backfill
+from .windows import needed_set
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -257,7 +258,7 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         snapshot=_snapshot(entry),
     )
     if primary is not None:
-        runtime.focus = _focus_backfill(hass, entry, primary.db_path)
+        runtime.focus = _focus_backfill(hass, entry, primary.db_path, frames)
     entry.runtime_data = runtime
     data = hass.data.setdefault(DOMAIN, {})
     data[LIBRARY_RUNTIME_KEY] = runtime
@@ -302,7 +303,12 @@ async def async_setup_library(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-def _focus_backfill(hass: HomeAssistant, entry: ConfigEntry, db_path: str) -> FocusBackfill:
+def _focus_backfill(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    db_path: str,
+    frames: dict[str, FrameSyncView],
+) -> FocusBackfill:
     """The primary's smart-crop back-fill, using the library's AI settings."""
 
     def _analyzer():
@@ -313,7 +319,11 @@ def _focus_backfill(hass: HomeAssistant, entry: ConfigEntry, db_path: str) -> Fo
     def _status(status) -> None:
         async_dispatcher_send(hass, SIGNAL_FOCUS_STATUS, status)
 
-    return FocusBackfill(hass, db_path, _analyzer, on_status=_status)
+    def _window_names() -> list[str]:
+        # The frames' TV and HA windows: these get their box before re-upload.
+        return needed_set([(view.playlist(), view.windows()) for view in frames.values()])
+
+    return FocusBackfill(hass, db_path, _analyzer, on_status=_status, priority=_window_names)
 
 
 def _focus_settings(entry: ConfigEntry) -> tuple:
