@@ -329,6 +329,31 @@ export_now:
       selector:
         boolean:
 
+set_crop:
+  name: "Set Crop"
+  description: "Primary only. Choose how a library image fills the Frame in Smart fit: a manual 16:9 window (crop), the whole image with blurred sides (whole), or back to the AI's subject box (reset). A manual choice wins over the AI and reaches every box with the next library sync; frames re-upload the image the next time they show or fill it."
+  fields:
+    name:
+      name: "Image"
+      description: "The library file name, for example candy-heart-cane.jpg."
+      required: true
+      selector:
+        text:
+    action:
+      name: "Action"
+      default: crop
+      selector:
+        select:
+          options:
+            - crop
+            - whole
+            - reset
+    crop:
+      name: "Crop window"
+      description: "For action crop: [x0, y0, x1, y1] as fractions (0-1) of the image width and height. It is forced to 16:9 around its centre and kept inside the image."
+      selector:
+        object:
+
 purge_database:
   name: "Purge Database"
   description: "Primary only. Wipes the library table (tags and descriptions) and the selected Frame's upload records. Does NOT delete image files from the library folder. The empty library reaches every box until Sync Library re-registers the images; restoring from the export keeps the tags. Requires confirm_bulk_delete, and first writes the library export; if that export fails or is refused, nothing is deleted."

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sqlite3
+from contextlib import closing
 from functools import partial
 
 import homeassistant.helpers.config_validation as cv
@@ -638,6 +639,61 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         "export_now",
         async_export_now,
         schema=vol.Schema({vol.Optional("accept_export_shrink", default=False): cv.boolean}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    async def async_set_crop(call: ServiceCall):
+        """Store a manual crop, Show whole, or reset to the AI box (primary only)."""
+        from datetime import UTC, datetime
+
+        from . import crop as crop_mod
+        from . import library_db
+
+        primary = _require_primary()
+        name = call.data["name"]
+        action = call.data.get("action", "crop")
+        window = call.data.get("crop")
+        if action == "crop" and window is None:
+            raise ServiceValidationError("set_crop needs crop: [x0, y0, x1, y1] fractions")
+
+        def _write() -> dict | None:
+            with closing(sqlite3.connect(primary.db_path)) as conn, conn:
+                if conn.execute("SELECT 1 FROM local_art WHERE name = ?", (name,)).fetchone() is None:
+                    raise ServiceValidationError(f"Unknown library image: {name}")
+                existing = library_db.get_focus(conn, name)
+                now = datetime.now(UTC).isoformat()
+                if action == "reset":
+                    focus = crop_mod.reset_focus(existing)
+                else:
+                    try:
+                        focus = crop_mod.manual_focus(
+                            existing, window=window, whole=action == "whole", at=now
+                        )
+                    except ValueError as err:
+                        raise ServiceValidationError(str(err)) from err
+                library_db.set_focus(conn, name, focus)
+                return focus
+
+        focus = await hass.async_add_executor_job(_write)
+        # The revision bump reaches the replica (and every client) with the sync.
+        runtime = roles.library_runtime(hass)
+        if runtime is not None:
+            runtime.sync.request_run()
+        return {"name": name, "focus": focus}
+
+    hass.services.async_register(
+        DOMAIN,
+        "set_crop",
+        async_set_crop,
+        schema=vol.Schema(
+            {
+                vol.Required("name"): cv.string,
+                vol.Optional("action", default="crop"): vol.In(["crop", "whole", "reset"]),
+                vol.Optional("crop"): vol.All(
+                    [vol.Coerce(float)], vol.Length(min=4, max=4)
+                ),
+            }
+        ),
         supports_response=SupportsResponse.OPTIONAL,
     )
 
