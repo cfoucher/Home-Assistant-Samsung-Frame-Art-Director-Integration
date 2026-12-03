@@ -371,6 +371,7 @@ async def test_sync_sensor_reports_error(hass):
     runtime = MagicMock(spec=LibraryRuntime)
     runtime.sync = MagicMock()
     runtime.sync.status = SyncStatus(None, 0, 0, 0, None)
+    runtime.focus = None  # no smart-crop back-fill: only the sync sensor
     entry.runtime_data = runtime
 
     entities = await _entities(sensor, hass, entry)

@@ -42,6 +42,7 @@ from .const import (
     CONF_CLIENT_KEYS,
     CONF_DUID,
     CONF_ENABLE_ART_SETTINGS,
+    CONF_FOCUS_BACKFILL,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_MODEL,
     CONF_INBOX_DIR,
@@ -61,6 +62,7 @@ from .const import (
     DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_CACHE_CAP_GB,
     DEFAULT_ENABLE_ART_SETTINGS,
+    DEFAULT_FOCUS_BACKFILL,
     DEFAULT_GEMINI_MODEL,
     DEFAULT_INBOX_DIR,
     DEFAULT_LIBRARY_DIR,
@@ -197,6 +199,10 @@ def _ai_fields(opts) -> dict:
             CONF_ANTHROPIC_MODEL,
             default=_model_default(AI_PROVIDER_ANTHROPIC, CONF_ANTHROPIC_MODEL, DEFAULT_ANTHROPIC_MODEL),
         ): _TEXT,
+        vol.Optional(
+            CONF_FOCUS_BACKFILL,
+            default=opts.get(CONF_FOCUS_BACKFILL, DEFAULT_FOCUS_BACKFILL),
+        ): BooleanSelector(),
     }
 
 

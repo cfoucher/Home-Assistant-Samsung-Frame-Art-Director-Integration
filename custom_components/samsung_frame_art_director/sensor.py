@@ -25,6 +25,7 @@ from .database import sqlite_connection
 from .frame_runtime import FrameRuntime
 from .index import signed_local_url
 from .runtime import SamsungFrameConfigEntry, frame_device_info
+from .focus_backfill import SIGNAL_FOCUS_STATUS, FocusBackfill, FocusStatus
 from .sync import SIGNAL_SYNC_STATUS, SyncStatus
 from .targets import entry_entity_id
 
@@ -62,7 +63,10 @@ async def async_setup_entry(
 ) -> None:
     """Set up the sensors for a library entry or a frame entry."""
     if roles.entry_kind(entry) == KIND_LIBRARY:
-        async_add_entities([LibrarySyncSensor(entry, entry.runtime_data)])
+        entities: list[SensorEntity] = [LibrarySyncSensor(entry, entry.runtime_data)]
+        if getattr(entry.runtime_data, "focus", None) is not None:
+            entities.append(SmartCropSensor(entry, entry.runtime_data.focus))
+        async_add_entities(entities)
         return
 
     frame = entry.runtime_data.frame
@@ -231,6 +235,47 @@ class FramePlaylistSensor(SensorEntity):
     @callback
     def _on_sync(self, _status: SyncStatus) -> None:
         self._refresh()
+
+
+class SmartCropSensor(SensorEntity):
+    """Smart-crop back-fill progress (primary only): images still without a focus."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Smart Crop Back-fill"
+    _attr_icon = "mdi:crop"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry, focus: FocusBackfill) -> None:
+        self._attr_unique_id = f"{entry.entry_id}_smart_crop"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, LIBRARY_UNIQUE_ID)},
+            name=LIBRARY_DEVICE_NAME,
+        )
+        self._status: FocusStatus = focus.status
+
+    @property
+    def native_value(self) -> str:
+        return self._status.state
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "focus_pending": self._status.pending,
+            "focus_done": self._status.done,
+            "last_error": self._status.last_error,
+        }
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_FOCUS_STATUS, self._on_status)
+        )
+
+    @callback
+    def _on_status(self, status: FocusStatus) -> None:
+        self._status = status
+        self.async_write_ha_state()
 
 
 class LibrarySyncSensor(SensorEntity):

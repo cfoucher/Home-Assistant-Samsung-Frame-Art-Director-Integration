@@ -30,7 +30,8 @@
           "openai_api_key": "OpenAI API key",
           "openai_model": "OpenAI model",
           "anthropic_api_key": "Anthropic API key",
-          "anthropic_model": "Anthropic model"
+          "anthropic_model": "Anthropic model",
+          "focus_backfill": "Smart crop back-fill"
         }
       },
       "library_client": {
@@ -193,7 +194,8 @@
           "openai_api_key": "OpenAI API key",
           "openai_model": "OpenAI model",
           "anthropic_api_key": "Anthropic API key",
-          "anthropic_model": "Anthropic model"
+          "anthropic_model": "Anthropic model",
+          "focus_backfill": "Smart crop back-fill"
         }
       },
       "folders": {
