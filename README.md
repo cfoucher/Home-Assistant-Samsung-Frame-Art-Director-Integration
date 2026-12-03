@@ -646,7 +646,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 | `sensor.samsung_frame_playlist` | Playlist length. Attributes: `cursor`, `current`, `rule`, `on_tv_count`, `cached_count`. |
 | `sensor.samsung_frame_art_library` | Number of artworks in the library replica. Live attributes include a paged `items` list; the volatile gallery payload is excluded from Recorder history. |
 
-The library entry has one device, *Frame Curator library*, with **Library Sync** (`ok` or `error`; attributes `last_run`, `items`, `cached_bytes`, `pending`, `last_error`) and, on the primary, **Smart Crop Back-fill** (`idle`, `running`, `done`, `backoff` or `disabled`; attributes `focus_pending`, `focus_done`, `last_error`).
+The library entry has one device, *Frame Curator library*, with **Library Sync** (`ok` or `error`; attributes `last_run`, `items`, `cached_bytes`, `pending`, `last_error`) and, on the primary, **Smart Crop Back-fill** (`idle`, `running`, `done`, `backoff` or `disabled`; attributes `focus_pending`, `focus_done`, `focus_skipped` (no usable box after 3 tries; not sent again unless the Gemini model changes), `last_error`).
 
 ---
 
