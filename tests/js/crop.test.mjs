@@ -175,3 +175,29 @@ test("read-only on a client library and outside Smart fit", async () => {
     assert.equal(c._cropDrag, null);
   }
 });
+
+test("a render during a crop drag waits until the drop, so the window keeps moving", async () => {
+  const { c } = await card();
+  open(c, "candy.jpg");
+  const root = c.shadowRoot;
+  const win = { style: {}, classList: { contains: (k) => k === "cropwin" } };
+  const box = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 216 }) };
+  win.closest = (s) => (s === ".cropwin" ? win : s === ".cropbox" ? box : null);
+  const ev = (extra) => ({ target: win, pointerType: "mouse", preventDefault() {}, ...extra });
+  root.dispatch("pointerdown", ev({ clientX: 0, clientY: 0 }));
+  const before = root.innerHTML;
+  c._status = "an index refresh arrived";
+  c._render();
+  assert.equal(root.innerHTML, before, "no re-render while the window is held");
+  root.dispatch("pointermove", ev({ clientX: 0, clientY: 21.6 }));
+  assert.match(win.style.top, /^10(\.0+)?%$/, "the held element still moves");
+  root.dispatch("pointerup", ev({ clientX: 0, clientY: 21.6 }));
+  assert.notEqual(root.innerHTML, before, "the held render ran at the drop");
+  assert.match(root.innerHTML, /an index refresh arrived/);
+  // A cancelled drag flushes too.
+  root.dispatch("pointerdown", ev({ clientX: 0, clientY: 0 }));
+  c._status = "second";
+  c._render();
+  root.dispatch("pointercancel", ev({}));
+  assert.match(root.innerHTML, /second/);
+});

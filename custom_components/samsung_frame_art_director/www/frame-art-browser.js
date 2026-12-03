@@ -1051,6 +1051,16 @@ class FrameArtBrowser extends HTMLElement {
   // drag source and the tiles under the pointer. Hold it until the drop,
   // but never for longer than a minute (a lost dragend must not freeze it).
   _holdRender() {
+    // A crop drag holds renders the same way: a render would detach the
+    // window element the drag moves (2.0.4).
+    if (this._cropDrag) {
+      if (Date.now() - (this._cropDrag.at || 0) > 60000) {
+        this._cropDrag = null;
+        return false;
+      }
+      this._renderHeld = true;
+      return true;
+    }
     if (!this._drag) return false;
     if (Date.now() - (this._drag.at || 0) > 60000) {
       this._drag = null;
@@ -1088,7 +1098,7 @@ class FrameArtBrowser extends HTMLElement {
   // drop processing model, step 10). Only a pointer (touch) drag ends here;
   // clearing a mouse drag here made every dragover refuse the drop.
   _onPointerCancel() {
-    this._cropDrag = null;
+    if (this._cropDrag) this._endCropDrag();
     if (this._drag && this._drag.pointer) this._endDrag();
   }
 
@@ -1612,6 +1622,7 @@ class FrameArtBrowser extends HTMLElement {
       x: event.clientX,
       y: event.clientY,
       start: window,
+      at: Date.now(),
     };
     this._cropEdit = { id: item.id, window };
     if (win.setPointerCapture && event.pointerId !== undefined) {
@@ -1634,8 +1645,16 @@ class FrameArtBrowser extends HTMLElement {
 
   _onCropPointerUp() {
     if (!this._cropDrag) return false;
-    this._cropDrag = null;
+    this._endCropDrag();
     return true;
+  }
+
+  _endCropDrag() {
+    this._cropDrag = null;
+    if (this._renderHeld && !this._drag) {
+      this._renderHeld = false;
+      this._render();
+    }
   }
 
   _onCropKey(event) {
