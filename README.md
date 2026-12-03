@@ -128,7 +128,7 @@ After pairing, 3 explicit targeted actions are available: **Power On (IP Control
 
 ### Frame options
 Each frame works with its defaults after pairing. Select **Configure** on the frame to adjust:
-- **Image:** the image fit mode (crop vs. fit/letterbox).
+- **Image:** the image fit mode. **Smart** (default since 2.0.4) crops each image around the subject the AI found (or a crop you set in the card) and shows the whole image with blurred sides when the subject cannot fit 16:9; **Crop** fills the screen from the centre; **Fit** shows the whole image with black bars. Frames that used Crop move to Smart once when upgrading to 2.0.4.
 - **Connection & Power:** Wake-on-LAN MAC and power-key fallback.
 - **Advanced:** Art Mode setting entities and verbose logging.
 
@@ -480,6 +480,28 @@ when the current artwork cannot be read. Run `trim_tv` (or press
 
 ### Library actions (primary only)
 
+#### Smart crop (2.0.4)
+Gemini tagging also returns the main subject's box (`focus`), stored with the
+library row and shared with every box. Frames on **Smart** fit crop a 16:9
+window around it; when the subject is too big for any 16:9 window, the whole
+image is shown with soft, darkened, blurred sides. Images tagged before 2.0.4
+get their box from a background **Smart crop back-fill** on the primary (one
+Gemini request every 2 seconds, only for images that are not 16:9; library
+option, on by default; progress on the **Smart Crop Back-fill** sensor).
+
+In the card's photo popup the crop window is drawn over the image. On the
+primary, drag it (or use the arrow keys) and select **Save crop**, or choose
+**Show whole** or **Reset to AI**. The same action is available as a service:
+```yaml
+action: samsung_frame_art_director.set_crop
+data:
+  name: "candy-heart-cane.jpg"
+  action: crop            # crop | whole | reset
+  crop: [0, 0, 1, 0.78]   # x0, y0, x1, y1 as fractions; forced to 16:9
+```
+A manual choice always wins over the AI. Frames upload the new crop the next
+time they show or fill the image, and trim the old copy.
+
 #### process_inbox
 Scan the inbox, validate each image, move it to the library, and register it. Without AI leaves tags empty; a selected cloud provider adds tags.
 ```yaml
@@ -624,7 +646,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 | `sensor.samsung_frame_playlist` | Playlist length. Attributes: `cursor`, `current`, `rule`, `on_tv_count`, `cached_count`. |
 | `sensor.samsung_frame_art_library` | Number of artworks in the library replica. Live attributes include a paged `items` list; the volatile gallery payload is excluded from Recorder history. |
 
-The library entry has one device, *Frame Curator library*, with **Library Sync** (`ok` or `error`; attributes `last_run`, `items`, `cached_bytes`, `pending`, `last_error`).
+The library entry has one device, *Frame Curator library*, with **Library Sync** (`ok` or `error`; attributes `last_run`, `items`, `cached_bytes`, `pending`, `last_error`) and, on the primary, **Smart Crop Back-fill** (`idle`, `running`, `done`, `backoff` or `disabled`; attributes `focus_pending`, `focus_done`, `last_error`).
 
 ---
 
