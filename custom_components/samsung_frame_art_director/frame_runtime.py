@@ -354,12 +354,19 @@ class FrameRuntime:
         crops = await self._crops({name for name, _cid, _fp in rows})
         fresh: dict[str, str] = {}
         stale: list[tuple[str, str]] = []
+        stamps: list[tuple[str, str]] = []
         for name, content_id, crop_fp in rows:
             _placement, wanted, legacy = crops.get(name, (None, None, True))
             if crop_fp == wanted or (crop_fp is None and legacy):
                 fresh[name] = content_id
+                if crop_fp is None and wanted is not None:
+                    # Judged against today's fit mode: record that decision so
+                    # a later mode switch makes this copy stale.
+                    stamps.append((wanted, content_id))
             else:
                 stale.append((name, content_id))
+        if stamps:
+            await self._db(frame_store.stamp_crop_fp, stamps)
         return fresh, stale
 
     async def _uploaded(self) -> dict[str, str]:

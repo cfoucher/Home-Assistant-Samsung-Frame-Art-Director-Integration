@@ -1193,3 +1193,29 @@ def test_replica_rows_by_name_batches(tmp_path):
         rows = replica_mod.rows_by_name(conn, [f"n{i}" for i in range(0, 1200, 2)] + ["missing"])
     assert sorted(rows) == sorted(f"n{i}" for i in range(0, 1200, 2))
     assert rows["n10"]["name"] == "n10"
+
+
+async def test_legacy_rows_are_stamped_so_a_later_mode_switch_marks_them_stale(
+    hass, frame, tv, replica_path
+):
+    """A migrated Smart user's pre-2.0.4 centre crop is current, then stale in Fit."""
+    tv.resize_mode = "smart"
+    _replica_shape(replica_path, "b.jpg", 3500, 2160)  # 8.8% trim: the old centre crop
+    _upload_row(frame, "b.jpg", "MY_LEGACY", None)
+
+    current, stale = await frame._uploads()
+    assert current == {"b.jpg": "MY_LEGACY"} and stale == []
+    _placement, smart_fp = _expected(3500, 2160, None, "smart")
+
+    def stored():
+        with closing(sqlite3.connect(frame.db_path)) as conn:
+            return conn.execute("SELECT crop_fp FROM art_library WHERE content_id = 'MY_LEGACY'").fetchone()[0]
+
+    assert stored() == smart_fp, "stamped with today's fingerprint"
+    await frame._uploads()  # idempotent
+    assert stored() == smart_fp
+
+    tv.resize_mode = "fit"
+    current, stale = await frame._uploads()
+    assert current == {} and stale == [("b.jpg", "MY_LEGACY")]
+    assert stored() == smart_fp, "a stale row is not restamped"

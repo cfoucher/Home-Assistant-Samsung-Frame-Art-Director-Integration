@@ -193,6 +193,17 @@ def uploads(conn: sqlite3.Connection) -> list[tuple[str, str, str | None]]:
     ]
 
 
+def stamp_crop_fp(conn: sqlite3.Connection, stamps: list[tuple[str, str]]) -> None:
+    """Give pre-2.0.4 uploads (no fingerprint) one: [(crop_fp, content_id)].
+
+    Only rows still without one are written, so it is idempotent.
+    """
+    conn.executemany(
+        "UPDATE art_library SET crop_fp = ? WHERE content_id = ? AND crop_fp IS NULL",
+        stamps,
+    )
+
+
 def uploaded_by_name(conn: sqlite3.Connection) -> dict[str, str]:
     """Map name -> content_id for the integration's uploads still on the TV.
 
