@@ -177,6 +177,7 @@ def _crop_fields(row: dict, mode: str) -> dict[str, Any]:
         "crop": decision,
         "focus_source": focus.get("source") if focus else None,
         "focus_box": focus.get("box") if focus else None,
+        "keep_whole": bool(focus and focus.get("keep_whole")),
     }
 
 

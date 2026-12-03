@@ -1572,7 +1572,9 @@ class FrameArtBrowser extends HTMLElement {
     }
     const kind = item.crop.kind;
     let note;
-    if (kind === "blur" && !win) note = "Shown whole with blurred sides.";
+    if (kind === "blur" && !win) {
+      note = item.keep_whole ? "Kept whole (artwork), with blurred sides." : "Shown whole with blurred sides.";
+    }
     else if (kind === "letterbox") note = "Shown whole with black bars (Image fit: Fit).";
     else if (kind === "resize") note = "Fills the screen (16:9).";
     else note = editable ? "Drag the frame to choose what the TV shows." : "The TV shows the framed part.";

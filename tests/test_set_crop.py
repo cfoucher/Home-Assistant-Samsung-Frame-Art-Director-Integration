@@ -118,3 +118,28 @@ def test_index_items_carry_the_crop_decision(tmp_path):
     assert by["nosize.jpg"]["crop"] is None
     fit, *_ = build_index_data(str(replica_path), str(frame_db), set, mode="fit")
     assert {item["id"]: item for item in fit}["candy.jpg"]["crop"]["kind"] == "letterbox"
+
+
+def test_index_marks_an_artwork_kept_whole(tmp_path):
+    replica_path = tmp_path / "replica2.db"
+    frame_db = tmp_path / "frame2.db"
+    full = {"box": [0, 0, 1, 1], "source": "ai"}
+    with closing(sqlite3.connect(replica_path)) as conn, conn:
+        ensure_replica_schema(conn)
+        apply_changes(
+            conn,
+            {
+                "epoch": "e",
+                "revision": 1,
+                "full": True,
+                "rows": [
+                    {"name": "art.jpg", "width": 3000, "height": 2160, "focus": json.dumps({**full, "keep_whole": True})},
+                    {"name": "bark.jpg", "width": 3000, "height": 2160, "focus": json.dumps(full)},
+                ],
+            },
+        )
+    sqlite3.connect(frame_db).close()
+    items, *_ = build_index_data(str(replica_path), str(frame_db), set, mode="smart")
+    by = {item["id"]: item for item in items}
+    assert by["art.jpg"]["crop"]["kind"] == "blur" and by["art.jpg"]["keep_whole"] is True
+    assert by["bark.jpg"]["crop"]["kind"] == "crop" and by["bark.jpg"]["keep_whole"] is False

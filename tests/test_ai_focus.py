@@ -149,7 +149,7 @@ async def test_gemini_focus_only_request():
     assert result["focus"]["box"] == [0.317, 0.0, 0.692, 0.706]
     assert result["focus"]["model"] == "gemini-3.5-flash-lite"
     config = session.json["generationConfig"]
-    assert set(config["responseJsonSchema"]["properties"]) == {"box_2d", "subject"}
+    assert set(config["responseJsonSchema"]["properties"]) == {"box_2d", "subject", "keep_whole"}
     assert config["temperature"] == 0
     # A downscaled copy (long edge <= 1536) is sent, not the original.
     sent = session.json["contents"][0]["parts"][1]["inline_data"]
@@ -268,15 +268,26 @@ def test_both_parsers_reject_duplicate_keys():
 
 
 def _assert_focus_wording(prompt: str) -> None:
-    """The focus instruction that found the whole candy-cane heart in the live probe."""
-    assert "16:9" in prompt and "cropped" in prompt
-    assert "smallest region that must stay fully visible" in prompt
-    assert "keep its meaning" in prompt
-    assert "whole object being held, not the hand or wrist" in prompt
-    assert "landscape" in prompt
-    assert "body parts" in prompt and "background" in prompt and "empty space" in prompt
-    assert "[ymin,xmin,ymax,xmax]" in prompt and "0-1000" in prompt
-
+    """General principles (structure and key phrases), nothing tied to a test image."""
+    for phrase in (
+        "16:9",
+        "may be cropped",
+        "smallest box",
+        "what a viewer would miss",
+        "incidental",
+        "plain background",
+        "empty space",
+        "no single subject",
+        "most visual interest",
+        "uniform",
+        "keep_whole",
+        "[ymin,xmin,ymax,xmax]",
+        "0-1000",
+    ):
+        assert phrase in prompt, phrase
+    lowered = prompt.lower()
+    for overfit in ("hand", "wrist", "candy", "cane", "heart", "bark", "stocking", "levitan"):
+        assert overfit not in lowered, overfit
 
 def test_both_prompts_carry_the_cropping_wording():
     _assert_focus_wording(ai._tagging_prompt("Describe this image", focus=True))
@@ -290,3 +301,44 @@ async def test_focus_only_request_sends_the_new_prompt():
     analyzer, _ = create_analyzer("gemini", session=session)
     await analyzer.analyze_focus(_png(), api_key="k")
     _assert_focus_wording(session.json["contents"][0]["parts"][0]["text"])
+
+
+# -- keep_whole ----------------------------------------------------------------------
+
+
+def test_schemas_require_keep_whole_inside_focus():
+    for schema in (ai.GEMINI_TAGGING_SCHEMA["properties"]["focus"], ai.FOCUS_SCHEMA):
+        assert schema["properties"]["keep_whole"] == {"type": "boolean"}
+        assert schema["required"] == ["box_2d", "subject", "keep_whole"]
+
+
+def test_both_prompts_explain_keep_whole():
+    for prompt in (ai._tagging_prompt("Describe this image", focus=True), ai._FOCUS_ONLY_PROMPT):
+        assert "keep_whole" in prompt
+        for word in ("painting", "drawing", "illustration", "poster", "signature", "photographs", "textures", "patterns", "scenes"):
+            assert word in prompt, word
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), (None, False), ("true", False), (1, False)])
+def test_keep_whole_is_read_as_a_strict_bool_and_never_fails(value, expected):
+    focus = {"box_2d": [0, 0, 1000, 1000], "subject": "x"}
+    if value is not None:
+        focus["keep_whole"] = value
+    result = ai._analysis_result(json.dumps({**TAGS, "focus": focus}), provider="p", model="m", start_time=0.0)
+    assert result["tags"] == ["heart", "candy cane"]
+    assert result["focus"]["keep_whole"] is expected
+
+
+async def test_focus_only_accepts_keep_whole():
+    session = _Session(json.dumps({**FOCUS, "keep_whole": True}))
+    analyzer, _ = create_analyzer("gemini", session=session)
+    result = await analyzer.analyze_focus(_png(), api_key="k")
+    assert result["focus"]["keep_whole"] is True
+    # Old-shape answers (no keep_whole) still pass, as false.
+    analyzer, _ = create_analyzer("gemini", session=_Session(json.dumps(FOCUS)))
+    assert (await analyzer.analyze_focus(_png(), api_key="k"))["focus"]["keep_whole"] is False
+
+
+def test_the_focus_principles_stay_short():
+    """Long prompts drift: the shared focus principles stay under 130 words."""
+    assert len(ai._FOCUS_WHY.split()) < 130

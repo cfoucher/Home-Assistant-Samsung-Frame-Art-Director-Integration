@@ -21,6 +21,7 @@ def test_focus_from_ai_converts_gemini_box_to_fractions():
         "box": [0.317, 0.0, 0.692, 0.706],
         "source": "ai",
         "subject": "candy canes heart",
+        "keep_whole": False,
         "model": "gemini-x",
         "at": "2026-12-03T00:00:00",
     }
@@ -127,8 +128,10 @@ def test_smart_wide_image_trims_x_around_the_box():
     assert _close(result.window, (1 - w, 0.0, 1.0, 1.0))  # clamped right
 
 
-def test_smart_box_too_big_for_the_window_is_shown_whole():
-    focus = {"box": [0.1, 0.05, 0.9, 0.95], "source": "ai"}
+def test_smart_box_too_big_for_the_window_is_shown_whole_only_for_an_artwork():
+    # Since the keep_whole decision (2026-12-03) a too-big box blurs only when
+    # the AI marks the image as an artwork; otherwise it is cropped (below).
+    focus = {"box": [0.1, 0.05, 0.9, 0.95], "source": "ai", "keep_whole": True}
     assert place(3000, 2160, focus, "smart") == Placement("blur", None)
 
 
@@ -202,3 +205,62 @@ def test_jpeg_bytes_round_trip():
     data = crop.to_jpeg(_image(3840, 2160))
     with Image.open(io.BytesIO(data)) as im:
         assert im.format == "JPEG" and im.size == (3840, 2160)
+
+
+# -- keep_whole (2.0.4, live sample decision 2026-12-03) -------------------------
+
+FULL = [0.0, 0.0, 1.0, 1.0]
+
+
+def test_box_too_big_crops_centred_unless_keep_whole():
+    # Textures, patterns, scenes: the AI's box is the whole image; crop anyway.
+    texture = {"box": FULL, "source": "ai"}
+    result = place(3000, 2160, texture, "smart")
+    h = (3000 * 9 / 16) / 2160
+    assert result.kind == "crop"
+    assert _close(result.window, (0.0, (1 - h) / 2, 1.0, (1 + h) / 2))
+    # A full-height box off-centre on x is irrelevant on a narrow image: y centre.
+    stocking = {"box": [0.3, 0.0, 0.6, 1.0], "source": "ai", "keep_whole": False}
+    assert place(3000, 2160, stocking, "smart").kind == "crop"
+    # A wide image, box too wide and right of centre: window centred on the box.
+    wide = {"box": [0.3, 0.1, 1.0, 0.9], "source": "ai"}
+    w = (1500 * 16 / 9) / 4000
+    assert _close(place(4000, 1500, wide, "smart").window, (0.65 - w / 2, 0.0, 0.65 + w / 2, 1.0))
+    # An artwork stays whole.
+    art = {"box": FULL, "source": "ai", "keep_whole": True}
+    assert place(3000, 2160, art, "smart") == Placement("blur", None)
+    # keep_whole changes nothing when the box fits.
+    fits = {"box": [0.317, 0.0, 0.692, 0.706], "source": "ai", "keep_whole": True}
+    assert place(3000, 2160, fits, "smart").kind == "crop"
+
+
+def test_keep_whole_leaves_the_other_rules_alone():
+    marker = {"source": "ai", "none": True, "model": "m", "at": "t"}
+    assert place(3000, 2160, marker, "smart").kind == "blur"  # 22% trim, no box
+    assert place(3500, 2160, marker, "smart").kind == "crop"  # 8.8% trim
+    manual = {"source": "manual", "crop": [0, 0.5, 1, 1.4], "box": FULL, "keep_whole": True}
+    assert place(3000, 2160, manual, "smart").kind == "crop"
+    whole = {"source": "manual", "fit": "blur", "box": FULL, "keep_whole": False}
+    assert place(3000, 2160, whole, "smart") == Placement("blur", None)
+    assert place(3000, 2160, {"box": FULL, "source": "ai", "keep_whole": True}, "fit").kind == "letterbox"
+
+
+def test_keep_whole_changes_the_fingerprint():
+    texture = place(3000, 2160, {"box": FULL, "source": "ai"}, "smart")
+    art = place(3000, 2160, {"box": FULL, "source": "ai", "keep_whole": True}, "smart")
+    assert crop.fingerprint(texture, "smart") != crop.fingerprint(art, "smart")
+
+
+def test_keep_whole_parsing_and_conversion():
+    assert crop.focus_from_ai([0, 0, 1000, 1000], "facade", "m", "t", keep_whole=True)["keep_whole"] is True
+    assert crop.focus_from_ai([0, 0, 1000, 1000], "facade", "m", "t")["keep_whole"] is False
+    # Not a bool: false, never a rejection.
+    assert crop.focus_from_ai([0, 0, 1000, 1000], "x", "m", "t", keep_whole="yes")["keep_whole"] is False
+    stored = {"box": FULL, "source": "ai", "keep_whole": True}
+    assert crop.parse_focus(json.dumps(stored)) == stored
+    odd = crop.parse_focus(json.dumps({"box": FULL, "source": "ai", "keep_whole": "true"}))
+    assert odd == {"box": FULL, "source": "ai"}  # a non-bool value is dropped
+    # Manual choices and Reset keep the AI's keep_whole.
+    manual = crop.manual_focus(stored, window=[0, 0.1, 1, 0.9], at="t2")
+    assert manual["keep_whole"] is True
+    assert crop.reset_focus(manual)["keep_whole"] is True

@@ -156,3 +156,19 @@ def test_invalid_stored_focus_reads_as_none(tmp_path, raw):
     conn = _library(tmp_path)
     conn.execute("UPDATE local_art SET focus = ?", (raw,))
     assert library_db.get_focus(conn, "candy.jpg") is None
+
+
+def test_keep_whole_travels_with_focus(tmp_path):
+    art = {**AI_FOCUS, "keep_whole": True}
+    conn = _library(tmp_path)
+    library_db.set_ai_focus(conn, "candy.jpg", art)
+    conn.commit()
+    conn.close()
+    rows = export._snapshot(str(tmp_path / "art_library.db"))["rows"]  # export and share API rows
+    assert json.loads(rows[0]["focus"])["keep_whole"] is True
+    with closing(sqlite3.connect(tmp_path / "replica.db")) as rep, rep:
+        replica.ensure_replica_schema(rep)
+        replica.apply_changes(rep, {"epoch": "e", "revision": 1, "full": True, "rows": rows})
+        from custom_components.samsung_frame_art_director.crop import parse_focus
+
+        assert parse_focus(replica.row(rep, "candy.jpg")["focus"])["keep_whole"] is True

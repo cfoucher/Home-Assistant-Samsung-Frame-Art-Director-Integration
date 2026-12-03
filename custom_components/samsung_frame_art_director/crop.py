@@ -76,7 +76,9 @@ def no_box_marker(model: str, at: str) -> dict:
     return {"source": SOURCE_AI, "none": True, "model": model, "at": at}
 
 
-def focus_from_ai(box_2d: Any, subject: Any, model: str, at: str) -> dict | None:
+def focus_from_ai(
+    box_2d: Any, subject: Any, model: str, at: str, keep_whole: Any = False
+) -> dict | None:
     """Convert a Gemini ``[ymin, xmin, ymax, xmax]`` (0-1000) box, or None."""
     if not isinstance(box_2d, list | tuple) or len(box_2d) != 4:
         return None
@@ -91,6 +93,8 @@ def focus_from_ai(box_2d: Any, subject: Any, model: str, at: str) -> dict | None
         "box": box,
         "source": SOURCE_AI,
         "subject": str(subject)[:200] if isinstance(subject, str) else "",
+        # Only a real boolean true counts; anything else is false.
+        "keep_whole": keep_whole is True,
         "model": model,
         "at": at,
     }
@@ -134,6 +138,8 @@ def parse_focus(raw: Any) -> dict | None:
     for key in ("subject", "model", "at"):
         if isinstance(raw.get(key), str):
             result[key] = raw[key]
+    if isinstance(raw.get("keep_whole"), bool):
+        result["keep_whole"] = raw["keep_whole"]
     result["source"] = source
     return {key: result[key] for key in raw if key in result}
 
@@ -148,7 +154,7 @@ def manual_focus(
     """A manual choice that keeps the AI box (and its subject) for Reset."""
     base = {
         key: existing[key]
-        for key in ("box", "subject", "model")
+        for key in ("box", "subject", "model", "keep_whole")
         if existing and key in existing
     }
     if whole:
@@ -165,7 +171,7 @@ def reset_focus(existing: dict | None) -> dict | None:
         return None
     return {
         key: existing[key]
-        for key in ("box", "subject", "model")
+        for key in ("box", "subject", "model", "keep_whole")
         if key in existing
     } | {"source": SOURCE_AI}
 
@@ -220,7 +226,11 @@ def place(width: Any, height: Any, focus: dict | None, mode: str) -> Placement:
             fits = x1 - x0 <= window[2] - window[0] + 1e-9
         else:
             fits = y1 - y0 <= window[3] - window[1] + 1e-9
-        return Placement("crop", window) if fits else Placement("blur", None)
+        if fits or not focus.get("keep_whole"):
+            # A box too big for 16:9 is still cropped around its centre
+            # (textures, patterns, scenes); only a kept-whole artwork blurs.
+            return Placement("crop", window)
+        return Placement("blur", None)
     window = _window(width, height, 0.5)
     trim = 1.0 - ((window[2] - window[0]) if _trims_x(width, height) else (window[3] - window[1]))
     return Placement("crop", window) if trim <= MAX_BLIND_TRIM else Placement("blur", None)
