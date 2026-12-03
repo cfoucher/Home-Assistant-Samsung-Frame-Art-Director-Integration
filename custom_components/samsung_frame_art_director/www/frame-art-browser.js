@@ -118,6 +118,8 @@ class FrameArtBrowser extends HTMLElement {
     this._settingsSig = null; // ⚙ panel state signature at the last render
     this._settingsStale = false; // a re-render waits for the edited control
     this._drag = null;        // { name } while a playlist tile is dragged
+    this._cropEdit = null;    // { id, window } unsaved crop in the photo popup
+    this._cropDrag = null;    // the crop window being dragged
   }
 
   static getStubConfig() {
@@ -1086,6 +1088,7 @@ class FrameArtBrowser extends HTMLElement {
   // drop processing model, step 10). Only a pointer (touch) drag ends here;
   // clearing a mouse drag here made every dragover refuse the drop.
   _onPointerCancel() {
+    this._cropDrag = null;
     if (this._drag && this._drag.pointer) this._endDrag();
   }
 
@@ -1317,6 +1320,14 @@ class FrameArtBrowser extends HTMLElement {
         .light { width: min(1500px, 97vw); text-align: center; }
         .light-head { position: static; }
         .big { max-width: 100%; max-height: 78vh; border-radius: 8px; cursor: default; object-fit: contain; }
+        /* 2.0.4 smart crop: the 16:9 window over the photo; outside it is dimmed. */
+        .cropbox { position: relative; margin: 0 auto; width: min(100%, calc(78vh * var(--crop-ratio))); aspect-ratio: var(--crop-ratio); overflow: hidden; border-radius: 8px; }
+        .cropbox .big { display: block; width: 100%; height: 100%; max-height: none; border-radius: 0; object-fit: fill; }
+        .cropwin { position: absolute; box-sizing: border-box; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0,0,0,.5); cursor: grab; touch-action: pinch-zoom; }
+        .cropwin:focus-visible { outline: 3px solid var(--primary-color); }
+        .cropwin.ro { cursor: default; pointer-events: none; }
+        .cropnote { font-size: 12px; color: var(--secondary-text-color); margin: 6px 0 0; }
+        .croprow { margin-top: 6px; }
         .row { display: flex; gap: 8px; justify-content: center; margin: 10px 0 6px; }
         .pill { padding: 8px 14px; border-radius: 999px; cursor: pointer; border: 1px solid var(--divider-color);
           background: var(--card-background-color); color: var(--primary-text-color); }
@@ -1417,8 +1428,14 @@ class FrameArtBrowser extends HTMLElement {
       root.addEventListener("dragover", (event) => this._onDragOver(event));
       root.addEventListener("drop", (event) => this._onDrop(event));
       root.addEventListener("dragend", () => { if (this._drag && !this._drag.pointer) this._endDrag(); });
-      root.addEventListener("pointerdown", (event) => this._onPointerDown(event));
-      root.addEventListener("pointerup", (event) => this._onPointerUp(event));
+      root.addEventListener("pointerdown", (event) => {
+        if (!this._onCropPointerDown(event)) this._onPointerDown(event);
+      });
+      root.addEventListener("pointermove", (event) => this._onCropPointerMove(event));
+      root.addEventListener("pointerup", (event) => {
+        if (!this._onCropPointerUp(event)) this._onPointerUp(event);
+      });
+      root.addEventListener("keydown", (event) => this._onCropKey(event));
       root.addEventListener("pointercancel", () => this._onPointerCancel());
       // One delegated guard for every overlay (they are re-rendered often).
       root.addEventListener("wheel", (event) => this._onOverlayWheel(event), { passive: false });
@@ -1453,7 +1470,7 @@ class FrameArtBrowser extends HTMLElement {
           <strong class="ttl">${this._esc(item.name)}</strong>
           <button class="close round" data-act="close-light" title="Close">✕</button>
         </div>
-        <img class="big" src="${this._esc(item.full || item.thumb)}" alt="${this._esc(item.name)}">
+        ${this._cropHtml(item)}
         <div class="row">
           <button class="pill" data-act="fav" data-id="${this._esc(item.id)}">${item.fav ? "♥ Unfavorite" : "♡ Favorite"}</button>
           <button class="pill" data-act="tv" data-id="${this._esc(item.id)}">▣ Send to Frame</button>
@@ -1482,7 +1499,186 @@ class FrameArtBrowser extends HTMLElement {
     </div>`;
   }
 
+  // ---- smart crop (2.0.4) ----
+  // The index gives each item the frame's crop decision ({kind, window} as
+  // fractions). The popup draws the 16:9 window over the image; on the
+  // library primary, in Smart fit, it can be dragged along its free axis
+  // (pointer or arrow keys) and saved with set_crop.
+
+  _cropEditable(item) {
+    const frame = this._index && this._index.frame ? this._index.frame : {};
+    return !!(frame.crop_edit && frame.fit === "smart" && item && item.crop && item.crop.kind !== "resize");
+  }
+
+  _defaultCropWindow(item) {
+    const ratio = 16 / 9;
+    if (item.width / item.height > ratio) {
+      const w = (item.height * ratio) / item.width;
+      return [(1 - w) / 2, 0, (1 + w) / 2, 1].map((v) => this._round(v));
+    }
+    const h = (item.width / ratio) / item.height;
+    return [0, (1 - h) / 2, 1, (1 + h) / 2].map((v) => this._round(v));
+  }
+
+  _cropWindowFor(item) {
+    if (this._cropEdit && this._cropEdit.id === item.id) return this._cropEdit.window;
+    return item.crop && item.crop.kind === "crop" && Array.isArray(item.crop.window) ? item.crop.window : null;
+  }
+
+  _round(v) {
+    return Math.round(v * 1e6) / 1e6;
+  }
+
+  // Shift a window by fractions, along its free axis only, kept in the image.
+  _moveCropWindow(w, dx, dy) {
+    const clamp = (start, size, d) => Math.min(Math.max(start + d, 0), 1 - size);
+    const width = w[2] - w[0];
+    const height = w[3] - w[1];
+    if (width < 1 - 1e-6) {
+      const x = clamp(w[0], width, dx);
+      return [x, w[1], x + width, w[3]].map((v) => this._round(v));
+    }
+    const y = clamp(w[1], height, dy);
+    return [w[0], y, w[2], y + height].map((v) => this._round(v));
+  }
+
+  _cropStyle(w) {
+    const pct = (v) => `${(Number(v) * 100).toFixed(4)}%`;
+    return { left: pct(w[0]), top: pct(w[1]), width: pct(w[2] - w[0]), height: pct(w[3] - w[1]) };
+  }
+
+  _cropHtml(item) {
+    const img = `<img class="big" src="${this._esc(item.full || item.thumb)}" alt="${this._esc(item.name)}">`;
+    const width = Number(item.width);
+    const height = Number(item.height);
+    if (!item.crop || !(width > 0) || !(height > 0)) return img;
+    const editable = this._cropEditable(item);
+    const win = this._cropWindowFor(item);
+    let overlay = "";
+    if (win) {
+      const s = this._cropStyle(win);
+      const attrs = editable ? ' tabindex="0" role="slider" aria-label="Crop: drag, or use the arrow keys"' : "";
+      overlay = `<div class="cropwin${editable ? "" : " ro"}"${attrs} style="left:${s.left};top:${s.top};width:${s.width};height:${s.height}"></div>`;
+    }
+    const kind = item.crop.kind;
+    let note;
+    if (kind === "blur" && !win) note = "Shown whole with blurred sides.";
+    else if (kind === "letterbox") note = "Shown whole with black bars (Image fit: Fit).";
+    else if (kind === "resize") note = "Fills the screen (16:9).";
+    else note = editable ? "Drag the frame to choose what the TV shows." : "The TV shows the framed part.";
+    const id = this._esc(item.id);
+    let buttons = "";
+    if (editable) {
+      buttons = [
+        win ? `<button class="pill small" data-act="crop-save" data-id="${id}">Save crop</button>`
+          : `<button class="pill small" data-act="crop-start" data-id="${id}">Crop instead</button>`,
+        `<button class="pill small" data-act="crop-whole" data-id="${id}">Show whole</button>`,
+        item.focus_source === "manual" ? `<button class="pill small" data-act="crop-reset" data-id="${id}">Reset to AI</button>` : "",
+      ].join("");
+    }
+    return `<div class="cropbox" style="--crop-ratio: ${width} / ${height}">${img}${overlay}</div>
+        <div class="cropnote">${this._esc(note)}</div>
+        ${buttons ? `<div class="row croprow">${buttons}</div>` : ""}`;
+  }
+
+  _rerenderLightbox() {
+    const old = this.shadowRoot.querySelector('[data-panel="lightbox"]');
+    const tpl = document.createElement("template");
+    tpl.innerHTML = this._lightboxHtml();
+    const node = tpl.content.firstElementChild;
+    if (!node) return;
+    if (old) old.replaceWith(node);
+    else this.shadowRoot.appendChild(node);
+  }
+
+  _applyCropStyle(el, w) {
+    if (!el || !el.style) return;
+    Object.assign(el.style, this._cropStyle(w));
+  }
+
+  // Returns true when the event belonged to the crop editor.
+  _onCropPointerDown(event) {
+    const target = event.target;
+    const win = target && target.closest ? target.closest(".cropwin") : null;
+    if (!win) return false;
+    const item = this._lightbox;
+    if (!item || !this._cropEditable(item)) return true;
+    const box = win.closest(".cropbox");
+    const window = this._cropWindowFor(item);
+    if (!box || !window) return true;
+    this._cropDrag = {
+      el: win,
+      rect: box.getBoundingClientRect(),
+      x: event.clientX,
+      y: event.clientY,
+      start: window,
+    };
+    this._cropEdit = { id: item.id, window };
+    if (win.setPointerCapture && event.pointerId !== undefined) {
+      try { win.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+    }
+    if (event.preventDefault) event.preventDefault();
+    return true;
+  }
+
+  _onCropPointerMove(event) {
+    const drag = this._cropDrag;
+    if (!drag || !this._lightbox) return;
+    const dx = drag.rect.width ? (event.clientX - drag.x) / drag.rect.width : 0;
+    const dy = drag.rect.height ? (event.clientY - drag.y) / drag.rect.height : 0;
+    const window = this._moveCropWindow(drag.start, dx, dy);
+    this._cropEdit = { id: this._lightbox.id, window };
+    this._applyCropStyle(drag.el, window);
+    if (event.preventDefault) event.preventDefault();
+  }
+
+  _onCropPointerUp() {
+    if (!this._cropDrag) return false;
+    this._cropDrag = null;
+    return true;
+  }
+
+  _onCropKey(event) {
+    const target = event.target;
+    const win = target && target.closest ? target.closest(".cropwin") : null;
+    const item = this._lightbox;
+    if (!win || !item || !this._cropEditable(item)) return;
+    const step = 0.02;
+    const moves = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+    const move = moves[event.key];
+    const window = this._cropWindowFor(item);
+    if (!move || !window) return;
+    event.preventDefault();
+    const next = this._moveCropWindow(window, move[0], move[1]);
+    this._cropEdit = { id: item.id, window: next };
+    this._applyCropStyle(win, next);
+  }
+
+  _saveCrop(action, id) {
+    const item = this._index && this._index.items.find((i) => i.id === id);
+    if (!item || !this._hass) return;
+    const data = { name: id, action };
+    if (action === "crop") {
+      const window = this._cropWindowFor(item);
+      if (!window) return;
+      data.crop = window.slice();
+    }
+    const done = { crop: "Crop saved", whole: "Shown whole", reset: "Back to the AI crop" }[action];
+    Promise.resolve()
+      .then(() => this._hass.callService(DOMAIN, "set_crop", data))
+      .then(
+        () => {
+          this._cropEdit = null;
+          this._flasher(`${done}; the Frame updates the next time it shows this image`, 4000);
+          this._scheduleRefresh();
+        },
+        (err) => this._flasher(`Crop failed: ${this._errorText(err)}`, 4000),
+      );
+  }
+
   _openLightbox(item) {
+    if (!this._cropEdit || this._cropEdit.id !== item.id) this._cropEdit = null;
+    this._cropDrag = null;
     this._lightbox = item;
     this._syncScrollLock();
     this._applyOk = "";
@@ -1591,6 +1787,8 @@ class FrameArtBrowser extends HTMLElement {
   }
 
   _closeLightbox() {
+    this._cropEdit = null;
+    this._cropDrag = null;
     this._lightbox = null;
     this._syncScrollLock();
     this._applyOk = "";
@@ -1644,6 +1842,14 @@ class FrameArtBrowser extends HTMLElement {
       if (act === "tag") { this._view = button.dataset.tag; this._visible = this._config.page_size; this._render(); return; }
       if (act === "close-panel") { this._view = null; this._render(); return; }
       if (act === "close-light") { this._closeLightbox(); return; }
+      if (act === "crop-start" && this._lightbox) {
+        this._cropEdit = { id: this._lightbox.id, window: this._defaultCropWindow(this._lightbox) };
+        this._rerenderLightbox();
+        return;
+      }
+      if (act === "crop-save") { this._saveCrop("crop", button.dataset.id); return; }
+      if (act === "crop-whole") { this._saveCrop("whole", button.dataset.id); return; }
+      if (act === "crop-reset") { this._saveCrop("reset", button.dataset.id); return; }
       if (act === "refresh") { this._load(); return; }
       if (act === "retry") { this._load(); return; }
       if (act === "more") { this._visible += this._config.page_size; this._render(); return; }
