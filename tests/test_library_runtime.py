@@ -425,7 +425,8 @@ async def test_migrate_v3_frame_gets_kind(hass):
     # The library split itself is covered in test_migration_v4.py.
     assert entry.data[CONF_KIND] == KIND_FRAME
     assert entry.data["host"] == "h"
-    assert entry.options == {"a": 1}
+    # 4.2 (2.0.4): the old default fit (crop) becomes smart.
+    assert entry.options == {"a": 1, "resize_mode": "smart"}
 
 
 def test_keys_roundtrip():
