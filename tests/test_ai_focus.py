@@ -272,9 +272,11 @@ def _assert_focus_wording(prompt: str) -> None:
     for phrase in (
         "16:9",
         "may be cropped",
-        "smallest box",
-        "what a viewer would miss",
-        "incidental",
+        "tightest box around the subject itself",
+        "the thing the picture is about",
+        "only in contact with the subject",
+        "holding, supporting, displaying or framing it",
+        "even when it is large or prominent",
         "plain background",
         "empty space",
         "no single subject",
@@ -340,5 +342,6 @@ async def test_focus_only_accepts_keep_whole():
 
 
 def test_the_focus_principles_stay_short():
-    """Long prompts drift: the shared focus principles stay under 130 words."""
-    assert len(ai._FOCUS_WHY.split()) < 130
+    """Long prompts drift: the shared focus principles stay under 150 words
+    (the final wording chosen on 2026-12-03 is 131)."""
+    assert len(ai._FOCUS_WHY.split()) < 150

@@ -81,13 +81,14 @@ FOCUS_MAX_EDGE = 1536
 # General principles only: no example that matches a particular image
 # (a named example is followed literally). Kept short: long prompts drift.
 _FOCUS_WHY = (
-    "This picture will be shown on a 16:9 TV and may be cropped. Return the "
-    "smallest box that contains what the picture is about: what a viewer would "
-    "miss if it were cut off. Leave out supporting or incidental parts "
-    "(whatever holds, frames or surrounds the subject), plain background and "
-    "empty space, unless they are part of the point of the picture. If there is "
-    "no single subject (a texture, pattern or wide scene), return the region "
-    "with the most visual interest, or the whole image if it is uniform. "
+    "This picture will be shown on a 16:9 TV and may be cropped. "
+    "Return the tightest box around the subject itself: the thing the picture is "
+    "about. Anything that is only in contact with the subject (holding, "
+    "supporting, displaying or framing it) is not part of the subject; leave it "
+    "out even when it is large or prominent. Leave out plain background and empty "
+    "space. If there is no single subject (a texture, pattern or wide scene), "
+    "return the region with the most visual interest, or the whole image if it is "
+    "uniform. "
     "keep_whole: true only for a composed artwork to show "
     "uncropped (a painting, drawing, illustration, poster, or anything with text "
     "or a signature near the edges); false for photographs, textures, patterns "
