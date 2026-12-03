@@ -218,19 +218,17 @@ def place(width: Any, height: Any, focus: dict | None, mode: str) -> Placement:
             return Placement("crop", _window(width, height, centre))
     if _ratio_matches(width, height):
         return Placement("resize", None)
+    if focus and focus.get("keep_whole"):
+        # An artwork is never cropped, whatever its box (decision 2026-12-03);
+        # only a manual crop (handled above) overrides this.
+        return Placement("blur", None)
     box = focus.get("box") if focus else None
     if box:
+        # The largest 16:9 window centred on the box, clamped. A box too big
+        # for it (textures, patterns, scenes) is trimmed, which is accepted.
         x0, y0, x1, y1 = box
-        window = _window(width, height, (x0 + x1) / 2 if _trims_x(width, height) else (y0 + y1) / 2)
-        if _trims_x(width, height):
-            fits = x1 - x0 <= window[2] - window[0] + 1e-9
-        else:
-            fits = y1 - y0 <= window[3] - window[1] + 1e-9
-        if fits or not focus.get("keep_whole"):
-            # A box too big for 16:9 is still cropped around its centre
-            # (textures, patterns, scenes); only a kept-whole artwork blurs.
-            return Placement("crop", window)
-        return Placement("blur", None)
+        centre = (x0 + x1) / 2 if _trims_x(width, height) else (y0 + y1) / 2
+        return Placement("crop", _window(width, height, centre))
     window = _window(width, height, 0.5)
     trim = 1.0 - ((window[2] - window[0]) if _trims_x(width, height) else (window[3] - window[1]))
     return Placement("crop", window) if trim <= MAX_BLIND_TRIM else Placement("blur", None)

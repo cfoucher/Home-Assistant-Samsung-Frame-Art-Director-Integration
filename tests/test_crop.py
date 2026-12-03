@@ -229,9 +229,9 @@ def test_box_too_big_crops_centred_unless_keep_whole():
     # An artwork stays whole.
     art = {"box": FULL, "source": "ai", "keep_whole": True}
     assert place(3000, 2160, art, "smart") == Placement("blur", None)
-    # keep_whole changes nothing when the box fits.
+    # An artwork is never cropped, even when its box would fit (decision 2026-12-03).
     fits = {"box": [0.317, 0.0, 0.692, 0.706], "source": "ai", "keep_whole": True}
-    assert place(3000, 2160, fits, "smart").kind == "crop"
+    assert place(3000, 2160, fits, "smart") == Placement("blur", None)
 
 
 def test_keep_whole_leaves_the_other_rules_alone():
@@ -264,3 +264,22 @@ def test_keep_whole_parsing_and_conversion():
     manual = crop.manual_focus(stored, window=[0, 0.1, 1, 0.9], at="t2")
     assert manual["keep_whole"] is True
     assert crop.reset_focus(manual)["keep_whole"] is True
+
+
+def test_keep_whole_always_shows_the_whole_artwork():
+    """keep_whole: blurred sides, or a plain resize near 16:9; whatever the box."""
+    small_box = {"box": [0.4, 0.4, 0.6, 0.6], "source": "ai", "keep_whole": True}
+    # The Hubert Robert case: 3840x1659 lost ~23% of its width to a fitting box.
+    assert place(3840, 1659, small_box, "smart") == Placement("blur", None)
+    assert place(2333, 2160, small_box, "smart") == Placement("blur", None)
+    assert place(3820, 2160, small_box, "smart") == Placement("resize", None)  # within 1%
+    no_box = {"source": "ai", "keep_whole": True, "box": [0.0, 0.0, 1.0, 1.0]}
+    assert place(3500, 2160, no_box, "smart") == Placement("blur", None)  # even at 8.8% trim
+    # A manual crop still overrides it; Crop and Fit modes keep their behaviour.
+    manual = {**small_box, "source": "manual", "crop": [0.0, 0.0, 0.6, 1.0]}
+    assert place(3840, 1659, manual, "smart").kind == "crop"
+    assert place(3840, 1659, small_box, "crop").kind == "crop"
+    assert place(3840, 1659, small_box, "fit").kind == "letterbox"
+    # keep_whole false: unchanged (fitting box crops around it).
+    photo = {**small_box, "keep_whole": False}
+    assert place(3840, 1659, photo, "smart").kind == "crop"
