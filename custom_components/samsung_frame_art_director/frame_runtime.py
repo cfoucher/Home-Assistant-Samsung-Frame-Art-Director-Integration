@@ -306,8 +306,8 @@ class FrameRuntime:
         mode = getattr(self.client, "resize_mode", None)
         return mode if mode in crop_mod.MODES else crop_mod.MODE_SMART
 
-    async def _crops(self, names) -> dict[str, tuple[crop_mod.Placement, str]]:
-        """(placement, fingerprint) per name whose size the library knows.
+    async def _crops(self, names) -> dict[str, tuple[crop_mod.Placement, str, bool]]:
+        """(placement, fingerprint, legacy-current) per name whose size the library knows.
 
         Names with an unknown size are absent: their upload is fitted from
         the pixels and carries no fingerprint.
@@ -322,14 +322,15 @@ class FrameRuntime:
                 replica.ensure_replica_schema(conn)
                 return [replica.row(conn, name) for name in wanted]
 
-        result: dict[str, tuple[crop_mod.Placement, str]] = {}
+        result: dict[str, tuple[crop_mod.Placement, str, bool]] = {}
         for row in await self.hass.async_add_executor_job(_read):
             if not row or not isinstance(row.get("width"), int) or not isinstance(row.get("height"), int):
                 continue
             placement = crop_mod.place(
                 row["width"], row["height"], crop_mod.parse_focus(row.get("focus")), mode
             )
-            result[row["name"]] = (placement, crop_mod.fingerprint(placement, mode))
+            legacy = crop_mod.legacy_current(placement, mode, row["width"], row["height"])
+            result[row["name"]] = (placement, crop_mod.fingerprint(placement, mode), legacy)
         return result
 
     async def _uploads(self) -> tuple[dict[str, str], list[tuple[str, str]]]:
@@ -344,8 +345,8 @@ class FrameRuntime:
         fresh: dict[str, str] = {}
         stale: list[tuple[str, str]] = []
         for name, content_id, crop_fp in rows:
-            placement, wanted = crops.get(name, (None, None))
-            if crop_fp == wanted or (crop_fp is None and crop_mod.legacy_current(placement)):
+            _placement, wanted, legacy = crops.get(name, (None, None, True))
+            if crop_fp == wanted or (crop_fp is None and legacy):
                 fresh[name] = content_id
             else:
                 stale.append((name, content_id))
@@ -357,10 +358,11 @@ class FrameRuntime:
 
     async def _upload_kwargs(self, name: str) -> dict[str, Any]:
         """The crop for an upload of ``name`` (nothing when its size is unknown)."""
-        placement, crop_fp = (await self._crops([name])).get(name, (None, None))
+        placement, crop_fp, legacy = (await self._crops([name])).get(name, (None, None, True))
         if placement is None:
             return {}
-        return {"placement": placement, "crop_fp": crop_fp}
+        # A pre-2.0.4 copy with the same pixels may be reused (see _uploads).
+        return {"placement": placement, "crop_fp": crop_fp, "accept_legacy": legacy}
 
     async def _cached_path(self, name: str, fetch: bool = True):
         """The cache path for ``name``, fetching it first when allowed; else None."""

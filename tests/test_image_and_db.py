@@ -1296,3 +1296,33 @@ async def test_upload_reuses_only_a_copy_with_the_same_crop(hass, tmp_path):
     with pytest.raises(ArtworkDecodeError):
         await client.async_upload_image(b"x", source_file=source, crop_fp="other")
     assert seen == []
+
+
+async def test_reuse_accepts_a_legacy_row_when_told_and_track_keeps_the_fingerprint(hass, tmp_path):
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(tmp_path / "art_library_y.db"))
+    await client.async_initialize_database()
+    source = "/media/frameart_cache/b.jpg"
+    await client.async_track_art("MY_LEGACY", source_file=source)  # pre-2.0.4: no fingerprint
+    seen = []
+
+    async def select(ids, **_kwargs):
+        seen.append(list(ids))
+        return ids[0]
+
+    client._async_select_image_id = select
+    assert await client.async_upload_image(b"x", source_file=source, crop_fp="fp1", accept_legacy=True) == "MY_LEGACY"
+    assert seen == [["MY_LEGACY"]]
+
+    def fp(content_id):
+        with client._get_db() as conn:
+            return conn.execute("SELECT crop_fp FROM art_library WHERE content_id = ?", (content_id,)).fetchone()[0]
+
+    # Reused with a fingerprint: it is written, not merged with COALESCE.
+    assert fp("MY_LEGACY") == "fp1"
+    # A plain select re-tracks without a fingerprint: it is kept.
+    await client.async_track_art("MY_LEGACY")
+    assert fp("MY_LEGACY") == "fp1"
+    # An explicit None is written as is.
+    await client.async_track_art("MY_LEGACY", crop_fp=None)
+    assert fp("MY_LEGACY") is None

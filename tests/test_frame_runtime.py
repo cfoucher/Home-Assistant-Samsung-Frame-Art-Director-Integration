@@ -1110,3 +1110,57 @@ async def test_trim_deletes_stale_crop_copies_but_not_the_one_on_screen(
     plan = await frame._plan()
     assert plan.upload == ["a.jpg"]  # the stale a.jpg needs a fresh copy
     assert plan.delete == ["MY_B_STALE"]  # the stale copy showing now stays
+
+
+# -- review fixes: pre-2.0.4 uploads whose pixels would not change ------------------
+
+
+@pytest.mark.parametrize(
+    ("size", "mode", "fresh"),
+    [
+        ((3500, 2160), "smart", True),  # 8.8% trim, no focus: the old centre crop
+        ((3500, 2160), "crop", True),
+        ((3000, 2160), "fit", True),  # the old letterbox
+        ((3000, 2160), "smart", False),  # now blurred sides: different pixels
+    ],
+)
+async def test_legacy_upload_is_current_when_the_pixels_would_match(
+    hass, frame, tv, library, replica_path, size, mode, fresh
+):
+    tv.resize_mode = mode
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", *size)
+    _upload_row(frame, "b.jpg", "MY_LEGACY", None)
+    current, stale = await frame._uploads()
+    assert ("b.jpg" in current) is fresh
+    assert (("b.jpg", "MY_LEGACY") in stale) is not fresh
+
+
+async def test_live_mix_does_not_reupload_the_8_9_percent_images(hass, frame, tv, replica_path):
+    """487 images at 3500x2160 (no focus yet) keep their pre-2.0.4 uploads."""
+    tv.resize_mode = "smart"
+    names = [f"t{i:03d}.jpg" for i in range(487)]
+    with closing(sqlite3.connect(replica_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO replica (name, tags, processed_at, width, height, revision) VALUES (?, '', '2026', 3500, 2160, 1)",
+            [(name,) for name in names],
+        )
+        conn.execute("INSERT INTO replica (name, tags, processed_at, width, height, revision) VALUES ('blur.jpg', '', '2026', 3000, 2160, 1)")
+    with closing(sqlite3.connect(frame.db_path)) as conn, conn:
+        frame_store.ensure_frame_schema(conn)
+        conn.executemany(
+            "INSERT INTO art_library (content_id, created_at, on_tv, name) VALUES (?, '2026', 1, ?)",
+            [(f"MY_{i}", name) for i, name in enumerate([*names, "blur.jpg"])],
+        )
+    current, stale = await frame._uploads()
+    assert len(current) == 487 and "blur.jpg" not in current
+    assert stale == [("blur.jpg", "MY_487")]
+
+
+async def test_legacy_current_upload_passes_accept_legacy(hass, frame, tv, library, replica_path):
+    tv.resize_mode = "smart"
+    _replica_shape(replica_path, "b.jpg", 3500, 2160)
+    kwargs = await frame._upload_kwargs("b.jpg")
+    assert kwargs["accept_legacy"] is True
+    _replica_shape(replica_path, "b.jpg", 3000, 2160)
+    assert (await frame._upload_kwargs("b.jpg"))["accept_legacy"] is False

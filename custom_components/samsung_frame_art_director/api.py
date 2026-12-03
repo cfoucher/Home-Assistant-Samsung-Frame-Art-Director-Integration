@@ -12,7 +12,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import crop as crop_mod
 from . import frame_store, io_abort, library_db
@@ -42,6 +42,9 @@ except Exception:
     pass
 
 _LOGGER = logging.getLogger(__name__)
+
+# async_track_art: keep the stored crop fingerprint (a plain select re-tracks).
+_KEEP: Any = object()
 
 CONNECTION_ATTEMPT_TIMEOUT_SECONDS = 10
 # The tokenless REST endpoint only has to answer, so it gets a shorter
@@ -827,9 +830,13 @@ class SamsungFrameClient:
         content_id: str,
         tags: str | None = None,
         source_file: str | None = None,
-        crop_fp: str | None = None,
+        crop_fp: Any = _KEEP,
     ) -> None:
-        """Track an upload in the local DB (tags, source file, crop fingerprint)."""
+        """Track an upload in the local DB (tags, source file, crop fingerprint).
+
+        `crop_fp` is written as given (None too) by the upload paths. When it
+        is not passed (re-tracking a plain select), the stored one is kept.
+        """
         if not self._db_path or not content_id:
             return
         if source_file:
@@ -840,6 +847,7 @@ class SamsungFrameClient:
             )
         
         await self._ensure_db()
+        keep = crop_fp is _KEEP
 
         def _track():
             from datetime import datetime
@@ -861,9 +869,9 @@ class SamsungFrameClient:
                             tags = COALESCE(excluded.tags, art_library.tags),
                             source_file = COALESCE(excluded.source_file, art_library.source_file),
                             name = COALESCE(excluded.name, art_library.name),
-                            crop_fp = COALESCE(excluded.crop_fp, art_library.crop_fp)
+                            crop_fp = CASE WHEN ? THEN art_library.crop_fp ELSE excluded.crop_fp END
                         """,
-                        (content_id, now_ts, now_ts, tags, source_file, name, crop_fp),
+                        (content_id, now_ts, now_ts, tags, source_file, name, None if keep else crop_fp, keep),
                     )
                     conn.commit()
             except Exception as e:
@@ -1943,6 +1951,7 @@ class SamsungFrameClient:
         select: bool = True,
         placement: crop_mod.Placement | None = None,
         crop_fp: str | None = None,
+        accept_legacy: bool = False,
     ) -> str | None:
         """Upload an image, select it, and return the TV content ID.
 
@@ -1970,10 +1979,11 @@ class SamsungFrameClient:
                             """
                             SELECT content_id
                             FROM art_library
-                            WHERE source_file = ? AND crop_fp IS ?
+                            WHERE source_file = ?
+                              AND (crop_fp IS ? OR (? AND crop_fp IS NULL))
                             ORDER BY COALESCE(last_displayed_at, created_at) DESC
                             """,
-                            (source_file, crop_fp),
+                            (source_file, crop_fp, bool(accept_legacy)),
                         ).fetchall()
                     return [str(row[0]) for row in rows]
                 except Exception as err:  # noqa: BLE001

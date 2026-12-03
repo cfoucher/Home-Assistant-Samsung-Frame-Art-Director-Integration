@@ -226,13 +226,30 @@ def place(width: Any, height: Any, focus: dict | None, mode: str) -> Placement:
     return Placement("crop", window) if trim <= MAX_BLIND_TRIM else Placement("blur", None)
 
 
-def legacy_current(placement: Placement | None) -> bool:
-    """Whether an upload made before 2.0.4 (no fingerprint) still looks right.
+def legacy_current(
+    placement: Placement | None,
+    mode: str | None = None,
+    width: Any = None,
+    height: Any = None,
+) -> bool:
+    """Whether an upload made before 2.0.4 (no fingerprint) has today's pixels.
 
-    True when the decision cannot depend on the fit mode or a focus: a plain
-    resize of a 16:9 image, or an image whose size is unknown.
+    Before 2.0.4 a frame either centre-cropped (Crop) or letterboxed (Fit).
+    True when today's decision draws the same: a plain resize, an unknown
+    size, a letterbox in Fit, or the centre window in Smart or Crop.
     """
-    return placement is None or placement.kind == "resize"
+    if placement is None or placement.kind == "resize":
+        return True
+    if placement.kind == "letterbox":
+        return mode == MODE_FIT
+    if placement.kind != "crop" or mode not in (MODE_SMART, MODE_CROP):
+        return False
+    if placement.window is None:
+        return True
+    if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+        return False
+    centre = _window(width, height, 0.5)
+    return all(abs(a - b) <= 1e-6 for a, b in zip(placement.window, centre, strict=True))
 
 
 def fingerprint(placement: Placement, mode: str) -> str:
