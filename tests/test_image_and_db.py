@@ -1265,3 +1265,34 @@ def test_unknown_resize_mode_falls_back_to_smart(hass):
     for mode, expected in (("fit", "fit"), ("crop", "crop"), ("SMART", "smart"), ("bogus", "smart")):
         client.set_resize_mode(mode)
         assert client.resize_mode == expected
+
+
+async def test_upload_reuses_only_a_copy_with_the_same_crop(hass, tmp_path):
+    """2.0.4: a source uploaded with another crop is not reused."""
+    from custom_components.samsung_frame_art_director.api import ArtworkDecodeError
+
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_db_path(str(tmp_path / "art_library_x.db"))
+    await client.async_initialize_database()
+    source = "/media/frameart_cache/a.jpg"
+    await client.async_track_art("MY_OLD", source_file=source, crop_fp="old")
+    await client.async_track_art("MY_NEW", source_file=source, crop_fp="new")
+    seen = []
+
+    async def select(ids, **_kwargs):
+        seen.append(list(ids))
+        return ids[0]
+
+    client._async_select_image_id = select
+    assert await client.async_upload_image(b"x", source_file=source, crop_fp="new") == "MY_NEW"
+    assert seen == [["MY_NEW"]]
+
+    seen.clear()
+
+    async def no_decode(*_args, **_kwargs):
+        raise ArtworkDecodeError("stop before the TV")
+
+    client.async_preprocess_image = no_decode
+    with pytest.raises(ArtworkDecodeError):
+        await client.async_upload_image(b"x", source_file=source, crop_fp="other")
+    assert seen == []

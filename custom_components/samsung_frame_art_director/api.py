@@ -822,8 +822,14 @@ class SamsungFrameClient:
 
 
 
-    async def async_track_art(self, content_id: str, tags: str | None = None, source_file: str | None = None) -> None:
-        """Track a new upload in the local DB with optional tags and source_file."""
+    async def async_track_art(
+        self,
+        content_id: str,
+        tags: str | None = None,
+        source_file: str | None = None,
+        crop_fp: str | None = None,
+    ) -> None:
+        """Track an upload in the local DB (tags, source file, crop fingerprint)."""
         if not self._db_path or not content_id:
             return
         if source_file:
@@ -846,17 +852,18 @@ class SamsungFrameClient:
                     # Upsert: if exists, just update last_displayed, on_tv, tags, and source_file
                     conn.execute(
                         """
-                        INSERT INTO art_library (content_id, created_at, last_displayed_at, on_tv, tags, source_file, name)
-                        VALUES (?, ?, ?, 1, ?, ?, ?)
+                        INSERT INTO art_library (content_id, created_at, last_displayed_at, on_tv, tags, source_file, name, crop_fp)
+                        VALUES (?, ?, ?, 1, ?, ?, ?, ?)
                         ON CONFLICT(content_id) DO UPDATE SET
                             last_displayed_at = excluded.last_displayed_at,
                             on_tv = 1,
                             deleted_at = NULL,
                             tags = COALESCE(excluded.tags, art_library.tags),
                             source_file = COALESCE(excluded.source_file, art_library.source_file),
-                            name = COALESCE(excluded.name, art_library.name)
+                            name = COALESCE(excluded.name, art_library.name),
+                            crop_fp = COALESCE(excluded.crop_fp, art_library.crop_fp)
                         """,
-                        (content_id, now_ts, now_ts, tags, source_file, name),
+                        (content_id, now_ts, now_ts, tags, source_file, name, crop_fp),
                     )
                     conn.commit()
             except Exception as e:
@@ -1934,6 +1941,8 @@ class SamsungFrameClient:
         source_file: str | None = None,
         tags: str | None = None,
         select: bool = True,
+        placement: crop_mod.Placement | None = None,
+        crop_fp: str | None = None,
     ) -> str | None:
         """Upload an image, select it, and return the TV content ID.
 
@@ -1961,10 +1970,10 @@ class SamsungFrameClient:
                             """
                             SELECT content_id
                             FROM art_library
-                            WHERE source_file = ?
+                            WHERE source_file = ? AND crop_fp IS ?
                             ORDER BY COALESCE(last_displayed_at, created_at) DESC
                             """,
-                            (source_file,),
+                            (source_file, crop_fp),
                         ).fetchall()
                     return [str(row[0]) for row in rows]
                 except Exception as err:  # noqa: BLE001
@@ -1992,6 +2001,7 @@ class SamsungFrameClient:
                     selected_content_id,
                     tags=tags,
                     source_file=source_file,
+                    crop_fp=crop_fp,
                 )
                 _LOGGER.info(
                     "Upload: reused existing content_id=%s for source=%s on host=%s",
@@ -2015,7 +2025,7 @@ class SamsungFrameClient:
                 return existing_content_id
 
         try:
-            processed = await self.async_preprocess_image(image_bytes)
+            processed = await self.async_preprocess_image(image_bytes, placement=placement)
         except Exception as err:  # noqa: BLE001 - local decode, never the TV
             # Pillow's UnidentifiedImageError is an OSError; callers must not
             # mistake a bad file for a TV that stopped answering.
@@ -2123,6 +2133,7 @@ class SamsungFrameClient:
                             res,
                             tags=tags,
                             source_file=source_file,
+                            crop_fp=crop_fp,
                         )
                         return str(res)
                     if res:
@@ -2130,6 +2141,7 @@ class SamsungFrameClient:
                             res,
                             tags=tags,
                             source_file=source_file,
+                            crop_fp=crop_fp,
                         )
                         try:
                             uploaded_content_id = str(res)

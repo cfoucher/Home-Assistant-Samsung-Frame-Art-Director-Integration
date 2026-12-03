@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import random
 import sqlite3
 import sys
@@ -1006,3 +1007,106 @@ async def test_wrap_reshuffle_keeps_new_order_when_the_skip_walk_lands_later(has
     assert _saved(frame) == Playlist(expected.names, 1)
     assert _shown(frame) == [second]
     tv.async_select_content.assert_awaited_once_with(f"MY_{second[0].upper()}", "none")
+
+
+# -- smart crop: the upload fingerprint (2.0.4) -----------------------------------
+
+from custom_components.samsung_frame_art_director import crop as crop_mod  # noqa: E402
+
+NARROW_FOCUS = {"box": [0.3, 0.0, 0.7, 0.7], "source": "ai"}
+
+
+def _replica_shape(replica_path, name, width, height, focus=None):
+    with closing(sqlite3.connect(replica_path)) as conn, conn:
+        conn.execute(
+            "UPDATE replica SET width = ?, height = ?, focus = ? WHERE name = ?",
+            (width, height, json.dumps(focus) if focus else None, name),
+        )
+
+
+def _upload_row(frame, name, content_id, crop_fp):
+    with closing(sqlite3.connect(frame.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO art_library (content_id, created_at, on_tv, source_file, name, crop_fp) "
+            "VALUES (?, '2026-01-01', 1, ?, ?, ?)",
+            (content_id, f"/media/frameart_cache/{name}", name, crop_fp),
+        )
+
+
+def _expected(width, height, focus, mode="smart"):
+    placement = crop_mod.place(width, height, focus, mode)
+    return placement, crop_mod.fingerprint(placement, mode)
+
+
+async def test_matching_crop_fingerprint_selects_without_upload(hass, frame, tv, library, replica_path):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", 3000, 2160, NARROW_FOCUS)
+    _placement, fp = _expected(3000, 2160, NARROW_FOCUS)
+    _upload_row(frame, "b.jpg", "MY_B", fp)
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+    tv.async_select_content.assert_awaited_once_with("MY_B", "none")
+    tv.async_upload_image.assert_not_awaited()
+
+
+async def test_changed_focus_reuploads_with_the_new_crop(hass, frame, tv, library, replica_path):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", 3000, 2160, NARROW_FOCUS)
+    _upload_row(frame, "b.jpg", "MY_OLD", "an-old-fingerprint")
+    _cache(library, "b.jpg", b"B-BYTES")
+    frame.fill_and_trim = AsyncMock()
+
+    assert await frame.tick() == TICK_DONE
+    tv.async_select_content.assert_not_awaited()
+    placement, fp = _expected(3000, 2160, NARROW_FOCUS)
+    call = tv.async_upload_image.await_args
+    assert call.args[0] == b"B-BYTES"
+    assert call.kwargs["placement"] == placement
+    assert call.kwargs["crop_fp"] == fp
+    assert frame.playlist().cursor == 1
+
+
+@pytest.mark.parametrize(
+    ("size", "fresh"),
+    [((3840, 2160), True), ((None, None), True), ((3000, 2160), False)],
+)
+async def test_pre_2_0_4_uploads_count_as_current_only_when_the_crop_cannot_differ(
+    hass, frame, tv, library, replica_path, size, fresh
+):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg"], 0)
+    _replica_shape(replica_path, "b.jpg", *size)
+    _upload_row(frame, "b.jpg", "MY_LEGACY", None)
+    _cache(library, "b.jpg", b"B")
+    frame.fill_and_trim = AsyncMock()
+
+    await frame.tick()
+    if fresh:
+        tv.async_select_content.assert_awaited_once_with("MY_LEGACY", "none")
+        tv.async_upload_image.assert_not_awaited()
+    else:
+        tv.async_select_content.assert_not_awaited()
+        tv.async_upload_image.assert_awaited_once()
+
+
+async def test_trim_deletes_stale_crop_copies_but_not_the_one_on_screen(
+    hass, frame, tv, library, replica_path
+):
+    tv.resize_mode = "smart"
+    await _set_playlist(frame, ["a.jpg", "b.jpg", "c.jpg"], 0)
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _replica_shape(replica_path, name, 3000, 2160, NARROW_FOCUS)
+    _placement, fp = _expected(3000, 2160, NARROW_FOCUS)
+    _upload_row(frame, "a.jpg", "MY_A_STALE_SHOWING", "old")
+    _upload_row(frame, "b.jpg", "MY_B_STALE", "old")
+    _upload_row(frame, "b.jpg", "MY_B_FRESH", fp)
+    _upload_row(frame, "c.jpg", "MY_C", fp)
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _cache(library, name, b"x")
+    # The cursor item's newest copy is what the TV shows, stale or not.
+    plan = await frame._plan()
+    assert plan.upload == ["a.jpg"]  # the stale a.jpg needs a fresh copy
+    assert plan.delete == ["MY_B_STALE"]  # the stale copy showing now stays

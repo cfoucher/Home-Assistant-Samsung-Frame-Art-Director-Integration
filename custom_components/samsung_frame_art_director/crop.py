@@ -215,6 +215,15 @@ def place(width: Any, height: Any, focus: dict | None, mode: str) -> Placement:
     return Placement("crop", window) if trim <= MAX_BLIND_TRIM else Placement("blur", None)
 
 
+def legacy_current(placement: Placement | None) -> bool:
+    """Whether an upload made before 2.0.4 (no fingerprint) still looks right.
+
+    True when the decision cannot depend on the fit mode or a focus: a plain
+    resize of a 16:9 image, or an image whose size is unknown.
+    """
+    return placement is None or placement.kind == "resize"
+
+
 def fingerprint(placement: Placement, mode: str) -> str:
     """A short stable id of the decision; a different one means re-upload."""
     window = None if placement.window is None else [round(v, 4) for v in placement.window]

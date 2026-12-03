@@ -70,27 +70,43 @@ def plan_tv(
     uploaded: dict[str, str],
     current_content_id: str | None,
     favorites: set[str],
+    stale: Iterable[tuple[str, str]] = (),
 ) -> TvPlan:
     """Plan the TV fill and trim for one frame.
 
-    ``uploaded`` maps names to the content IDs of uploads the integration
-    tracks on this TV. ``upload`` lists window names not yet uploaded, next
-    item first. ``delete`` lists tracked content IDs, sorted, whose name is
-    outside the window, that are not the image the TV shows now, and that are
-    not favourites. A favourite matches by name or by content ID.
+    ``uploaded`` maps names to the content IDs of current uploads the
+    integration tracks on this TV. ``upload`` lists window names not yet
+    uploaded, next item first. ``delete`` lists tracked content IDs, sorted,
+    whose name is outside the window, that are not the image the TV shows
+    now, and that are not favourites. A favourite matches by name or by
+    content ID.
+
+    ``stale`` (2.0.4) lists (name, content ID) of uploads made with an older
+    crop. They are deleted wherever their name is, except the current item's
+    (it may be on screen until the cursor moves), a favourite's last copy and
+    a content-ID favourite.
     """
     keep = tv_keep(p, cfg)
     keep_set = set(keep)
+    head = current(p)
     upload = [name for name in keep if name not in uploaded]
-    delete = sorted(
+    delete = {
         content_id
         for name, content_id in uploaded.items()
         if name not in keep_set
         and content_id != current_content_id
         and name not in favorites
         and content_id not in favorites
-    )
-    return TvPlan(upload=upload, delete=delete)
+    }
+    for name, content_id in stale:
+        if (
+            name != head
+            and content_id != current_content_id
+            and content_id not in favorites
+            and (name not in favorites or name in uploaded)
+        ):
+            delete.add(content_id)
+    return TvPlan(upload=upload, delete=sorted(delete))
 
 
 def needed_set(frames: list[tuple[Playlist, WindowConfig]]) -> list[str]:

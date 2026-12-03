@@ -81,6 +81,9 @@ def ensure_frame_schema(
         return
     if "name" not in columns:
         conn.execute("ALTER TABLE art_library ADD COLUMN name TEXT")
+    if "crop_fp" not in columns:
+        # 2.0.4: which crop decision an upload was made with (crop.fingerprint).
+        conn.execute("ALTER TABLE art_library ADD COLUMN crop_fp TEXT")
     missing = conn.execute(
         "SELECT content_id, source_file FROM art_library "
         "WHERE name IS NULL AND source_file IS NOT NULL AND source_file != ''"
@@ -176,6 +179,18 @@ def record_shown(conn: sqlite3.Connection, name: str, when: datetime) -> None:
     conn.execute(
         "INSERT INTO shown (name, shown_at) VALUES (?, ?)", (name, when.isoformat())
     )
+
+
+def uploads(conn: sqlite3.Connection) -> list[tuple[str, str, str | None]]:
+    """(name, content_id, crop_fp) of named uploads on the TV, oldest first."""
+    return [
+        (name, content_id, crop_fp)
+        for name, content_id, crop_fp in conn.execute(
+            "SELECT name, content_id, crop_fp FROM art_library "
+            "WHERE on_tv = 1 AND name IS NOT NULL "
+            "ORDER BY created_at, content_id"
+        )
+    ]
 
 
 def uploaded_by_name(conn: sqlite3.Connection) -> dict[str, str]:
