@@ -125,9 +125,13 @@ DEFAULT_ENABLE_ART_SETTINGS = True
 
 # Image preprocessing
 CONF_RESIZE_MODE = "resize_mode"
-RESIZE_MODE_CROP = "crop"   # scale-to-fill then center-crop (default; may trim edges)
+RESIZE_MODE_CROP = "crop"   # scale-to-fill then center-crop (may trim edges)
 RESIZE_MODE_FIT = "fit"     # scale-to-fit then pad (letterbox; preserves whole image)
-DEFAULT_RESIZE_MODE = RESIZE_MODE_CROP
+# 2.0.4: crop around the AI subject box (or a manual crop); show the whole
+# image with blurred sides when the subject cannot fit 16:9.
+RESIZE_MODE_SMART = "smart"
+RESIZE_MODES = (RESIZE_MODE_SMART, RESIZE_MODE_CROP, RESIZE_MODE_FIT)
+DEFAULT_RESIZE_MODE = RESIZE_MODE_SMART
 
 # Matte (the digital passe-partout border the Frame draws around art).
 # A matte id is "{style}_{color}" (e.g. "shadowbox_polar"), or "none".

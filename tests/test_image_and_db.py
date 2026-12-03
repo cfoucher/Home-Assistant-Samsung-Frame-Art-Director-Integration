@@ -1219,3 +1219,49 @@ async def test_library_hides_a_tracked_symlink_that_escapes_allowed_roots(
     )
 
     assert (await frame_client.async_get_library_data())["items"] == []
+
+
+# -- 2.0.4 smart crop ---------------------------------------------------------
+
+
+async def test_smart_mode_is_the_default_and_shows_a_narrow_image_whole(hass):
+    from custom_components.samsung_frame_art_director.const import DEFAULT_RESIZE_MODE
+
+    assert DEFAULT_RESIZE_MODE == "smart"
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_resize_mode("smart")
+    assert client.resize_mode == "smart"
+    # A white 3000x2160 image without focus trims 22%: blurred sides, not black bars.
+    buffer = io.BytesIO()
+    Image.new("RGB", (3000, 2160), (240, 240, 240)).save(buffer, "JPEG")
+    out = await client.async_preprocess_image(buffer.getvalue())
+    with Image.open(io.BytesIO(out)) as image:
+        assert image.size == (3840, 2160)
+        side = image.getpixel((30, 1080))
+        assert 60 < side[0] < 200
+
+
+async def test_preprocess_honours_a_given_placement(hass):
+    from custom_components.samsung_frame_art_director.crop import Placement
+
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    client.set_resize_mode("smart")
+    image = Image.new("RGB", (3000, 2160))
+    image.paste((255, 0, 0), (0, 0, 3000, 1080))
+    image.paste((0, 0, 255), (0, 1080, 3000, 2160))
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG")
+    # Bottom window (y 0.219..1): the red/blue edge (source y 0.5) lands at
+    # output row ~777; a centre or top window would put row 1000 in red.
+    window = (0.0, 1 - (3000 * 9 / 16) / 2160, 1.0, 1.0)
+    out = await client.async_preprocess_image(buffer.getvalue(), placement=Placement("crop", window))
+    with Image.open(io.BytesIO(out)) as result:
+        assert result.getpixel((1920, 1000))[2] > 200
+        assert result.getpixel((1920, 400))[0] > 200
+
+
+def test_unknown_resize_mode_falls_back_to_smart(hass):
+    client = SamsungFrameClient(hass, "1.2.3.4")
+    for mode, expected in (("fit", "fit"), ("crop", "crop"), ("SMART", "smart"), ("bogus", "smart")):
+        client.set_resize_mode(mode)
+        assert client.resize_mode == expected

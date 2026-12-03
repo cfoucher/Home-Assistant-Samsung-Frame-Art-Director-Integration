@@ -14,6 +14,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from . import crop as crop_mod
 from . import frame_store, io_abort, library_db
 from .cache import CACHE_DIR
 from .cache import check_name as check_cache_name
@@ -194,7 +195,7 @@ class SamsungFrameClient:
         # Loop-safe callback to persist a refreshed token (set by the integration)
         self._token_persister = None
         # Image preprocessing preference: "crop" (center-crop) or "fit" (letterbox)
-        self._resize_mode = "crop"
+        self._resize_mode = crop_mod.MODE_SMART
         # Directories whose uploads are library items (see frame_store.upload_name).
         self._name_dirs: list[str] = [str(CACHE_DIR), DEFAULT_LIBRARY_DIR]
         self._name_roots: tuple[str, ...] | None = None
@@ -226,8 +227,13 @@ class SamsungFrameClient:
         self._local_db_path = path
 
     def set_resize_mode(self, mode: str) -> None:
-        """Set image preprocessing mode: 'crop' (center-crop) or 'fit' (pad)."""
-        self._resize_mode = "fit" if str(mode).lower() == "fit" else "crop"
+        """Set image fit: 'smart' (subject-aware), 'crop' (centre) or 'fit' (black bars)."""
+        mode = str(mode).lower()
+        self._resize_mode = mode if mode in crop_mod.MODES else crop_mod.MODE_SMART
+
+    @property
+    def resize_mode(self) -> str:
+        return self._resize_mode
 
     def set_token_persister(self, persister) -> None:
         """Register a callback used to persist a refreshed token.
@@ -1895,12 +1901,15 @@ class SamsungFrameClient:
             ART_OPERATION_TIMEOUT_SECONDS,
         )
 
-    async def async_preprocess_image(self, image_bytes: bytes) -> bytes:
-        """Resize to 3840x2160 and return JPEG bytes.
+    async def async_preprocess_image(
+        self, image_bytes: bytes, placement: crop_mod.Placement | None = None
+    ) -> bytes:
+        """Fit the image to 3840x2160 and return JPEG bytes.
 
-        Mode 'crop' scales to fill then center-crops (may trim edges); mode
-        'fit' scales to fit and pads with black (letterbox), preserving the
-        whole image — better for portraits/posters.
+        ``placement`` (from ``crop.place``, decided by the frame from the
+        library's size and focus) wins; without it the fit mode decides from
+        the pixels alone: 'smart' (no focus known), 'crop' (centre crop) or
+        'fit' (black bars). See ``crop.py``.
         """
         try:
             from PIL import Image
@@ -1912,48 +1921,12 @@ class SamsungFrameClient:
 
         def _process() -> bytes:
             with Image.open(io.BytesIO(image_bytes)) as im:  # type: ignore
-                im_converted = im.convert("RGB")
-
-                target_w, target_h = 3840, 2160
-                src_w, src_h = im_converted.width, im_converted.height
-                src_ratio = src_w / src_h
-                tgt_ratio = target_w / target_h
-
-                if mode == "fit":
-                    # Scale to fit entirely, then pad to target (letterbox).
-                    if src_ratio > tgt_ratio:
-                        new_w = target_w
-                        new_h = max(1, round(target_w / src_ratio))
-                    else:
-                        new_h = target_h
-                        new_w = max(1, round(target_h * src_ratio))
-                    resized = im_converted.resize((new_w, new_h), Image.LANCZOS)
-                    canvas = Image.new("RGB", (target_w, target_h), (0, 0, 0))
-                    canvas.paste(resized, ((target_w - new_w) // 2, (target_h - new_h) // 2))
-                    result = canvas
-                else:
-                    # Scale to fill, then center-crop.
-                    if src_ratio > tgt_ratio:
-                        scale = target_h / src_h
-                        new_w = int(src_w * scale)
-                        new_h = target_h
-                    else:
-                        scale = target_w / src_w
-                        new_w = target_w
-                        new_h = int(src_h * scale)
-                    resized = im_converted.resize((new_w, new_h), Image.LANCZOS)
-                    left = (new_w - target_w) // 2
-                    top = (new_h - target_h) // 2
-                    result = resized.crop((left, top, left + target_w, top + target_h))
-
-                out = io.BytesIO()
-                result.save(out, format="JPEG", quality=85, optimize=True, progressive=True)
-                return out.getvalue()
+                chosen = placement or crop_mod.place(im.width, im.height, None, mode)
+                return crop_mod.to_jpeg(crop_mod.render(im, chosen))
 
         import io
 
         return await asyncio.to_thread(_process)
-
     async def async_upload_image(
         self,
         image_bytes: bytes,

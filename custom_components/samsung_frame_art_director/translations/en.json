@@ -141,7 +141,7 @@
               "resize_mode": "Image fit"
             },
             "data_description": {
-              "resize_mode": "'Crop' fills the screen and may trim edges; 'Fit' shows the whole image with black bars (better for portraits)."
+              "resize_mode": "'Smart' (default) crops around the subject the AI found, or a crop you set in the card, and shows the whole image with blurred sides when the subject cannot fit; 'Crop' fills the screen from the centre and may trim edges; 'Fit' shows the whole image with black bars."
             }
           },
           "power": {

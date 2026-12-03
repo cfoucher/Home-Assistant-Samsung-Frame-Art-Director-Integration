@@ -75,6 +75,7 @@ from .const import (
     REAUTH_CONNECTION_IP_CONTROL,
     RESIZE_MODE_CROP,
     RESIZE_MODE_FIT,
+    RESIZE_MODE_SMART,
     RESULT_AUTH_MISSING,
     RESULT_CANNOT_CONNECT,
     RESULT_INVALID_PIN,
@@ -219,6 +220,8 @@ class SamsungFrameConfigFlow(config_entries.ConfigFlow, domain="samsung_frame_ar
     """Add the library (primary or client) or a frame (one TV)."""
 
     VERSION = 4
+    # 4.2 (2.0.4): Image fit 'crop' users moved to 'smart' (migration.py).
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         self._host: str | None = None
@@ -671,7 +674,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 vol.Optional(CONF_RESIZE_MODE, default=opts.get(CONF_RESIZE_MODE, DEFAULT_RESIZE_MODE)): SelectSelector(
                     SelectSelectorConfig(
                         options=[
-                            SelectOptionDict(value=RESIZE_MODE_CROP, label="Crop to fill (may trim edges)"),
+                            SelectOptionDict(value=RESIZE_MODE_SMART, label="Smart (crop around the subject; blurred sides when it cannot fit)"),
+                    SelectOptionDict(value=RESIZE_MODE_CROP, label="Crop to fill (may trim edges)"),
                             SelectOptionDict(value=RESIZE_MODE_FIT, label="Fit (letterbox, keeps whole image)"),
                         ],
                         mode=SelectSelectorMode.DROPDOWN,
