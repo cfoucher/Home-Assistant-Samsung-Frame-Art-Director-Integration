@@ -22,10 +22,10 @@ from . import playlist as pl
 from .compat import create_entry_coordinator
 from .const import DOMAIN, KIND_LIBRARY, LIBRARY_UNIQUE_ID
 from .database import sqlite_connection
+from .focus_backfill import SIGNAL_FOCUS_STATUS, FocusBackfill, FocusStatus
 from .frame_runtime import FrameRuntime
 from .index import signed_local_url
 from .runtime import SamsungFrameConfigEntry, frame_device_info
-from .focus_backfill import SIGNAL_FOCUS_STATUS, FocusBackfill, FocusStatus
 from .sync import SIGNAL_SYNC_STATUS, SyncStatus
 from .targets import entry_entity_id
 
