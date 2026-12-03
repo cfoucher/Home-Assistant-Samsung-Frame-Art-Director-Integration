@@ -125,6 +125,7 @@ async def test_gemini_tagging_asks_for_the_focus_box():
     assert schema["additionalProperties"] is False
     prompt = session.json["contents"][0]["parts"][0]["text"]
     assert "box_2d" in prompt and "0-1000" in prompt
+    _assert_focus_wording(prompt)
 
 
 async def test_gemini_tagging_without_focus_still_works():
@@ -264,3 +265,28 @@ def test_both_parsers_reject_duplicate_keys():
     with pytest.raises(ValueError, match="Duplicate"):
         ai._parse_focus_only('{"box_2d": [0, 0, 1, 1], "box_2d": [0, 0, 2, 2], "subject": "s"}')
     assert not hasattr(ai._parse_analysis, "unique_keys")
+
+
+def _assert_focus_wording(prompt: str) -> None:
+    """The focus instruction that found the whole candy-cane heart in the live probe."""
+    assert "16:9" in prompt and "cropped" in prompt
+    assert "smallest region that must stay fully visible" in prompt
+    assert "keep its meaning" in prompt
+    assert "whole object being held, not the hand or wrist" in prompt
+    assert "landscape" in prompt
+    assert "body parts" in prompt and "background" in prompt and "empty space" in prompt
+    assert "[ymin,xmin,ymax,xmax]" in prompt and "0-1000" in prompt
+
+
+def test_both_prompts_carry_the_cropping_wording():
+    _assert_focus_wording(ai._tagging_prompt("Describe this image", focus=True))
+    _assert_focus_wording(ai._FOCUS_ONLY_PROMPT)
+    # Without focus (OpenAI, Anthropic) the tagging prompt says nothing about it.
+    assert "16:9" not in ai._tagging_prompt("Describe this image")
+
+
+async def test_focus_only_request_sends_the_new_prompt():
+    session = _Session(json.dumps(FOCUS))
+    analyzer, _ = create_analyzer("gemini", session=session)
+    await analyzer.analyze_focus(_png(), api_key="k")
+    _assert_focus_wording(session.json["contents"][0]["parts"][0]["text"])
