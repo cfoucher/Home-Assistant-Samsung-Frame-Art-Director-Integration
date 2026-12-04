@@ -276,11 +276,84 @@ class FrameArtBrowser extends HTMLElement {
     }, this._refreshDelay);
   }
 
+  // The status line is written in place (2.1.0): a flash must not rebuild a
+  // grid of up to every library tile. Callers whose action changed other
+  // state call `_update()` themselves.
   _flasher(message, ms = 2500) {
     this._status = message;
-    this._render();
+    this._paintStatus();
     clearTimeout(this._statusTimer);
-    this._statusTimer = setTimeout(() => { this._status = ""; this._render(); }, ms);
+    this._statusTimer = setTimeout(() => { this._status = ""; this._paintStatus(); }, ms);
+  }
+
+  _paintStatus() {
+    const el = this.shadowRoot ? this.shadowRoot.querySelector(".status") : null;
+    if (!el) {
+      this._render();
+      return;
+    }
+    el.textContent = this._status || "";
+    el.hidden = !this._status;
+  }
+
+  // A data change (index refresh, favourite, playlist move): patch the open
+  // view in place when its shown tiles are the same ones in the same order;
+  // otherwise a full render. The card behind the overlay is rendered when
+  // the overlay closes.
+  _update() {
+    if (this._holdRender()) return;
+    if (this._view && !this._builder && !this._configError && !this._error && this._patchView()) return;
+    this._render();
+  }
+
+  _visibleIds() {
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) return this._playlist().slice(0, this._visible);
+    return this._viewItems().slice(0, this._visible).map((item) => item.id);
+  }
+
+  _patchView() {
+    const root = this.shadowRoot;
+    if (!this._index || !this._shownIds || typeof root.querySelectorAll !== "function") return false;
+    const grid = root.querySelector(".panel.viewer .grid");
+    if (!grid) return false;
+    const ids = this._visibleIds();
+    const shown = this._shownIds;
+    if (ids.length !== shown.length || ids.some((id, i) => id !== shown[i])) return false;
+    const tiles = [...root.querySelectorAll(".panel.viewer .grid .tile")];
+    if (tiles.length !== ids.length) return false;
+    const parts = tiles.map((el) => [el, el.querySelector(".thead"), el.querySelector(".tfoot")]);
+    if (parts.some(([, head, foot]) => !head || !foot)) return false;
+    const rotation = this._view === FrameArtBrowser.ROTATION_VIEW;
+    const frame = this._index.frame || {};
+    const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+    const currentName = this._currentName();
+    const byId = new Map(this._index.items.map((i) => [i.id, i]));
+    const onTv = this._onTvSet();
+    parts.forEach(([el, head, foot], i) => {
+      const name = ids[i];
+      const item = byId.get(name);
+      const current = rotation ? i === cursor : name === currentName;
+      head.innerHTML = rotation ? this._ptileHeadInner(i, current) : this._libHeadInner(current);
+      foot.innerHTML = this._tileFootInner(item, this._esc(name), onTv.has(name));
+      if (rotation && el.classList) el.classList.toggle("current", current);
+    });
+    const total = this._pageTotal();
+    const count = root.querySelector(".panel.viewer .panel-head .count");
+    if (count) count.textContent = this._countText();
+    const end = root.querySelector(".panel.viewer .pageend");
+    if (end) end.innerHTML = this._pageEndInner(Math.min(this._visible, total), total);
+    if (this._lightbox) this._rerenderLightbox();
+    return true;
+  }
+
+  _countText() {
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      const playlist = this._playlist();
+      const frame = (this._index && this._index.frame) || {};
+      const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+      return `${playlist.length} artworks${cursor >= 0 && cursor < playlist.length ? ` · now ${cursor + 1}` : ""}`;
+    }
+    return `${this._viewItems().length} artworks`;
   }
 
   _cur() {
@@ -365,13 +438,13 @@ class FrameArtBrowser extends HTMLElement {
         this._retryStep = 0;
         this._retryAt = 0;
       }
-      this._render();
+      this._update();
     }
   }
 
   async _loadOnce() {
     this._error = null;
-    this._render();
+    this._update();
     try {
       const frame = await this._resolveFrame();
       if (!frame) return;
@@ -548,11 +621,32 @@ class FrameArtBrowser extends HTMLElement {
       const byId = new Map(items.map((i) => [i.id, i]));
       return this._playlist().map((name) => byId.get(name)).filter(Boolean);
     }
+    // Memoised on (index, view, sort, favourites): paging, the popup and
+    // patches call this often (2.1.0). The list is shared: callers copy.
+    const sort = this._sortFor();
+    const memo = this._memo;
+    if (memo && memo.index === this._index && memo.view === this._view
+        && memo.sort === sort && memo.fav === this._favRev) {
+      return memo.list;
+    }
     let list;
     if (this._view === FrameArtBrowser.ALL_VIEW) list = items;
     else if (this._view === FrameArtBrowser.FAV_VIEW) list = items.filter((i) => i.fav);
     else list = items.filter((i) => i.tags.includes(this._view));
-    return this._sorted(list, this._sortFor());
+    list = this._sorted(list, sort);
+    this._memo = { index: this._index, view: this._view, sort, fav: this._favRev, list };
+    return list;
+  }
+
+  // Parsed sort dates per item object; a new index brings new objects.
+  _datesOf(item) {
+    if (!this._dates) this._dates = new WeakMap();
+    let dates = this._dates.get(item);
+    if (!dates) {
+      dates = { added: this._time(item.processed_at), shown: this._time(item.last_shown) };
+      this._dates.set(item, dates);
+    }
+    return dates;
   }
 
   // ---- sort (2.0.5) ----
@@ -619,11 +713,7 @@ class FrameArtBrowser extends HTMLElement {
   // Fields missing from an older index count as unknown: no added time sorts
   // last, no last_shown counts as never shown. Every tie goes by name.
   _sorted(items, sort) {
-    const rows = items.map((item) => ({
-      item,
-      added: this._time(item.processed_at),
-      shown: this._time(item.last_shown),
-    }));
+    const rows = items.map((item) => ({ item, ...this._datesOf(item) }));
     const byName = (a, b) => String(a.item.name).localeCompare(String(b.item.name), undefined, { numeric: true })
       || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0);
     // Known values first in the given direction; unknown last.
@@ -678,6 +768,7 @@ class FrameArtBrowser extends HTMLElement {
 
   _setFav(item, fav) {
     item.fav = fav;
+    this._favRev = (this._favRev || 0) + 1; // invalidates the sorted view
     if (this._index && this._index.frame) {
       const favorites = this._index.frame.favorites.filter((name) => name !== item.id);
       if (fav) favorites.push(item.id);
@@ -689,8 +780,12 @@ class FrameArtBrowser extends HTMLElement {
   _toggleFav(item) {
     const wanted = !item.fav;
     this._setFav(item, wanted);
+    this._update();
     this._call("toggle_favorite", { name: item.id }).catch((err) => {
-      if (item.fav === wanted) this._setFav(item, !wanted);
+      if (item.fav === wanted) {
+        this._setFav(item, !wanted);
+        this._update();
+      }
       this._flasher(`Favorite failed: ${this._errorText(err)}`, 4000);
     });
     this._flasher(wanted ? "Added to favorites" : "Removed from favorites");
@@ -726,6 +821,7 @@ class FrameArtBrowser extends HTMLElement {
     playlist.splice(index, 0, name);
     if (head !== undefined) frame.cursor = playlist.indexOf(head);
     this._playlistAction("playlist_move", { name, index }, "Move");
+    this._update();
     this._flasher(`Moved to position ${index + 1}`);
   }
 
@@ -933,6 +1029,7 @@ class FrameArtBrowser extends HTMLElement {
       this._lastWrittenRule = previousWritten;
       this._applying = false;
       this._applyError = error;
+      this._render();
       this._flasher(error, 4000);
       return;
     }
@@ -941,6 +1038,7 @@ class FrameArtBrowser extends HTMLElement {
     await this._load();
     this._applying = false;
     this._applyOk = count === null ? "Rotation rule applied" : `Applied: ${count} artworks in the rotation`;
+    this._render();
     this._flasher(this._applyOk, 4000);
   }
 
@@ -1077,6 +1175,7 @@ class FrameArtBrowser extends HTMLElement {
       .then(() => this._hass.callService(domain, service, data, { entity_id: entityId }))
       .catch((err) => {
         // The control shows the value it was set to; put hass's value back.
+        this._update();
         this._flasher(`${label} failed: ${this._errorText(err)}`, 4000);
       });
   }
@@ -1092,6 +1191,24 @@ class FrameArtBrowser extends HTMLElement {
 
   // Bottom row of a tile: ♡ (left), status chip, ▣ (right).
   _tileFoot(item, id, onTv) {
+    return `<div class="tfoot">${this._tileFootInner(item, id, onTv)}</div>`;
+  }
+
+  // Top rows: a library tile's centred Now badge; a playlist tile's
+  // position, Now badge and drag handle.
+  _libHeadInner(current) {
+    return `<span></span><span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span><span></span>`;
+  }
+
+  _ptileHeadInner(pos, current) {
+    return `
+        <span class="pos">${Number(pos) + 1}</span>
+        <span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span>
+        <span class="handle" title="Drag to reorder">⠿</span>
+      `;
+  }
+
+  _tileFootInner(item, id, onTv) {
     const fav = item
       ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
         title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>`
@@ -1099,7 +1216,7 @@ class FrameArtBrowser extends HTMLElement {
     const send = item
       ? `<button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>`
       : `<span></span>`;
-    return `<div class="tfoot">${fav}<span class="tmid">${this._statusChip(item, onTv)}</span>${send}</div>`;
+    return `${fav}<span class="tmid">${this._statusChip(item, onTv)}</span>${send}`;
   }
 
   // The playlist item at the cursor (the one showing now), or null.
@@ -1122,11 +1239,7 @@ class FrameArtBrowser extends HTMLElement {
       : `<div class="missing">${n}</div>`;
     return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
       ${picture}
-      <div class="thead">
-        <span class="pos">${pos + 1}</span>
-        <span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span>
-        <span class="handle" title="Drag to reorder">⠿</span>
-      </div>
+      <div class="thead">${this._ptileHeadInner(pos, current)}</div>
       ${this._tileFoot(item, n, onTv)}
     </div>`;
   }
@@ -1151,7 +1264,7 @@ class FrameArtBrowser extends HTMLElement {
       <div class="panel viewer">
         <div class="panel-head">
           <strong>${this._esc(this._viewTitle())}</strong>
-          <span class="muted">${playlist.length} artworks${cursor >= 0 && cursor < playlist.length ? ` · now ${cursor + 1}` : ""}</span>
+          <span class="muted count">${this._esc(this._countText())}</span>
           <button class="pill small" data-act="pl-previous" title="Previous">⏮ Previous</button>
           <button class="pill small" data-act="pl-next" title="Next">Next ⏭</button>
           <button class="pill small" data-act="pl-shuffle" title="Shuffle, keeping the current item first">⤮ Shuffle</button>
@@ -1264,7 +1377,7 @@ class FrameArtBrowser extends HTMLElement {
     const current = this._currentName() === item.id;
     return `<div class="tile" data-id="${id}">
       <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
-      ${current ? `<div class="thead"><span></span><span class="tmid"><span class="badge now">Now</span></span><span></span></div>` : ""}
+      <div class="thead">${this._libHeadInner(current)}</div>
       ${this._tileFoot(item, id, onTv.has(item.id))}
     </div>`;
   }
@@ -1332,6 +1445,7 @@ class FrameArtBrowser extends HTMLElement {
     if (grid && end && typeof grid.insertAdjacentHTML === "function") {
       grid.insertAdjacentHTML("beforeend", this._pageTilesHtml(from, this._visible));
       end.innerHTML = this._pageEndInner(this._visible, total);
+      this._shownIds = this._visibleIds();
       this._reobserve(total);
     } else {
       this._render();
@@ -1447,7 +1561,7 @@ class FrameArtBrowser extends HTMLElement {
           <div class="panel-head">
             <strong>${this._esc(this._viewTitle())}</strong>
             ${this._sortHtml()}
-            <span class="muted">${items.length} artworks</span>
+            <span class="muted count">${items.length} artworks</span>
             <button class="close" data-act="close-panel" title="Close">✕</button>
           </div>
           <div class="scroll">${this._grid(items, this._visible)}</div>
@@ -1634,6 +1748,7 @@ class FrameArtBrowser extends HTMLElement {
         .tchip.exc { border-color: #b3261e; color: #e0695f; }
         .tb { width: 20px; height: 20px; border: 0; border-radius: 50%; cursor: pointer;
           background: var(--secondary-background-color); color: var(--primary-text-color); line-height: 1; }
+        .status[hidden] { display: none; }
         .status { font-size: 12px; color: var(--primary-color); min-height: 16px; margin-top: 8px; }
         .warn { color: #e0695f; }
         .ok { color: var(--success-color, #43a047); }
@@ -1691,7 +1806,7 @@ class FrameArtBrowser extends HTMLElement {
         </div>
         ${ready ? `<div class="chips">${tagChips}</div>` : ""}
         ${body}
-        ${this._status ? `<div class="status">${this._esc(this._status)}</div>` : ""}
+        <div class="status"${this._status ? "" : " hidden"}>${this._esc(this._status)}</div>
       </ha-card>
       ${panel}
       ${builder}
@@ -1739,6 +1854,8 @@ class FrameArtBrowser extends HTMLElement {
       root.addEventListener("touchend", (event) => this._onSwipeEnd(event), { passive: true });
     }
     this._settingsSig = this._builder ? this._settingsSignature() : null;
+    // The tiles now in the grid, for in-place patches (_patchView).
+    this._shownIds = this._view && this._index ? this._visibleIds() : null;
     if (this._view) {
       const el = this.shadowRoot.querySelector(".panel.viewer .scroll");
       if (el) el.scrollTop = this._scroll.view;
@@ -1980,6 +2097,7 @@ class FrameArtBrowser extends HTMLElement {
       .then(
         () => {
           this._cropEdit = null;
+          this._update();
           this._flasher(`${done}; the Frame updates the next time it shows this image`, 4000);
           this._scheduleRefresh();
         },
