@@ -73,6 +73,15 @@ class FrameArtBrowser extends HTMLElement {
   static ROTATION_VIEW = "\u0000rotation";
   // The integration's TvAsleepError text (api.TV_ASLEEP_MESSAGE).
   static TV_ASLEEP = "The TV is asleep or off the network";
+  // Sorts for the All, Favorites and tag views (2.0.5): [value, label].
+  static SORTS = [
+    ["newest", "Newest first"],
+    ["oldest", "Oldest first"],
+    ["name", "Name A–Z"],
+    ["recent", "Recently shown on this frame"],
+    ["least", "Least recently shown"],
+    ["favs", "Favorites first"],
+  ];
   // Page scroll lock shared by every card on the page (see _syncScrollLock).
   static _scroll = { count: 0, saved: null };
   // Header icons as SVG (Material Design Icons: cog, refresh) so both render
@@ -519,16 +528,127 @@ class FrameArtBrowser extends HTMLElement {
     return this._index && this._index.frame ? this._index.frame.playlist : [];
   }
 
+  // The open view's items in display order: play order for Current rotation,
+  // otherwise filtered, then sorted (2.0.5). Paging slices this whole list.
   _viewItems() {
     if (!this._index || !this._view) return [];
     const items = this._index.items;
-    if (this._view === FrameArtBrowser.ALL_VIEW) return items;
-    if (this._view === FrameArtBrowser.FAV_VIEW) return items.filter((i) => i.fav);
     if (this._view === FrameArtBrowser.ROTATION_VIEW) {
       const byId = new Map(items.map((i) => [i.id, i]));
       return this._playlist().map((name) => byId.get(name)).filter(Boolean);
     }
-    return items.filter((i) => i.tags.includes(this._view));
+    let list;
+    if (this._view === FrameArtBrowser.ALL_VIEW) list = items;
+    else if (this._view === FrameArtBrowser.FAV_VIEW) list = items.filter((i) => i.fav);
+    else list = items.filter((i) => i.tags.includes(this._view));
+    return this._sorted(list, this._sortFor());
+  }
+
+  // ---- sort (2.0.5) ----
+  // Remembered per view kind (all / fav / tag) and per frame. All and
+  // Favorites default to newest; tag views to name order, their old order.
+
+  _viewKind(view = this._view) {
+    if (!view || view === FrameArtBrowser.ROTATION_VIEW) return null;
+    if (view === FrameArtBrowser.ALL_VIEW) return "all";
+    if (view === FrameArtBrowser.FAV_VIEW) return "fav";
+    return "tag";
+  }
+
+  _sortStoreKey() {
+    return `frameart.sort.v1:${this._frame ? this._frame.entry_id : ""}`;
+  }
+
+  _sortPrefs() {
+    try {
+      const raw = localStorage.getItem(this._sortStoreKey());
+      const prefs = raw ? JSON.parse(raw) : {};
+      return prefs && typeof prefs === "object" ? prefs : {};
+    } catch (err) {
+      return {};
+    }
+  }
+
+  _sortFor(view = this._view) {
+    const kind = this._viewKind(view);
+    if (!kind) return null;
+    const saved = this._sortPrefs()[kind];
+    if (FrameArtBrowser.SORTS.some(([value]) => value === saved)) return saved;
+    return kind === "tag" ? "name" : "newest";
+  }
+
+  _setSort(value) {
+    const kind = this._viewKind();
+    if (!kind || !FrameArtBrowser.SORTS.some(([v]) => v === value)) return;
+    const prefs = this._sortPrefs();
+    prefs[kind] = value;
+    try {
+      localStorage.setItem(this._sortStoreKey(), JSON.stringify(prefs));
+    } catch (err) {
+      /* storage full or disabled: the choice lasts until reload */
+    }
+    this._resetPaging();
+    this._render();
+  }
+
+  // Back to page 1 at the top (a sort or filter change).
+  _resetPaging() {
+    this._visible = this._config.page_size;
+    this._scroll.view = 0;
+    const el = this.shadowRoot && this.shadowRoot.querySelector(".panel.viewer .scroll");
+    if (el) el.scrollTop = 0;
+  }
+
+  _time(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const t = Date.parse(value);
+    return Number.isFinite(t) ? t : null;
+  }
+
+  // Fields missing from an older index count as unknown: no added time sorts
+  // last, no last_shown counts as never shown. Every tie goes by name.
+  _sorted(items, sort) {
+    const rows = items.map((item) => ({
+      item,
+      added: this._time(item.processed_at),
+      shown: this._time(item.last_shown),
+    }));
+    const byName = (a, b) => String(a.item.name).localeCompare(String(b.item.name), undefined, { numeric: true })
+      || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0);
+    // Known values first in the given direction; unknown last.
+    const by = (key, dir) => (a, b) => {
+      const x = a[key];
+      const y = b[key];
+      if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1;
+      return dir * (x - y);
+    };
+    const chain = (...compares) => (a, b) => {
+      for (const compare of compares) {
+        const result = compare(a, b);
+        if (result) return result;
+      }
+      return 0;
+    };
+    const neverFirst = (a, b) => (a.shown === null) === (b.shown === null) ? 0 : a.shown === null ? -1 : 1;
+    const favFirst = (a, b) => (!!a.item.fav === !!b.item.fav ? 0 : a.item.fav ? -1 : 1);
+    const compare = {
+      newest: chain(by("added", -1), byName),
+      oldest: chain(by("added", 1), byName),
+      name: byName,
+      recent: chain(by("shown", -1), byName),
+      least: chain(neverFirst, by("shown", 1), byName),
+      favs: chain(favFirst, by("added", -1), byName),
+    }[sort] || byName;
+    return rows.sort(compare).map((row) => row.item);
+  }
+
+  _sortHtml() {
+    const current = this._sortFor();
+    if (!current) return "";
+    const options = FrameArtBrowser.SORTS
+      .map(([value, label]) => `<option value="${this._esc(value)}"${value === current ? " selected" : ""}>${this._esc(label)}</option>`)
+      .join("");
+    return `<select class="sort" aria-label="Sort" title="Sort">${options}</select>`;
   }
 
   _viewTitle() {
@@ -908,6 +1028,10 @@ class FrameArtBrowser extends HTMLElement {
 
   _onChange(event) {
     const field = event.target;
+    if (field && field.classList && field.classList.contains("sort")) {
+      this._setSort(field.value);
+      return;
+    }
     const key = field && field.dataset ? field.dataset.set : null;
     const spec = key && SETTINGS.find(([k]) => k === key);
     const id = spec && this._entities[key];
@@ -1201,6 +1325,7 @@ class FrameArtBrowser extends HTMLElement {
         <div class="panel viewer">
           <div class="panel-head">
             <strong>${this._esc(this._viewTitle())}</strong>
+            ${this._sortHtml()}
             <span class="muted">${items.length} artworks</span>
             <button class="close" data-act="close-panel" title="Close">✕</button>
           </div>
@@ -1348,6 +1473,8 @@ class FrameArtBrowser extends HTMLElement {
         .panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
           padding: 4px 2px 8px; border-bottom: 1px solid var(--divider-color); z-index: 2; }
         .panel-head strong { flex: 1; }
+        /* 2.0.5 sort: the header controls' height and pill shape. */
+        .panel-head .sort { box-sizing: border-box; height: var(--fab-header-h); max-width: 46%; padding: 0 12px; border: 1px solid var(--divider-color); border-radius: 999px; font-size: 1rem; background: var(--card-background-color); color: var(--primary-text-color); cursor: pointer; }
         .close { border: 0; background: transparent; color: var(--primary-text-color); font-size: 18px;
           cursor: pointer; padding: 4px 8px; border-radius: 8px; }
         .close:hover { background: var(--secondary-background-color); }

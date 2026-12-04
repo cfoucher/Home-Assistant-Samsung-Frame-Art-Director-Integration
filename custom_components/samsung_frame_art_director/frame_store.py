@@ -181,6 +181,17 @@ def record_shown(conn: sqlite3.Connection, name: str, when: datetime) -> None:
     )
 
 
+def last_shown(conn: sqlite3.Connection) -> dict[str, str]:
+    """name -> the latest ``shown_at`` on this frame (2.0.5: the card sorts by it)."""
+    return {
+        name: when
+        for name, when in conn.execute(
+            "SELECT name, MAX(shown_at) FROM shown WHERE name IS NOT NULL GROUP BY name"
+        )
+        if when
+    }
+
+
 def uploads(conn: sqlite3.Connection) -> list[tuple[str, str, str | None]]:
     """(name, content_id, crop_fp) of named uploads on the TV, oldest first."""
     return [

@@ -152,8 +152,9 @@ class _SignedUrls:
     urls: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
-def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str]]:
-    """Blocking: the frame's favourites and its uploads still on the TV."""
+def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str], dict[str, str]]:
+    """Blocking: the frame's favourites, its uploads still on the TV, and when
+    each item was last shown on it."""
     with sqlite_connection(db_path) as conn:
         try:
             favourites = frame_store.favorites(conn)
@@ -163,7 +164,11 @@ def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str]]:
             uploaded = frame_store.uploaded_by_name(conn)
         except sqlite3.OperationalError:
             uploaded = {}
-    return favourites, uploaded
+        try:
+            shown = frame_store.last_shown(conn)
+        except sqlite3.OperationalError:
+            shown = {}
+    return favourites, uploaded, shown
 
 
 def _crop_fields(row: dict, mode: str) -> dict[str, Any]:
@@ -196,7 +201,7 @@ def build_index_data(
     with sqlite_connection(replica_path) as conn:
         replica.ensure_replica_schema(conn)
         rows = replica.all_rows(conn)
-    favourites, uploaded = _frame_rows(frame_db_path)
+    favourites, uploaded, shown = _frame_rows(frame_db_path)
     try:
         cached = cache_names()
     except OSError as err:
@@ -216,6 +221,8 @@ def build_index_data(
                 "title": _title(name),
                 "tags": tags,
                 "processed_at": row["processed_at"],
+                # 2.0.5, optional for older cards: last shown on this frame.
+                "last_shown": shown.get(name),
                 "cached": name in cached,
                 "description": row["description"] or "",
                 "width": row["width"],
