@@ -185,6 +185,7 @@ class FrameArtBrowser extends HTMLElement {
     this._detached = false;
     this._syncScrollLock();
     this._syncLightboxKeys();
+    this._syncObserver();
     if (!this._index && !this._loading) this._load();
     if (!this._visBound) {
       this._visBound = true;
@@ -202,6 +203,7 @@ class FrameArtBrowser extends HTMLElement {
     this._detached = true;
     this._syncScrollLock();
     this._syncLightboxKeys();
+    this._syncObserver();
     clearTimeout(this._refreshTimer);
     if (this._visBound && this._onVisible) {
       document.removeEventListener("visibilitychange", this._onVisible);
@@ -1128,13 +1130,12 @@ class FrameArtBrowser extends HTMLElement {
     const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
     // Pages of `_visible`; data-pos is the absolute playlist position.
     const shown = playlist.slice(0, this._visible);
-    const left = playlist.length - shown.length;
     const tiles = shown
       .map((name, pos) => this._playlistTile(name, pos, byId.get(name), pos === cursor, onTv.has(name)))
       .join("");
     const body = playlist.length
       ? `<div class="grid">${tiles}</div>
-        ${left > 0 ? `<button class="more" data-act="more">Show more (${left} left)</button>` : ""}
+        ${this._pageEndHtml(shown.length, playlist.length)}
         <div class="muted pad-s">Drag a tile, or its ⠿ handle on touch, to reorder.</div>`
       : `<div class="muted pad">Nothing here yet.</div>`;
     return `<div class="overlay${this._lightbox ? " behind" : ""}" data-panel="viewer">
@@ -1262,11 +1263,114 @@ class FrameArtBrowser extends HTMLElement {
   _grid(items, cap) {
     if (!items.length) return `<div class="muted pad">Nothing here yet.</div>`;
     const shown = cap ? items.slice(0, cap) : items;
-    const more = cap && items.length > cap;
     const onTv = this._onTvSet();
     return `
       <div class="grid">${shown.map((i) => this._tile(i, onTv)).join("")}</div>
-      ${more ? `<button class="more" data-act="more">Show more (${items.length - shown.length} left)</button>` : ""}`;
+      ${this._pageEndHtml(shown.length, items.length)}`;
+  }
+
+  // ---- paging (2.0.5) ----
+  // Every view shows `_visible` items of its whole (sorted) list. One loader,
+  // `_loadNextPage`, serves the sentinel's IntersectionObserver and the
+  // "Show more" button (shown only without IntersectionObserver); it appends
+  // the next page in place, so scroll, focus and open state are kept.
+  // 2.0.4 bug: the library views rendered a constant 300 (`_grid(items,
+  // 300)`), so "Show more" raised `_visible` and nothing changed on All.
+
+  _canObserve() {
+    return typeof IntersectionObserver === "function";
+  }
+
+  _pageEndInner(shown, total) {
+    const n = Number(shown);
+    const all = Number(total);
+    if (n >= all) return `All ${all} shown`;
+    if (this._canObserve()) return `Loading… ${n} of ${all}`;
+    return `<span>${n} of ${all} shown</span><button class="more" data-act="more">Show more (${all - n} left)</button>`;
+  }
+
+  _pageEndHtml(shown, total) {
+    return `<div class="pageend muted">${this._pageEndInner(shown, total)}</div><div class="sentinel" aria-hidden="true"></div>`;
+  }
+
+  _pageTotal() {
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) return this._playlist().length;
+    return this._viewItems().length;
+  }
+
+  _pageTilesHtml(from, to) {
+    const onTv = this._onTvSet();
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      const frame = this._index && this._index.frame ? this._index.frame : {};
+      const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+      const byId = new Map((this._index ? this._index.items : []).map((i) => [i.id, i]));
+      return this._playlist().slice(from, to)
+        .map((name, i) => this._playlistTile(name, from + i, byId.get(name), from + i === cursor, onTv.has(name)))
+        .join("");
+    }
+    return this._viewItems().slice(from, to).map((item) => this._tile(item, onTv)).join("");
+  }
+
+  _loadNextPage() {
+    if (!this._view || !this._index) return false;
+    const total = this._pageTotal();
+    if (this._visible >= total) return false;
+    const from = this._visible;
+    this._visible = Math.min(total, from + this._config.page_size);
+    const root = this.shadowRoot;
+    const grid = root.querySelector(".panel.viewer .grid");
+    const end = root.querySelector(".panel.viewer .pageend");
+    if (grid && end && typeof grid.insertAdjacentHTML === "function") {
+      grid.insertAdjacentHTML("beforeend", this._pageTilesHtml(from, this._visible));
+      end.innerHTML = this._pageEndInner(this._visible, total);
+      this._reobserve(total);
+    } else {
+      this._render();
+    }
+    return true;
+  }
+
+  // The popup stepped to `id`: load the pages up to it, so the grid behind
+  // the popup holds every item the popup has reached.
+  _ensureLoaded(id) {
+    if (!this._view || !this._index) return;
+    const pos = this._view === FrameArtBrowser.ROTATION_VIEW
+      ? this._playlist().indexOf(id)
+      : this._viewItems().findIndex((item) => item.id === id);
+    let guard = 0;
+    while (pos >= this._visible && guard < 1000 && this._loadNextPage()) guard += 1;
+  }
+
+  // After every full render: a new observer on the new sentinel, rooted at
+  // the viewer's scroll box, starting the next page one screen early.
+  _syncObserver() {
+    if (this._observer) {
+      this._observer.disconnect();
+      this._observer = null;
+    }
+    if (!this._view || this._detached || !this._index || !this._canObserve()) return;
+    if (this._visible >= this._pageTotal()) return;
+    const root = this.shadowRoot.querySelector(".panel.viewer .scroll");
+    const sentinel = this.shadowRoot.querySelector(".panel.viewer .sentinel");
+    if (!root || !sentinel) return;
+    this._observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) this._loadNextPage();
+    }, { root, rootMargin: "0px 0px 100% 0px" });
+    this._observer.observe(sentinel);
+  }
+
+  // After an append: stop at the end; otherwise observe again, which reports
+  // the sentinel's state at once (it may still be within the margin).
+  _reobserve(total) {
+    if (!this._observer) return;
+    const sentinel = this.shadowRoot.querySelector(".panel.viewer .sentinel");
+    if (this._visible >= total || !sentinel) {
+      this._observer.disconnect();
+      this._observer = null;
+      return;
+    }
+    this._observer.unobserve(sentinel);
+    this._observer.observe(sentinel);
   }
 
   _esc(value) {
@@ -1329,7 +1433,7 @@ class FrameArtBrowser extends HTMLElement {
             <span class="muted">${items.length} artworks</span>
             <button class="close" data-act="close-panel" title="Close">✕</button>
           </div>
-          <div class="scroll">${this._grid(items, 300)}</div>
+          <div class="scroll">${this._grid(items, this._visible)}</div>
         </div>
       </div>`;
     }
@@ -1461,6 +1565,8 @@ class FrameArtBrowser extends HTMLElement {
           overflow: hidden; text-overflow: ellipsis; max-width: 100%; background: rgba(0,0,0,.6); color: #fff; }
         .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
         .badge.tv { background: #2e7d32; }
+        .pageend { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 0 2px; text-align: center; }
+        .sentinel { height: 1px; }
         .more { margin-top: 10px; width: 100%; padding: 8px; border-radius: 8px; cursor: pointer;
           border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
         .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 9999;
@@ -1619,6 +1725,7 @@ class FrameArtBrowser extends HTMLElement {
       const el = this.shadowRoot.querySelector(".panel.viewer .scroll");
       if (el) el.scrollTop = this._scroll.view;
     }
+    this._syncObserver();
     if (this._builder) {
       const el = this.shadowRoot.querySelector(".bgrid.scroll");
       if (el) el.scrollTop = this._scroll.builder;
@@ -1904,6 +2011,7 @@ class FrameArtBrowser extends HTMLElement {
     const item = this._index && this._index.items.find((i) => i.id === id);
     if (!item) return false;
     this._cropEdit = null; // unsaved crop changes are dropped
+    this._ensureLoaded(id); // the grid behind follows past the loaded pages
     this._openLightbox(item, this._lbList);
     return true;
   }
@@ -2172,7 +2280,7 @@ class FrameArtBrowser extends HTMLElement {
       if (act === "crop-reset") { this._saveCrop("reset", button.dataset.id); return; }
       if (act === "refresh") { this._load(); return; }
       if (act === "retry") { this._load(); return; }
-      if (act === "more") { this._visible += this._config.page_size; this._render(); return; }
+      if (act === "more") { this._loadNextPage(); return; }
       if (act === "builder") { this._openBuilder(); return; }
       if (act === "close-builder") {
         this._builder = false;
