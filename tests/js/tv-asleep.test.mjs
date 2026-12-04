@@ -1,4 +1,4 @@
-// 2.0.5: while the TV is asleep (its media player unavailable) the card's TV
+// 2.1.0: while the TV is asleep (its media player unavailable) the card's TV
 // actions say so instead of calling; DB actions keep working.
 
 import assert from "node:assert/strict";

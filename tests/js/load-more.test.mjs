@@ -1,4 +1,4 @@
-// 2.0.5 bug: "Show more" did nothing on All (live 2.0.4, 1881 items).
+// 2.1.0 bug: "Show more" did nothing on All (live 2.0.4, 1881 items).
 // Sized like the live library; a real click is delegated through _onClick.
 
 import assert from "node:assert/strict";

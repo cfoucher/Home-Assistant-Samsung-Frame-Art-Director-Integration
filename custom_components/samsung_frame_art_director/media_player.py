@@ -47,7 +47,7 @@ async def async_setup_entry(
 
 def ensure_art_coordinator(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> DataUpdateCoordinator:
     """The frame's Art Mode poll, shared by the media player and the Art Mode
-    switch (2.0.5). Created by whichever platform sets up first; synchronous,
+    switch (2.1.0). Created by whichever platform sets up first; synchronous,
     so it is created once."""
     runtime = entry.runtime_data
     if runtime.coordinator is not None:
@@ -59,7 +59,7 @@ def ensure_art_coordinator(hass: HomeAssistant, entry: SamsungFrameConfigEntry) 
         """Fetch art-mode status + current artwork over a single connection."""
         nonlocal failures
         if not tv_ready(client):
-            # 2.0.5: asleep since startup; the entity is unavailable and the
+            # 2.1.0: asleep since startup; the entity is unavailable and the
             # poll makes no TV call until the handshake finishes.
             return {"status": None, "content_id": None}
         try:

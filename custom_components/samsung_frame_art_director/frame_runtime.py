@@ -300,7 +300,7 @@ class FrameRuntime:
     # -- the TV ---------------------------------------------------------------
 
     def _tv_ready(self) -> bool:
-        """False until the TV has answered the startup handshake (2.0.5).
+        """False until the TV has answered the startup handshake (2.1.0).
 
         Clients without the attribute (older fakes) count as ready.
         """
@@ -564,7 +564,7 @@ class FrameRuntime:
     async def _gate(self, action: str) -> bool:
         """True when Art Mode is on; False (skipped) when it is off.
 
-        Raises TvAsleepError when the TV has not answered at all (2.0.5).
+        Raises TvAsleepError when the TV has not answered at all (2.1.0).
         """
         if not self._tv_ready():
             raise TvAsleepError

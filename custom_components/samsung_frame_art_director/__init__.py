@@ -1047,7 +1047,7 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
         await client.async_disconnect()
         raise ConfigEntryNotReady("library entry not loaded")
 
-    # 2.0.5: the entry never waits on the TV. Validate the saved token in the
+    # 2.1.0: the entry never waits on the TV. Validate the saved token in the
     # background (no pairing flow) and give it a short probe: an awake TV is
     # usually connected before the platforms start; an asleep one is retried
     # with back-off while the frame DB, playlist and card work without it.

@@ -1,4 +1,4 @@
-"""2.0.5: the card index carries what the card sorts by."""
+"""2.1.0: the card index carries what the card sorts by."""
 
 from __future__ import annotations
 

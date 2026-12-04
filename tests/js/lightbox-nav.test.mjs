@@ -1,4 +1,4 @@
-// 2.0.5: step through photos in the popup (‹ ›, ← →, swipe), Escape closes.
+// 2.1.0: step through photos in the popup (‹ ›, ← →, swipe), Escape closes.
 
 import assert from "node:assert/strict";
 import test from "node:test";

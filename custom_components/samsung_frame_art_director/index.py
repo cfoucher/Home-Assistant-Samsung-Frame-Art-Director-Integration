@@ -221,7 +221,7 @@ def build_index_data(
                 "title": _title(name),
                 "tags": tags,
                 "processed_at": row["processed_at"],
-                # 2.0.5, optional for older cards: last shown on this frame.
+                # 2.1.0, optional for older cards: last shown on this frame.
                 "last_shown": shown.get(name),
                 "cached": name in cached,
                 "description": row["description"] or "",
@@ -235,7 +235,7 @@ def build_index_data(
         for tag, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     ]
     on_tv = sorted(name for name in uploaded if not name.startswith(frame_store.ONEOFF_PREFIX))
-    # 2.0.5: name -> content_id on the TV, so the card can name the art on
+    # 2.1.0: name -> content_id on the TV, so the card can name the art on
     # screen (the media player's content_id attribute).
     on_tv_ids = {name: uploaded[name] for name in on_tv}
     return items, summary, sorted(favourites), on_tv, on_tv_ids

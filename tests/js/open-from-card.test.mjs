@@ -1,4 +1,4 @@
-// 2.0.5: another card opens this card's photo popup with HA's fire-dom-event
+// 2.1.0: another card opens this card's photo popup with HA's fire-dom-event
 // action. HA fires `ll-custom` (bubbles, composed) with the action config as
 // `detail`: { action: "fire-dom-event", frame_curator: { open, frame } }.
 

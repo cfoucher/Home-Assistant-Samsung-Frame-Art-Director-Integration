@@ -1,4 +1,4 @@
-"""Entities whose state comes from the TV (2.0.5).
+"""Entities whose state comes from the TV (2.1.0).
 
 The frame entry sets up while the TV is asleep. These entities are
 unavailable until the TV answers the startup handshake, read their TV

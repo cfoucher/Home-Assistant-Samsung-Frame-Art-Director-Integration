@@ -73,7 +73,7 @@ class FrameArtBrowser extends HTMLElement {
   static ROTATION_VIEW = "\u0000rotation";
   // The integration's TvAsleepError text (api.TV_ASLEEP_MESSAGE).
   static TV_ASLEEP = "The TV is asleep or off the network";
-  // Sorts for the All, Favorites and tag views (2.0.5): [value, label].
+  // Sorts for the All, Favorites and tag views (2.1.0): [value, label].
   static SORTS = [
     ["newest", "Newest first"],
     ["oldest", "Oldest first"],
@@ -84,7 +84,7 @@ class FrameArtBrowser extends HTMLElement {
   ];
   // Page scroll lock shared by every card on the page (see _syncScrollLock).
   static _scroll = { count: 0, saved: null };
-  // 2.0.5 open-from-another-card: the connected cards, and the ll-custom
+  // 2.1.0 open-from-another-card: the connected cards, and the ll-custom
   // events one of them has claimed (an event, not its detail: HA passes the
   // same action config object on every tap).
   static _cards = new Set();
@@ -145,7 +145,7 @@ class FrameArtBrowser extends HTMLElement {
   setConfig(config) {
     const clean = { ...(config || {}) };
     for (const key of LEGACY_CONFIG_KEYS) delete clean[key];
-    // 2.0.5: "Art Library" by default; `title: ""` (or null) hides the line.
+    // 2.1.0: "Art Library" by default; `title: ""` (or null) hides the line.
     if (clean.title === undefined) delete clean.title;
     const next = { title: "Art Library", page_size: 60, ...clean };
     if (next.frame !== this._config.frame) this._resetFrame();
@@ -613,7 +613,7 @@ class FrameArtBrowser extends HTMLElement {
   }
 
   // The open view's items in display order: play order for Current rotation,
-  // otherwise filtered, then sorted (2.0.5). Paging slices this whole list.
+  // otherwise filtered, then sorted (2.1.0). Paging slices this whole list.
   _viewItems() {
     if (!this._index || !this._view) return [];
     const items = this._index.items;
@@ -649,7 +649,7 @@ class FrameArtBrowser extends HTMLElement {
     return dates;
   }
 
-  // ---- sort (2.0.5) ----
+  // ---- sort (2.1.0) ----
   // Remembered per view kind (all / fav / tag) and per frame. All and
   // Favorites default to newest; tag views to name order, their old order.
 
@@ -825,7 +825,7 @@ class FrameArtBrowser extends HTMLElement {
     this._flasher(`Moved to position ${index + 1}`);
   }
 
-  // 2.0.5: the frame entry runs while the TV sleeps; its media player is
+  // 2.1.0: the frame entry runs while the TV sleeps; its media player is
   // unavailable then. TV actions say so instead of calling.
   _tvAsleep() {
     const id = this._frameEntity();
@@ -1391,7 +1391,7 @@ class FrameArtBrowser extends HTMLElement {
       ${this._pageEndHtml(shown.length, items.length)}`;
   }
 
-  // ---- paging (2.0.5) ----
+  // ---- paging (2.1.0) ----
   // Every view shows `_visible` items of its whole (sorted) list. One loader,
   // `_loadNextPage`, serves the sentinel's IntersectionObserver and the
   // "Show more" button (shown only without IntersectionObserver); it appends
@@ -1496,7 +1496,7 @@ class FrameArtBrowser extends HTMLElement {
     this._observer.observe(sentinel);
   }
 
-  // The card title on its own line, styled like an ha-card header (2.0.5).
+  // The card title on its own line, styled like an ha-card header (2.1.0).
   // An empty or null `title` leaves no element, so no gap above the controls.
   _titleHtml() {
     const title = this._config.title;
@@ -1637,7 +1637,7 @@ class FrameArtBrowser extends HTMLElement {
       <style>
         :host { display: block; container-type: inline-size; container-name: fab-card; --fab-header-h: 40px; --fab-header-gap: 8px; }
         ha-card { padding: 12px; }
-        /* 2.0.5: the title is its own line, in HA's card header style (theme
+        /* 2.1.0: the title is its own line, in HA's card header style (theme
            variables with HA's defaults as fallbacks). The 12px card padding
            plus 4px gives the header's 16px inset. */
         .card-header { margin: 0; padding: 0 4px 12px; color: var(--ha-card-header-color, var(--primary-text-color)); font-family: var(--ha-card-header-font-family, inherit); font-size: var(--ha-card-header-font-size, var(--ha-font-size-2xl, 24px)); font-weight: var(--ha-font-weight-normal, 400); line-height: var(--ha-line-height-expanded, 1.5); letter-spacing: -0.012em; }
@@ -1712,7 +1712,7 @@ class FrameArtBrowser extends HTMLElement {
         .panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
           padding: 4px 2px 8px; border-bottom: 1px solid var(--divider-color); z-index: 2; }
         .panel-head strong { flex: 1; }
-        /* 2.0.5 sort: the header controls' height and pill shape. */
+        /* 2.1.0 sort: the header controls' height and pill shape. */
         .panel-head .sort { box-sizing: border-box; height: var(--fab-header-h); max-width: 46%; padding: 0 12px; border: 1px solid var(--divider-color); border-radius: 999px; font-size: 1rem; background: var(--card-background-color); color: var(--primary-text-color); cursor: pointer; }
         .close { border: 0; background: transparent; color: var(--primary-text-color); font-size: 18px;
           cursor: pointer; padding: 4px 8px; border-radius: 8px; }
@@ -1726,7 +1726,7 @@ class FrameArtBrowser extends HTMLElement {
         .cropwin { position: absolute; box-sizing: border-box; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0,0,0,.5); cursor: grab; touch-action: pinch-zoom; }
         .cropwin:focus-visible { outline: 3px solid var(--primary-color); }
         .cropwin.ro { cursor: default; pointer-events: none; }
-        /* 2.0.5: previous / next beside the photo; 48 px tap targets. */
+        /* 2.1.0: previous / next beside the photo; 48 px tap targets. */
         .lbstage { position: relative; }
         .lbnav { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; width: 48px; height: 48px; border-radius: 50%; border: 0; padding: 0; background: rgba(0,0,0,.5); color: #fff; font-size: 32px; line-height: 44px; cursor: pointer; }
         .lbnav.prev { left: 4px; }
@@ -1848,7 +1848,7 @@ class FrameArtBrowser extends HTMLElement {
       root.addEventListener("wheel", (event) => this._onOverlayWheel(event), { passive: false });
       root.addEventListener("touchstart", (event) => this._onOverlayTouchStart(event), { passive: true });
       root.addEventListener("touchmove", (event) => this._onOverlayTouchMove(event), { passive: false });
-      // Swipe left / right in the photo popup (2.0.5).
+      // Swipe left / right in the photo popup (2.1.0).
       root.addEventListener("touchstart", (event) => this._onSwipeStart(event), { passive: true });
       root.addEventListener("touchmove", (event) => this._onSwipeMove(event), { passive: true });
       root.addEventListener("touchend", (event) => this._onSwipeEnd(event), { passive: true });
@@ -1962,7 +1962,7 @@ class FrameArtBrowser extends HTMLElement {
   }
 
   // The image (with its crop overlay) in a stage; `nav` puts the ‹ › buttons
-  // at the stage's edges, vertically centred on the image (2.0.5).
+  // at the stage's edges, vertically centred on the image (2.1.0).
   _cropHtml(item, nav = { prev: "", next: "" }) {
     const img = `<img class="big" src="${this._esc(item.full || item.thumb)}" alt="${this._esc(item.name)}">`;
     const stage = (inner) => `<div class="lbstage">${nav.prev}${inner}${nav.next}</div>`;
@@ -2105,7 +2105,7 @@ class FrameArtBrowser extends HTMLElement {
       );
   }
 
-  // ---- open the popup from another card (2.0.5) ----
+  // ---- open the popup from another card (2.1.0) ----
   // A picture card's `tap_action: { action: fire-dom-event, frame_curator:
   // { open: current, frame: media_player.x } }` makes HA fire `ll-custom`
   // (bubbles, composed; detail = the action config) up to window.
@@ -2187,7 +2187,7 @@ class FrameArtBrowser extends HTMLElement {
     this._openLightbox(item, rotation.includes(item.id) ? rotation : [item.id]);
   }
 
-  // ---- previous / next in the photo popup (2.0.5) ----
+  // ---- previous / next in the photo popup (2.1.0) ----
   // The opening view's order: play order for Current rotation (names missing
   // from the index skipped), the rendered order for All, Favorites and tags.
 
@@ -2346,7 +2346,7 @@ class FrameArtBrowser extends HTMLElement {
     // A config error renders no overlay at all.
     const want = (!!this._lightbox || !!this._view || !!this._builder)
       && !this._detached && !this._configError;
-    // 2.0.5: only <html> is locked. HA sets body { height: 100% }; locking
+    // 2.1.0: only <html> is locked. HA sets body { height: 100% }; locking
     // <body> too clipped the page to one screen and the browser dropped the
     // dashboard scroll to the top. The window position is saved, put back if
     // a browser resets it, and put back on unlock; the scrollbar gutter stays

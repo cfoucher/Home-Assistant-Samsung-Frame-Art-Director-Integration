@@ -41,7 +41,7 @@ test("the Current rotation view locks the page; closing it unlocks", async () =>
   const { c, html, body } = await card();
   act(c, "rotation");
   assert.equal(html.style.overflow, "hidden");
-  // 2.0.5: <body> is never locked; with HA's body { height: 100% } that
+  // 2.1.0: <body> is never locked; with HA's body { height: 100% } that
   // collapsed the page and dropped the dashboard scroll to the top.
   assert.equal(body.style.overflow, "");
   act(c, "close-panel");

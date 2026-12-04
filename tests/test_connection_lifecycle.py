@@ -1271,7 +1271,7 @@ async def test_action_rejects_an_unknown_target(hass):
     ("client_error", "setup_error"),
     [
         (AuthenticationRejectedError("rejected"), ConfigEntryAuthFailed),
-        # 2.0.5: an offline TV no longer fails setup (ConfigEntryNotReady); the
+        # 2.1.0: an offline TV no longer fails setup (ConfigEntryNotReady); the
         # entry sets up and reconnects in the background (tests/test_tv_asleep.py).
     ],
 )

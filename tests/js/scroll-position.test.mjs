@@ -1,4 +1,4 @@
-// 2.0.5 bug: opening a view jumped the dashboard to the top (live 2.0.4).
+// 2.1.0 bug: opening a view jumped the dashboard to the top (live 2.0.4).
 // HA sets html { height: 100vh } and body { height: 100% }; the 2.0.3 lock
 // also put overflow: hidden on <body>, which then clips the page to one
 // screen, so the browser clamps window.scrollY to 0. The model below does

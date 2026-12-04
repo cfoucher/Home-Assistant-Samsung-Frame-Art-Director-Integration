@@ -1,4 +1,4 @@
-// 2.0.5: continuous scroll in the library views (IntersectionObserver on a
+// 2.1.0: continuous scroll in the library views (IntersectionObserver on a
 // sentinel), with "Show more" as the fallback and manual trigger.
 
 import assert from "node:assert/strict";

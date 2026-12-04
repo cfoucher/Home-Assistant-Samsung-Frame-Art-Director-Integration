@@ -1,4 +1,4 @@
-// 2.0.5: sort options in the All, Favorites and tag views.
+// 2.1.0: sort options in the All, Favorites and tag views.
 
 import assert from "node:assert/strict";
 import test from "node:test";

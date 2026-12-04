@@ -182,7 +182,7 @@ def record_shown(conn: sqlite3.Connection, name: str, when: datetime) -> None:
 
 
 def last_shown(conn: sqlite3.Connection) -> dict[str, str]:
-    """name -> the latest ``shown_at`` on this frame (2.0.5: the card sorts by it)."""
+    """name -> the latest ``shown_at`` on this frame (2.1.0: the card sorts by it)."""
     return {
         name: when
         for name, when in conn.execute(

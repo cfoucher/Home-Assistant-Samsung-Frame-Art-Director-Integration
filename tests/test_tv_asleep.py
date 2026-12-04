@@ -1,4 +1,4 @@
-"""2.0.5: the frame entry sets up and works while the TV is asleep or off."""
+"""2.1.0: the frame entry sets up and works while the TV is asleep or off."""
 
 from __future__ import annotations
 

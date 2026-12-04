@@ -137,7 +137,7 @@ async def test_index_shape_and_flags(hass, ws, frame, library, hass_client_no_au
         "playlist": ["a.jpg", "b c.jpg", "d.png"],
         "favorites": ["b c.jpg"],
         "on_tv": ["a.jpg"],
-        # 2.0.5: names the art on screen from the media player's content_id.
+        # 2.1.0: names the art on screen from the media player's content_id.
         "on_tv_ids": {"a.jpg": "MY_A"},
         # 2.0.4: the frame's fit mode; crops are edited on the primary only.
         "fit": "smart",

@@ -27,7 +27,7 @@ function rule(css, selector) {
   return match ? match[1] : null;
 }
 
-// 2.0.5: the title is its own line above the header row, in the ha-card
+// 2.1.0: the title is its own line above the header row, in the ha-card
 // header style; the row holds pills, filter, settings, refresh.
 test("the title sits on its own line above the header row; default 'Art Library'", async () => {
   const a = frameRegistry(FRAME_A, "living_room_frame", "devA");

@@ -1,4 +1,4 @@
-"""2.0.5: the Art Mode switch follows the media player's poll."""
+"""2.1.0: the Art Mode switch follows the media player's poll."""
 
 from __future__ import annotations
 

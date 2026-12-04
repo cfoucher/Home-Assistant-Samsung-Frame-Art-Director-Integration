@@ -119,7 +119,7 @@ class TvOperationAborted(TimeoutError):
     """A TV operation was stopped by a connection reset or an unload."""
 
 
-# The card shows this text as is (2.0.5).
+# The card shows this text as is (2.1.0).
 TV_ASLEEP_MESSAGE = "The TV is asleep or off the network"
 
 
@@ -217,7 +217,7 @@ class SamsungFrameClient:
         self._name_roots: tuple[str, ...] | None = None
         # The frame cache: since 2.0 every library upload comes from here.
         self._cache_dir: Path = CACHE_DIR
-        # 2.0.5: the entry sets up without the TV. True once the startup
+        # 2.1.0: the entry sets up without the TV. True once the startup
         # handshake has finished; listeners run then (entities, the frame).
         self._tv_ready = False
         self._connection_listeners: list = []

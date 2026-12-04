@@ -128,7 +128,7 @@ class FrameAutoShuffleSwitch(SwitchEntity):
 
 
 class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
-    """Art Mode on the TV (2.0.5), from the media player's Art Mode poll.
+    """Art Mode on the TV (2.1.0), from the media player's Art Mode poll.
 
     On calls the set_artmode path (with the Wake-on-LAN and power-key
     options); off leaves Art Mode, which shows normal TV. The state is set
