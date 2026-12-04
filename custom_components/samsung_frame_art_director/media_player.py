@@ -20,6 +20,7 @@ from .cache import check_name
 from .compat import create_entry_coordinator
 from .const import CONF_DUID, DOMAIN
 from .runtime import SamsungFrameConfigEntry
+from .tv_entity import TvBackedEntity, tv_ready
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,6 +37,10 @@ async def async_setup_entry(
     async def async_update_data():
         """Fetch art-mode status + current artwork over a single connection."""
         nonlocal failures
+        if not tv_ready(client):
+            # 2.0.5: asleep since startup; the entity is unavailable and the
+            # poll makes no TV call until the handshake finishes.
+            return {"status": None, "content_id": None}
         try:
             data = await client.async_get_state()
         except Exception as err:
@@ -61,7 +66,8 @@ async def async_setup_entry(
     )
     entry.runtime_data.coordinator = coordinator
 
-    await coordinator.async_config_entry_first_refresh()
+    if tv_ready(client):
+        await coordinator.async_config_entry_first_refresh()
 
     async_add_entities([SamsungFrameMediaPlayer(hass, entry, coordinator)])
     # NOTE: the set_artmode / upload_art / playlist services are registered
@@ -71,7 +77,7 @@ async def async_setup_entry(
     # divergent implementation.
 
 
-class SamsungFrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
+class SamsungFrameMediaPlayer(TvBackedEntity, CoordinatorEntity, MediaPlayerEntity):
     """Representation of the Samsung Frame TV."""
 
     _attr_has_entity_name = True
@@ -98,6 +104,15 @@ class SamsungFrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             manufacturer="Samsung",
             model="The Frame",
         )
+
+    async def _async_tv_connected(self) -> None:
+        """The TV answered: poll it now rather than at the next interval.
+
+        (Not on add: setup already did the first refresh when the TV was up.)
+        """
+        await self.coordinator.async_request_refresh()
+        if self.entity_id:
+            self.async_write_ha_state()
 
     @property
     def state(self):

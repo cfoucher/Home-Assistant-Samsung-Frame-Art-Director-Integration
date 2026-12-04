@@ -32,6 +32,8 @@ class SamsungFrameRuntimeData:
     # (interval, enabled) the slideshow timer was last started with; an
     # options write that leaves both alone keeps the running timer.
     timer_settings: tuple[Any, Any] | None = None
+    # 2.0.5: stops the background TV connect loop (set by frame setup).
+    stop_tv_connect: Callable[[], None] | None = None
 
 
 type SamsungFrameConfigEntry = ConfigEntry[SamsungFrameRuntimeData]

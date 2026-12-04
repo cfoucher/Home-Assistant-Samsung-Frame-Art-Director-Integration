@@ -14,6 +14,7 @@ from PIL import Image, ImageOps
 
 from .const import CONF_DUID, DOMAIN
 from .runtime import SamsungFrameConfigEntry
+from .tv_entity import TvBackedEntity, tv_ready
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ async def async_setup_entry(
     client = entry.runtime_data.client
     async_add_entities([SamsungFrameArtImage(hass, entry, client)], True)
 
-class SamsungFrameArtImage(ImageEntity):
+class SamsungFrameArtImage(TvBackedEntity, ImageEntity):
     """Representation of the currently displayed TV art."""
 
     _attr_has_entity_name = True
@@ -70,6 +71,8 @@ class SamsungFrameArtImage(ImageEntity):
 
     async def async_image(self) -> bytes | None:
         """Return bytes of image."""
+        if not tv_ready(self._client):
+            return None  # asleep since startup: no TV call
         _LOGGER.debug("Art Preview: fetching fresh image data")
         art_data = await self._client.async_get_current_art()
         

@@ -71,6 +71,8 @@ class FrameArtBrowser extends HTMLElement {
   static FAV_VIEW = "fav";
   // Not a possible tag name (tags never contain a NUL).
   static ROTATION_VIEW = "\u0000rotation";
+  // The integration's TvAsleepError text (api.TV_ASLEEP_MESSAGE).
+  static TV_ASLEEP = "The TV is asleep or off the network";
   // Page scroll lock shared by every card on the page (see _syncScrollLock).
   static _scroll = { count: 0, saved: null };
   // Header icons as SVG (Material Design Icons: cog, refresh) so both render
@@ -596,7 +598,22 @@ class FrameArtBrowser extends HTMLElement {
     this._flasher(`Moved to position ${index + 1}`);
   }
 
+  // 2.0.5: the frame entry runs while the TV sleeps; its media player is
+  // unavailable then. TV actions say so instead of calling.
+  _tvAsleep() {
+    const id = this._frameEntity();
+    const state = id && this._hass && this._hass.states ? this._hass.states[id] : null;
+    return !!state && state.state === "unavailable";
+  }
+
+  _asleepFlash() {
+    if (!this._tvAsleep()) return false;
+    this._flasher(FrameArtBrowser.TV_ASLEEP, 4000);
+    return true;
+  }
+
   _sendToTv(item) {
+    if (this._asleepFlash()) return;
     this._call("show_now", { name: item.id }).catch((err) => {
       this._flasher(`Show now failed: ${this._errorText(err)}`, 4000);
     });
@@ -912,11 +929,15 @@ class FrameArtBrowser extends HTMLElement {
   _press(key) {
     const id = this._entities[key];
     if (!id || !this._hass) return;
+    if (["trim_tv", "next", "previous"].includes(key) && this._asleepFlash()) return;
     const label = { trim_tv: "Trim TV", next: "Next", previous: "Previous", shuffle: "Shuffle" }[key] || key;
     this._entityCall(id.split(".")[0], "press", {}, id, label);
   }
 
   _entityCall(domain, service, data, entityId, label) {
+    // A TV-backed setting is unavailable while the TV sleeps.
+    const target = this._hass && this._hass.states ? this._hass.states[entityId] : null;
+    if (target && target.state === "unavailable" && this._asleepFlash()) return;
     Promise.resolve()
       .then(() => this._hass.callService(domain, service, data, { entity_id: entityId }))
       .catch((err) => {
@@ -1992,6 +2013,7 @@ class FrameArtBrowser extends HTMLElement {
         this._render();
         return;
       }
+      if ((act === "pl-previous" || act === "pl-next") && this._asleepFlash()) return;
       if (act === "pl-previous") { this._playlistAction("playlist_previous", {}, "Previous"); this._flasher("Previous"); return; }
       if (act === "pl-next") { this._playlistAction("playlist_next", {}, "Next"); this._flasher("Next"); return; }
       if (act === "pl-shuffle") { this._playlistAction("playlist_shuffle", {}, "Shuffle"); this._flasher("Shuffled"); return; }

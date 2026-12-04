@@ -43,6 +43,7 @@ from homeassistant.util import dt as dt_util
 from . import crop as crop_mod
 from . import frame_store, migration, replica
 from . import playlist as pl
+from .api import TvAsleepError
 from .const import (
     CONF_HA_WINDOW,
     CONF_TV_WINDOW,
@@ -298,6 +299,13 @@ class FrameRuntime:
 
     # -- the TV ---------------------------------------------------------------
 
+    def _tv_ready(self) -> bool:
+        """False until the TV has answered the startup handshake (2.0.5).
+
+        Clients without the attribute (older fakes) count as ready.
+        """
+        return bool(getattr(self.client, "tv_ready", True))
+
     async def _art_status(self) -> str | None:
         """'on', another known status, or None when the TV did not answer."""
         try:
@@ -523,6 +531,10 @@ class FrameRuntime:
         async with self._display_lock:
             if pl.current(self._playlist) is None:
                 return TICK_DONE
+            if not self._tv_ready():
+                # Asleep since startup: hold like Art Mode off. A missed tick
+                # does not advance the cursor; the playlist resumes where it was.
+                return TICK_GATED
             status = await self._art_status()
             if status is None:
                 return TICK_UNKNOWN
@@ -550,7 +562,15 @@ class FrameRuntime:
             await self._record_shown(shown)
 
     async def _gate(self, action: str) -> bool:
+        """True when Art Mode is on; False (skipped) when it is off.
+
+        Raises TvAsleepError when the TV has not answered at all (2.0.5).
+        """
+        if not self._tv_ready():
+            raise TvAsleepError
         status = await self._art_status()
+        if status is None:
+            raise TvAsleepError
         if status != "on":
             _LOGGER.info(
                 "Frame %s: %s skipped, Art Mode is %s", self.entry.title, action, status or "unknown"
@@ -628,7 +648,7 @@ class FrameRuntime:
     async def fill_and_trim(self) -> None:
         """Upload missing window items, then delete tracked uploads outside it."""
         async with self._fill_lock:
-            if pl.current(self._playlist) is None:
+            if pl.current(self._playlist) is None or not self._tv_ready():
                 return
             if await self._art_status() != "on":
                 return
@@ -703,6 +723,8 @@ class FrameRuntime:
 
     async def trim_tv(self) -> None:
         """Run fill and trim now (the Trim TV action)."""
+        if not self._tv_ready():
+            raise TvAsleepError
         await self.fill_and_trim()
 
     # -- membership and order -------------------------------------------------

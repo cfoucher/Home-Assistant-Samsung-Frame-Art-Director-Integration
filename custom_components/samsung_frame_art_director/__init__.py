@@ -1031,38 +1031,102 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
         await client.async_initialize_database()
     except Exception as err:  # noqa: BLE001
         raise ConfigEntryNotReady(f"Library database initialization failed: {err}") from err
-    try:
-        # Validate the saved token without opening a new pairing flow. An
-        # explicit rejection, and a handshake that never completes against a
-        # TV that is demonstrably reachable, both start reauth — the latter is
-        # the on-screen approval dialog, which only the user can clear.
-        # Genuine unreachability and missing device information remain
-        # retryable setup failures.
-        await client.async_connect_and_pair()
-    except AuthenticationRejectedError as err:
-        _LOGGER.debug("Client pairing failed (auth): %r", err, exc_info=True)
-        raise ConfigEntryAuthFailed from err
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Client connect_and_pair failed: %r", err, exc_info=True)
-        raise ConfigEntryNotReady from err
-
-    # If we obtained a new token, persist it into the ConfigEntry
-    if client.token and client.token != entry.data.get("token"):
-        _LOGGER.info("Token updated for host=%s; persisting to ConfigEntry", entry.data.get("host"))
-        new_data = {**entry.data, "token": client.token}
-        hass.config_entries.async_update_entry(entry, data=new_data)
-
     if library is None:
         await client.async_disconnect()
         raise ConfigEntryNotReady("library entry not loaded")
+
+    # 2.0.5: the entry never waits on the TV. Validate the saved token in the
+    # background (no pairing flow) and give it a short probe: an awake TV is
+    # usually connected before the platforms start; an asleep one is retried
+    # with back-off while the frame DB, playlist and card work without it.
+    probe = {"active": True}
+    connect_task = entry.async_create_background_task(
+        hass,
+        _async_tv_connect_loop(hass, entry, client, probe, AuthenticationRejectedError),
+        f"frame tv connect {entry.entry_id}",
+    )
+
+    def _stop_connect_loop() -> None:
+        if not connect_task.done():
+            connect_task.cancel()
+
+    await asyncio.wait({connect_task}, timeout=TV_PROBE_SECONDS)
+    probe["active"] = False
+    if connect_task.done() and not connect_task.cancelled() and connect_task.result() == _CONNECT_AUTH:
+        # A rejection during the probe: HA starts the reauth flow.
+        raise ConfigEntryAuthFailed(f"{entry.data.get('host')} rejected the saved authentication")
+    if not client.tv_ready:
+        _LOGGER.info(
+            "Frame %s: TV not answering; set up without it and retrying in the background",
+            entry.data.get("host"),
+        )
+    try:
+        ok = await _async_setup_frame_runtime(
+            hass, entry, client, library, entry_db_path, local_db_path, name_dirs
+        )
+    except BaseException:
+        _stop_connect_loop()
+        raise
+    entry.runtime_data.stop_tv_connect = _stop_connect_loop
+    entry.async_on_unload(_stop_connect_loop)
+    return ok
+
+
+# 2.0.5: the background TV connection (see _async_setup_frame).
+TV_PROBE_SECONDS = 8
+TV_RECONNECT_DELAYS = (30, 60, 120, 300, 600, 900)
+_CONNECT_OK = "connected"
+_CONNECT_AUTH = "auth"
+
+
+async def _async_tv_connect_loop(hass, entry, client, probe, auth_error) -> str:
+    """Finish the startup handshake whenever the TV answers.
+
+    Retries with back-off (the last delay repeats). On success it persists a
+    refreshed token and wakes the frame (fill and trim); the client tells the
+    TV-backed entities itself. A rejected token starts the reauth flow, or,
+    during the setup probe, lets setup raise ConfigEntryAuthFailed.
+    """
+    attempt = 0
+    while True:
+        try:
+            await client.async_connect_and_pair()
+        except auth_error as err:
+            _LOGGER.debug("Frame %s: saved token rejected: %r", client.host, err)
+            if not probe["active"]:
+                entry.async_start_reauth(hass)
+            return _CONNECT_AUTH
+        except Exception as err:  # noqa: BLE001 - asleep or off the network
+            _LOGGER.debug("Frame %s: TV not answering: %r", client.host, err)
+        else:
+            if client.token and client.token != entry.data.get("token"):
+                _LOGGER.info("Token updated for host=%s; persisting", entry.data.get("host"))
+                hass.config_entries.async_update_entry(entry, data={**entry.data, "token": client.token})
+            runtime = getattr(entry, "runtime_data", None)
+            if runtime is not None and runtime.frame is not None:
+                runtime.frame.request_fill()
+            _LOGGER.info("Frame %s: TV connected", client.host)
+            return _CONNECT_OK
+        delay = TV_RECONNECT_DELAYS[min(attempt, len(TV_RECONNECT_DELAYS) - 1)]
+        attempt += 1
+        await asyncio.sleep(delay)
+
+
+async def _async_setup_frame_runtime(
+    hass, entry, client, library, entry_db_path, local_db_path, name_dirs
+) -> bool:
+    """The TV-independent part of frame setup: runtime, platforms, timer."""
     if entry.data.get(migration.CONF_MIGRATE_FRAME_DATA):
         # Once, before the playlist loads: the v3 selection becomes the playlist.
+        # The on-screen item is only a cursor hint; it is not asked while asleep.
         await migration.async_migrate_frame_data(
             hass,
             entry,
             frame_db=entry_db_path,
             library_db=library.primary.db_path if library.primary is not None else local_db_path,
-            current_content_id=await _async_current_content_id(client),
+            current_content_id=(
+                await _async_current_content_id(client) if client.tv_ready else None
+            ),
             name_dirs=name_dirs,
         )
     # Load before registering: the sync must never see an unloaded (empty)
@@ -1221,6 +1285,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     if runtime.retry_unsub:
         runtime.retry_unsub()
         runtime.retry_unsub = None
+    if runtime.stop_tv_connect:
+        runtime.stop_tv_connect()
     # A stuck TV worker must not hang the unload (or a reload): abort every
     # in-flight operation first (bounded, about 1 s) ...
     await _async_reset_tv(runtime.client, close=False)

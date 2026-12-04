@@ -16,6 +16,7 @@ from .const import (
     DOMAIN,
 )
 from .runtime import SamsungFrameConfigEntry, frame_device_info
+from .tv_entity import TvBackedEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -115,7 +116,7 @@ class FrameAutoShuffleSwitch(SwitchEntity):
         self.async_write_ha_state()
 
 
-class SamsungFrameBrightnessSensorSwitch(SwitchEntity):
+class SamsungFrameBrightnessSensorSwitch(TvBackedEntity, SwitchEntity):
     """Auto-brightness (Art Mode light sensor). Backed by the TV, read once."""
 
     _attr_has_entity_name = True
@@ -141,11 +142,9 @@ class SamsungFrameBrightnessSensorSwitch(SwitchEntity):
     def is_on(self) -> bool | None:
         return self._is_on
 
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
+    async def async_read_tv(self) -> None:
         val = await self._client.async_get_artmode_setting("brightness_sensor_setting")
         self._is_on = str(val).lower() in ("on", "1", "true") if val is not None else None
-        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs) -> None:
         await self._client.async_set_brightness_sensor(True)
