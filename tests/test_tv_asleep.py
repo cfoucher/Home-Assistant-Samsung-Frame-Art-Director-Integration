@@ -192,6 +192,133 @@ async def test_an_invalid_token_during_the_probe_still_fails_setup_for_reauth(ha
     assert getattr(entry, "runtime_data", None) is None
 
 
+# -- 2.1.0 review: faster reconnect, kicks, a missed fill ----------------------
+
+
+def test_reconnect_backoff_is_capped_near_a_minute():
+    assert max(api_init.TV_RECONNECT_DELAYS) <= 120
+    assert max(api_init.TV_RECONNECT_DELAYS) >= 60
+
+
+async def test_short_retries_never_open_a_websocket_on_an_asleep_tv(hass, monkeypatch):
+    """The REST wake gate runs before any socket, so frequent retries cannot
+    put the 'Allow this device?' dialog on a TV that is asleep."""
+    from custom_components.samsung_frame_art_director import api
+
+    monkeypatch.setattr(api, "WAKE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(api, "WAKE_POLL_SECONDS", 0.01)
+    client = SamsungFrameClient(hass, "frame.local", token="SAVED", port=8002)
+    monkeypatch.setattr(client, "_async_rest_ready", AsyncMock(return_value=False))
+    make_tv = MagicMock(side_effect=AssertionError("a websocket was opened"))
+    monkeypatch.setattr(client, "_make_tv", make_tv)
+    for _ in range(5):
+        with pytest.raises(DeviceUnavailableError, match="did not finish waking"):
+            await client.async_connect_and_pair()
+    make_tv.assert_not_called()
+    assert client.tv_ready is False
+
+
+async def test_kick_retries_at_once_and_stops_after_unload(hass, tmp_path):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local", "token": "SAVED"})
+    entry.add_to_hass(hass)
+    client = _client(side_effect=DeviceUnavailableError("asleep"))
+    p = _setup_patches(hass, tmp_path, client)
+    with p[0], p[1], p[2], p[3], p[4], patch.object(api_init, "TV_RECONNECT_DELAYS", (30,)):
+        assert await api_init.async_setup_entry(hass, entry)
+        await asyncio.sleep(0.05)
+        count = client.async_connect_and_pair.await_count
+        entry.runtime_data.kick_tv_connect()
+        await _until(lambda: client.async_connect_and_pair.await_count == count + 1)
+        # Awake: a kick does nothing.
+        client.tv_ready = True
+        entry.runtime_data.kick_tv_connect()
+        await asyncio.sleep(0.05)
+        assert client.async_connect_and_pair.await_count == count + 1
+        client.tv_ready = False
+        kick = entry.runtime_data.kick_tv_connect
+        with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+            assert await api_init.async_unload_entry(hass, entry)
+        kick()  # after unload: nothing restarts
+    await asyncio.sleep(0.05)
+    assert client.async_connect_and_pair.await_count == count + 1
+
+
+async def test_kick_restarts_a_finished_loop_but_not_after_a_rejection(hass, tmp_path):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local", "token": "SAVED"})
+    entry.add_to_hass(hass)
+    client = _client(side_effect=[DeviceUnavailableError("asleep"), None, DeviceUnavailableError("asleep again")])
+    p = _setup_patches(hass, tmp_path, client)
+    with p[0], p[1], p[2], p[3], p[4], p[5]:
+        assert await api_init.async_setup_entry(hass, entry)
+        await _until(lambda: client.async_connect_and_pair.await_count == 2)
+        await asyncio.sleep(0.02)  # the loop ended: connected
+        client.tv_ready = False  # the client lost the TV again (reset)
+        entry.runtime_data.kick_tv_connect()
+        await _until(lambda: client.async_connect_and_pair.await_count >= 3)
+        with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+            assert await api_init.async_unload_entry(hass, entry)
+
+    entry2 = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local", "token": "SAVED"})
+    entry2.add_to_hass(hass)
+    client2 = _client(side_effect=[DeviceUnavailableError("asleep"), AuthenticationRejectedError("no")])
+    p = _setup_patches(hass, tmp_path, client2)
+    with p[0], p[1], p[2], p[3], p[4], patch.object(api_init, "TV_RECONNECT_DELAYS", (0.1,)), \
+            patch.object(MockConfigEntry, "async_start_reauth"):
+        assert await api_init.async_setup_entry(hass, entry2)
+        await _until(lambda: client2.async_connect_and_pair.await_count == 2)
+        await asyncio.sleep(0.02)
+        entry2.runtime_data.kick_tv_connect()
+        await asyncio.sleep(0.05)
+        assert client2.async_connect_and_pair.await_count == 2, "reauth owns it now"
+        with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+            assert await api_init.async_unload_entry(hass, entry2)
+
+
+async def test_reset_button_and_set_artmode_kick_the_loop(hass, tmp_path):
+    from custom_components.samsung_frame_art_director import button
+
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await api_init.async_setup(hass, {})
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local", "token": "SAVED"})
+    entry.add_to_hass(hass)
+    client = _client(side_effect=DeviceUnavailableError("asleep"))
+    client.async_set_artmode = AsyncMock(side_effect=DeviceUnavailableError("asleep"))
+    p = _setup_patches(hass, tmp_path, client)
+    with p[0], p[1], p[2], p[3], p[4], patch.object(api_init, "TV_RECONNECT_DELAYS", (30,)):
+        assert await api_init.async_setup_entry(hass, entry)
+        await asyncio.sleep(0.05)
+        count = client.async_connect_and_pair.await_count
+        await button.FrameResetConnectionButton(entry).async_press()
+        client.async_reset_connection.assert_awaited()
+        await _until(lambda: client.async_connect_and_pair.await_count == count + 1)
+        target = SimpleNamespace(runtime=entry.runtime_data, entry=entry)
+        with patch.object(api_init, "async_resolve_action_targets", AsyncMock(return_value=[target])):
+            await hass.services.async_call(DOMAIN, "set_artmode", {"enabled": True}, blocking=True)
+        await _until(lambda: client.async_connect_and_pair.await_count == count + 2)
+        with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+            assert await api_init.async_unload_entry(hass, entry)
+
+
+async def test_a_handshake_during_runtime_setup_still_fills(hass, tmp_path):
+    """The TV answered after the probe but before runtime.frame was set."""
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local", "token": "SAVED"})
+    entry.add_to_hass(hass)
+    client = _client(side_effect=DeviceUnavailableError("asleep"))
+    original = FrameRuntime.async_load
+
+    async def _load(self):
+        client.tv_ready = True  # the loop connected meanwhile, before runtime.frame
+        await original(self)
+
+    p = _setup_patches(hass, tmp_path, client)
+    with p[0], p[1], p[2], p[3], p[4], p[5], patch.object(FrameRuntime, "async_load", _load), \
+            patch.object(FrameRuntime, "request_fill") as fill:
+        assert await api_init.async_setup_entry(hass, entry)
+        fill.assert_called_once()
+        with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
+            assert await api_init.async_unload_entry(hass, entry)
+
+
 # -- the frame runtime ------------------------------------------------------
 
 

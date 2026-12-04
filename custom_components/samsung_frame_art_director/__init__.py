@@ -368,6 +368,12 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                 await async_apply_artmode(hass, target.entry.options, client, enabled)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("set_artmode error on host=%s: %r", getattr(client, "host", "?"), err)
+            finally:
+                # 2.1.0: a wake attempt on a TV that slept through startup
+                # retries the handshake now (a no-op once it has answered).
+                kick = getattr(target.runtime, "kick_tv_connect", None)
+                if callable(kick):
+                    kick()
 
     async def _svc_upload_art(call: ServiceCall) -> dict | None:
         path = call.data.get("path")
@@ -1045,16 +1051,38 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     # background (no pairing flow) and give it a short probe: an awake TV is
     # usually connected before the platforms start; an asleep one is retried
     # with back-off while the frame DB, playlist and card work without it.
-    probe = {"active": True}
-    connect_task = entry.async_create_background_task(
-        hass,
-        _async_tv_connect_loop(hass, entry, client, probe, AuthenticationRejectedError),
-        f"frame tv connect {entry.entry_id}",
-    )
+    probe = {"active": True, "stopped": False}
+    wake = asyncio.Event()
+    loop_state: dict = {"task": None}
+
+    def _start_loop():
+        loop_state["task"] = entry.async_create_background_task(
+            hass,
+            _async_tv_connect_loop(hass, entry, client, probe, AuthenticationRejectedError, wake),
+            f"frame tv connect {entry.entry_id}",
+        )
+        return loop_state["task"]
+
+    connect_task = _start_loop()
 
     def _stop_connect_loop() -> None:
-        if not connect_task.done():
-            connect_task.cancel()
+        probe["stopped"] = True
+        task = loop_state["task"]
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _kick_connect_loop() -> None:
+        """Retry the TV now, unless it already answered or reauth owns it."""
+        if probe["stopped"] or client.tv_ready:
+            return
+        task = loop_state["task"]
+        if task is not None and not task.done():
+            wake.set()  # cut the back-off wait short
+            return
+        if task is not None and not task.cancelled() and task.result() == _CONNECT_AUTH:
+            return
+        wake.clear()
+        _start_loop()
 
     await asyncio.wait({connect_task}, timeout=TV_PROBE_SECONDS)
     probe["active"] = False
@@ -1074,18 +1102,24 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
         _stop_connect_loop()
         raise
     entry.runtime_data.stop_tv_connect = _stop_connect_loop
+    entry.runtime_data.kick_tv_connect = _kick_connect_loop
     entry.async_on_unload(_stop_connect_loop)
     return ok
 
 
-# 2.0.5: the background TV connection (see _async_setup_frame).
+# The background TV connection (see _async_setup_frame). The back-off is
+# capped at 90 s (2.1.0): once the TV wakes, ticks, fill and the TV entities
+# come back within about a minute and a half. Frequent retries are safe: each
+# attempt first waits for the TV's REST endpoint to report it powered on
+# (_async_wait_for_awake_tv), so an asleep TV never gets a websocket and never
+# shows the pairing dialog.
 TV_PROBE_SECONDS = 8
-TV_RECONNECT_DELAYS = (30, 60, 120, 300, 600, 900)
+TV_RECONNECT_DELAYS = (15, 30, 60, 90)
 _CONNECT_OK = "connected"
 _CONNECT_AUTH = "auth"
 
 
-async def _async_tv_connect_loop(hass, entry, client, probe, auth_error) -> str:
+async def _async_tv_connect_loop(hass, entry, client, probe, auth_error, wake=None) -> str:
     """Finish the startup handshake whenever the TV answers.
 
     Retries with back-off (the last delay repeats). On success it persists a
@@ -1115,7 +1149,17 @@ async def _async_tv_connect_loop(hass, entry, client, probe, auth_error) -> str:
             return _CONNECT_OK
         delay = TV_RECONNECT_DELAYS[min(attempt, len(TV_RECONNECT_DELAYS) - 1)]
         attempt += 1
-        await asyncio.sleep(delay)
+        if wake is None:
+            await asyncio.sleep(delay)
+            continue
+        # A kick (Reset TV connection, set_artmode) ends the wait early and
+        # starts the back-off again from the shortest delay.
+        try:
+            await asyncio.wait_for(wake.wait(), delay)
+            attempt = 0
+        except TimeoutError:
+            pass
+        wake.clear()
 
 
 async def _async_setup_frame_runtime(
@@ -1162,6 +1206,10 @@ async def _async_setup_frame_runtime(
         raise
     # The cache window follows this frame from now on.
     library.sync.request_run()
+    # 2.1.0: a handshake that finished after the probe but before runtime.frame
+    # existed skipped the connect loop's fill; fill now (requests coalesce).
+    if getattr(client, "tv_ready", False) is True:
+        frame.request_fill()
 
     # Register update listener to reload entry when options change
     entry.async_on_unload(entry.add_update_listener(async_update_options))

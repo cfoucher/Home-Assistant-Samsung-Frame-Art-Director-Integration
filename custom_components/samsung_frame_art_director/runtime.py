@@ -34,6 +34,9 @@ class SamsungFrameRuntimeData:
     timer_settings: tuple[Any, Any] | None = None
     # 2.0.5: stops the background TV connect loop (set by frame setup).
     stop_tv_connect: Callable[[], None] | None = None
+    # 2.1.0: retry the TV now (Reset TV connection, set_artmode, the Art Mode
+    # switch); a no-op once the TV has answered.
+    kick_tv_connect: Callable[[], None] | None = None
 
 
 type SamsungFrameConfigEntry = ConfigEntry[SamsungFrameRuntimeData]
