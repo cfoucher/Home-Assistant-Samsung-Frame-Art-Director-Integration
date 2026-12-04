@@ -20,16 +20,22 @@ from custom_components.samsung_frame_art_director.runtime import SamsungFrameRun
 
 
 @pytest.fixture
-async def art(hass):
+def options():
+    return {}
+
+
+@pytest.fixture
+async def art(hass, options):
     client = MagicMock(name="tv")
     client.host = "frame.local"
     client.tv_ready = True
     client.add_connection_listener = MagicMock(return_value=lambda: None)
     client.async_set_artmode = AsyncMock()
     client.async_get_state = AsyncMock(return_value={"status": "off", "content_id": None})
-    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local"}, options={}, title="Living")
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "frame.local"}, options=options, title="Living")
     entry.add_to_hass(hass)
     entry.runtime_data = SamsungFrameRuntimeData(client=client, frame=None)
+    entry.runtime_data.kick_tv_connect = MagicMock(name="kick")
     add = MagicMock()
     await switch.async_setup_entry(hass, entry, add)
     entities = [e for call in add.call_args_list for e in call.args[0]]
@@ -73,9 +79,30 @@ async def test_turn_on_and_off_call_set_artmode_optimistically_then_refresh(art)
         await entity.async_turn_off()
         client.async_set_artmode.assert_awaited_with(False)
         assert entity.is_on is False
-    # The next poll wins over the optimistic value.
-    coordinator.async_set_updated_data({"status": "on", "content_id": None})
-    assert entity.is_on is True
+
+
+async def test_the_optimistic_state_holds_until_the_poll_agrees_or_10_s(art):
+    entity, _client, coordinator = art
+    coordinator.async_set_updated_data({"status": "off", "content_id": None})
+    clock = [1000.0]
+    with (
+        patch.object(switch, "monotonic", lambda: clock[0]),
+        patch.object(coordinator, "async_request_refresh", AsyncMock()),
+    ):
+        await entity.async_turn_on()
+        # A poll that still says off (the TV is slow) does not flip it back.
+        clock[0] += 3
+        coordinator.async_set_updated_data({"status": "off", "content_id": None})
+        assert entity.is_on is True
+        # The poll agrees: the poll owns the state again.
+        coordinator.async_set_updated_data({"status": "on", "content_id": None})
+        coordinator.async_set_updated_data({"status": "off", "content_id": None})
+        assert entity.is_on is False
+        # Never agreeing: after 10 s the poll wins.
+        await entity.async_turn_on()
+        clock[0] += 11
+        coordinator.async_set_updated_data({"status": "off", "content_id": None})
+        assert entity.is_on is False
 
 
 async def test_unavailable_while_the_tv_is_unreachable(art):
@@ -86,6 +113,52 @@ async def test_unavailable_while_the_tv_is_unreachable(art):
     assert entity.available is False
     with pytest.raises(TvAsleepError, match=TV_ASLEEP_MESSAGE):
         await entity.async_turn_on()
+    client.async_set_artmode.assert_not_awaited()
+
+
+WOL = {"use_wol_before_on": True, "mac_address": "aa:bb:cc:dd:ee:ff"}
+
+
+@pytest.mark.parametrize("options", [WOL, {"use_power_key_on_off": True}])
+async def test_a_wake_path_keeps_the_switch_available_while_asleep(art, options):
+    entity, client, _coordinator = art
+    client.tv_ready = False
+    assert entity.available is True
+
+
+@pytest.mark.parametrize("options", [WOL])
+async def test_turn_on_while_asleep_runs_the_wake_path_and_kicks(hass, art, options):
+    entity, client, _coordinator = art
+    client.tv_ready = False
+    apply = AsyncMock(side_effect=DeviceUnavailableError("still waking"))
+    with patch("custom_components.samsung_frame_art_director.async_apply_artmode", apply):
+        await entity.async_turn_on()  # Wake-on-LAN sent: no error for a TV still waking
+    apply.assert_awaited_once()
+    assert apply.await_args.args[1:] == (WOL, client, True)
+    entity._entry.runtime_data.kick_tv_connect.assert_called_once()
+    assert entity.is_on is not True, "not on until the TV says so"
+
+
+@pytest.mark.parametrize("options", [{"use_power_key_on_off": True}])
+async def test_power_key_only_reports_a_tv_that_did_not_answer(art, options):
+    entity, client, _coordinator = art
+    client.tv_ready = False
+    apply = AsyncMock(side_effect=DeviceUnavailableError("no socket"))
+    with (
+        patch("custom_components.samsung_frame_art_director.async_apply_artmode", apply),
+        pytest.raises(TvAsleepError),
+    ):
+        await entity.async_turn_on()
+    apply.assert_awaited_once()
+    entity._entry.runtime_data.kick_tv_connect.assert_called_once()
+
+
+@pytest.mark.parametrize("options", [WOL])
+async def test_turn_off_while_asleep_is_still_the_asleep_error(art, options):
+    entity, client, _coordinator = art
+    client.tv_ready = False
+    with pytest.raises(TvAsleepError):
+        await entity.async_turn_off()
     client.async_set_artmode.assert_not_awaited()
 
 

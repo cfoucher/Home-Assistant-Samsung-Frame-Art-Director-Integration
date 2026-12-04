@@ -1,5 +1,6 @@
 """Switch platform for Samsung Frame Art Director."""
 import logging
+from time import monotonic
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
@@ -23,6 +24,9 @@ from .runtime import SamsungFrameConfigEntry, frame_device_info
 from .tv_entity import TvBackedEntity, tv_ready
 
 _LOGGER = logging.getLogger(__name__)
+
+# The Art Mode switch keeps its optimistic state this long unless a poll agrees.
+OPTIMISTIC_SECONDS = 10
 
 
 async def async_setup_entry(
@@ -141,13 +145,25 @@ class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
         self._entry = entry
         self._client = client
         self._optimistic: bool | None = None
+        self._optimistic_until = 0.0
         self._attr_unique_id = f"{entry.entry_id}_art_mode"
         self._attr_device_info = frame_device_info(entry)
 
+    def _wake_path(self) -> tuple[bool, bool]:
+        """(Wake-on-LAN, power key) configured for turning Art Mode on."""
+        options = self._entry.options or {}
+        wol = bool(options.get("use_wol_before_on") and options.get("mac_address"))
+        return wol, bool(options.get("use_power_key_on_off"))
+
     @property
-    def is_on(self) -> bool | None:
-        if self._optimistic is not None:
-            return self._optimistic
+    def available(self) -> bool:
+        # 2.1.0: with a wake path configured, On can wake a TV that slept
+        # through startup, so the switch stays available while it is asleep.
+        if any(self._wake_path()):
+            return CoordinatorEntity.available.fget(self)
+        return super().available
+
+    def _poll_state(self) -> bool | None:
         status = (self.coordinator.data or {}).get("status")
         if status in ("on", "true", "1"):
             return True
@@ -155,16 +171,46 @@ class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
             return False
         return None
 
+    @property
+    def is_on(self) -> bool | None:
+        if self._optimistic is not None:
+            return self._optimistic
+        return self._poll_state()
+
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._optimistic = None  # a poll wins over the optimistic value
+        # The optimistic value holds until a poll agrees or OPTIMISTIC_SECONDS
+        # pass: the TV can report the old state for a poll or two (2.1.0).
+        if self._optimistic is not None and (
+            self._poll_state() == self._optimistic or monotonic() >= self._optimistic_until
+        ):
+            self._optimistic = None
         super()._handle_coordinator_update()
+
+    def _kick(self) -> None:
+        kick = getattr(self._entry.runtime_data, "kick_tv_connect", None)
+        if callable(kick):
+            kick()
 
     async def _async_set(self, enabled: bool) -> None:
         from . import async_apply_artmode  # the integration's set_artmode path
 
         if not tv_ready(self._client):
-            raise TvAsleepError
+            wol, power_key = self._wake_path()
+            if not enabled or not (wol or power_key):
+                raise TvAsleepError
+            # Asleep since startup with a wake path: wake it, then retry the
+            # handshake now. The state follows once the TV answers.
+            try:
+                await async_apply_artmode(self.hass, self._entry.options, self._client, True)
+            except Exception as err:  # noqa: BLE001
+                if not wol:
+                    raise TvAsleepError from err
+                # The magic packet went out; a TV still waking does not answer yet.
+                _LOGGER.debug("Art Mode on: woke %s, not answering yet: %r", self._client.host, err)
+            finally:
+                self._kick()
+            return
         try:
             await async_apply_artmode(self.hass, self._entry.options, self._client, enabled)
         except HomeAssistantError:
@@ -176,6 +222,7 @@ class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
                 f"Could not turn Art Mode {'on' if enabled else 'off'}: {err}"
             ) from err
         self._optimistic = enabled
+        self._optimistic_until = monotonic() + OPTIMISTIC_SECONDS
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
