@@ -38,7 +38,7 @@ test("open locks the page; close restores the previous values", async () => {
   tileClick(c, "a.jpg");
   assert.ok(c._lightbox);
   assert.equal(html.style.overflow, "hidden");
-  assert.equal(body.style.overflow, "hidden");
+  assert.equal(body.style.overflow, "", "2.0.5: body is never locked");
 
   // A re-render while open keeps the lock and does not re-save "hidden".
   c._render();
@@ -64,7 +64,7 @@ test("closing by the backdrop and by the panel backdrop restores", async () => {
   assert.equal(body.style.overflow, "");
 
   tileClick(c, "b.jpg");
-  assert.equal(body.style.overflow, "hidden");
+  assert.equal(body.style.overflow, "", "2.0.5: body is never locked");
   // A click on another overlay closes everything through a render.
   overlayClick(c, "viewer");
   assert.equal(c._lightbox, null);
@@ -112,7 +112,7 @@ test("two cards share one scroll lock: closing A keeps B locked", async () => {
 
   cardA._closeLightbox();
   assert.equal(html.style.overflow, "hidden", "B's popup is still open");
-  assert.equal(body.style.overflow, "hidden");
+  assert.equal(body.style.overflow, "", "2.0.5: body is never locked");
 
   cardB._closeLightbox();
   assert.equal(html.style.overflow, "auto");

@@ -2228,21 +2228,39 @@ class FrameArtBrowser extends HTMLElement {
     // A config error renders no overlay at all.
     const want = (!!this._lightbox || !!this._view || !!this._builder)
       && !this._detached && !this._configError;
+    // 2.0.5: only <html> is locked. HA sets body { height: 100% }; locking
+    // <body> too clipped the page to one screen and the browser dropped the
+    // dashboard scroll to the top. The window position is saved, put back if
+    // a browser resets it, and put back on unlock; the scrollbar gutter stays
+    // reserved so nothing shifts.
     const shared = FrameArtBrowser._scroll;
+    const win = typeof window !== "undefined" ? window : null;
+    const html = typeof document !== "undefined" ? document.documentElement : null;
+    const scrollY = () => (win && Number.isFinite(win.scrollY) ? win.scrollY : null);
+    const putBack = (y) => {
+      if (y !== null && win && typeof win.scrollTo === "function" && scrollY() !== y) win.scrollTo(0, y);
+    };
     if (want && !this._scrollLock) {
       this._scrollLock = true;
       shared.count += 1;
-      if (shared.count === 1) {
-        const targets = [document.documentElement, document.body].filter((el) => el && el.style);
-        shared.saved = targets.map((el) => [el, el.style.overflow]);
-        for (const el of targets) el.style.overflow = "hidden";
+      if (shared.count === 1 && html && html.style) {
+        const saved = scrollY();
+        shared.saved = { overflow: html.style.overflow, gutter: html.style.scrollbarGutter, scrollY: saved };
+        html.style.scrollbarGutter = "stable";
+        html.style.overflow = "hidden";
+        putBack(saved);
       }
     } else if (!want && this._scrollLock) {
       this._scrollLock = false;
       shared.count = Math.max(0, shared.count - 1);
       if (shared.count === 0 && shared.saved) {
-        for (const [el, previous] of shared.saved) el.style.overflow = previous;
+        const saved = shared.saved;
         shared.saved = null;
+        if (html && html.style) {
+          html.style.overflow = saved.overflow;
+          html.style.scrollbarGutter = saved.gutter || "";
+        }
+        putBack(saved.scrollY);
       }
     }
   }
