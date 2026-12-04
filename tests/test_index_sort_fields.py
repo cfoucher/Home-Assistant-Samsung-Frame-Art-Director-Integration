@@ -56,6 +56,27 @@ def test_last_shown_is_none_without_a_history_table(tmp_path):
     assert all(item["last_shown"] is None for item in items)
 
 
+def test_index_maps_on_tv_content_ids_to_names(tmp_path):
+    """F: the card maps the TV's content_id to a library name with this."""
+    replica_path = tmp_path / "replica.db"
+    frame_db = tmp_path / "frame.db"
+    _replica(replica_path)
+    with closing(sqlite3.connect(frame_db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE art_library (content_id TEXT PRIMARY KEY, created_at TIMESTAMP, "
+            "last_displayed_at TIMESTAMP, on_tv INTEGER DEFAULT 0, is_favorite INTEGER DEFAULT 0, "
+            "tags TEXT, category TEXT, source_file TEXT, deleted_at TIMESTAMP, width INTEGER, height INTEGER)"
+        )
+        frame_store.ensure_frame_schema(conn)
+        conn.executemany(
+            "INSERT INTO art_library (content_id, created_at, on_tv, name) VALUES (?, '2026-01-01', ?, ?)",
+            [("MY_A", 1, "a.jpg"), ("MY_X", 1, "oneoff/x.jpg"), ("MY_OLD", 0, "b.jpg")],
+        )
+    result = build_index_data(str(replica_path), str(frame_db), set)
+    assert result[3] == ["a.jpg"]
+    assert result[4] == {"a.jpg": "MY_A"}, "library uploads on the TV only"
+
+
 def test_frame_store_last_shown(tmp_path):
     with closing(sqlite3.connect(tmp_path / "f.db")) as conn, conn:
         frame_store.ensure_frame_schema(conn)

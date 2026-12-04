@@ -191,8 +191,8 @@ def build_index_data(
     frame_db_path: str,
     cache_names: Callable[[], set[str]],
     mode: str = crop_mod.MODE_SMART,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
-    """Blocking: (items, tag summary, favourites, on-TV names).
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str], dict[str, str]]:
+    """Blocking: (items, tag summary, favourites, on-TV names, on-TV name -> content id).
 
     Items carry no URLs; they are signed per caller. ``cached`` comes from
     one listing of the cache directory. ``crop`` is the decision for this
@@ -235,7 +235,10 @@ def build_index_data(
         for tag, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     ]
     on_tv = sorted(name for name in uploaded if not name.startswith(frame_store.ONEOFF_PREFIX))
-    return items, summary, sorted(favourites), on_tv
+    # 2.0.5: name -> content_id on the TV, so the card can name the art on
+    # screen (the media player's content_id attribute).
+    on_tv_ids = {name: uploaded[name] for name in on_tv}
+    return items, summary, sorted(favourites), on_tv, on_tv_ids
 
 
 class CardIndex:
@@ -307,7 +310,7 @@ class CardIndex:
             mode = getattr(frame, "_fit_mode", lambda: crop_mod.MODE_SMART)()
             if mode not in crop_mod.MODES:
                 mode = crop_mod.MODE_SMART
-            items, tags, favourites, on_tv = await self.hass.async_add_executor_job(
+            items, tags, favourites, on_tv, on_tv_ids = await self.hass.async_add_executor_job(
                 build_index_data,
                 library.replica_path,
                 frame.db_path,
@@ -324,6 +327,7 @@ class CardIndex:
                     "playlist": list(playlist.names),
                     "favorites": favourites,
                     "on_tv": on_tv,
+                    "on_tv_ids": on_tv_ids,
                     # 2.0.4: the frame's Image fit, and whether this box can
                     # edit crops (the library primary; clients are read-only).
                     "fit": mode,
