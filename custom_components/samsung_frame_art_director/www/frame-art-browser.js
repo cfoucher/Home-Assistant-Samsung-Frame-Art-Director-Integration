@@ -173,6 +173,7 @@ class FrameArtBrowser extends HTMLElement {
   connectedCallback() {
     this._detached = false;
     this._syncScrollLock();
+    this._syncLightboxKeys();
     if (!this._index && !this._loading) this._load();
     if (!this._visBound) {
       this._visBound = true;
@@ -189,6 +190,7 @@ class FrameArtBrowser extends HTMLElement {
   disconnectedCallback() {
     this._detached = true;
     this._syncScrollLock();
+    this._syncLightboxKeys();
     clearTimeout(this._refreshTimer);
     if (this._visBound && this._onVisible) {
       document.removeEventListener("visibilitychange", this._onVisible);
@@ -1140,6 +1142,7 @@ class FrameArtBrowser extends HTMLElement {
       return;
     }
     this._syncScrollLock();
+    this._syncLightboxKeys();
     if (this._holdRender()) return;
     const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
     const prevBuilder = this.shadowRoot.querySelector(".bgrid.scroll");
@@ -1336,6 +1339,13 @@ class FrameArtBrowser extends HTMLElement {
         .cropwin { position: absolute; box-sizing: border-box; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0,0,0,.5); cursor: grab; touch-action: pinch-zoom; }
         .cropwin:focus-visible { outline: 3px solid var(--primary-color); }
         .cropwin.ro { cursor: default; pointer-events: none; }
+        /* 2.0.5: previous / next beside the photo; 48 px tap targets. */
+        .lbstage { position: relative; }
+        .lbnav { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; width: 48px; height: 48px; border-radius: 50%; border: 0; padding: 0; background: rgba(0,0,0,.5); color: #fff; font-size: 32px; line-height: 44px; cursor: pointer; }
+        .lbnav.prev { left: 4px; }
+        .lbnav.next { right: 4px; }
+        .lbnav[disabled] { opacity: .25; cursor: default; }
+        .lbpos { margin-left: 10px; font-size: 13px; color: var(--secondary-text-color); white-space: nowrap; }
         .cropnote { font-size: 12px; color: var(--secondary-text-color); margin: 6px 0 0; }
         .croprow { margin-top: 6px; }
         .row { display: flex; gap: 8px; justify-content: center; margin: 10px 0 6px; }
@@ -1451,6 +1461,10 @@ class FrameArtBrowser extends HTMLElement {
       root.addEventListener("wheel", (event) => this._onOverlayWheel(event), { passive: false });
       root.addEventListener("touchstart", (event) => this._onOverlayTouchStart(event), { passive: true });
       root.addEventListener("touchmove", (event) => this._onOverlayTouchMove(event), { passive: false });
+      // Swipe left / right in the photo popup (2.0.5).
+      root.addEventListener("touchstart", (event) => this._onSwipeStart(event), { passive: true });
+      root.addEventListener("touchmove", (event) => this._onSwipeMove(event), { passive: true });
+      root.addEventListener("touchend", (event) => this._onSwipeEnd(event), { passive: true });
     }
     this._settingsSig = this._builder ? this._settingsSignature() : null;
     if (this._view) {
@@ -1477,10 +1491,10 @@ class FrameArtBrowser extends HTMLElement {
     return `<div class="overlay" data-panel="lightbox">
       <div class="panel light">
         <div class="panel-head light-head">
-          <strong class="ttl">${this._esc(item.name)}</strong>
+          <strong class="ttl">${this._esc(item.name)}</strong>${this._lbPosHtml()}
           <button class="close round" data-act="close-light" title="Close">✕</button>
         </div>
-        ${this._cropHtml(item)}
+        ${this._cropHtml(item, this._lbNavHtml())}
         <div class="row">
           <button class="pill" data-act="fav" data-id="${this._esc(item.id)}">${item.fav ? "♥ Unfavorite" : "♡ Favorite"}</button>
           <button class="pill" data-act="tv" data-id="${this._esc(item.id)}">▣ Send to Frame</button>
@@ -1557,11 +1571,14 @@ class FrameArtBrowser extends HTMLElement {
     return { left: pct(w[0]), top: pct(w[1]), width: pct(w[2] - w[0]), height: pct(w[3] - w[1]) };
   }
 
-  _cropHtml(item) {
+  // The image (with its crop overlay) in a stage; `nav` puts the ‹ › buttons
+  // at the stage's edges, vertically centred on the image (2.0.5).
+  _cropHtml(item, nav = { prev: "", next: "" }) {
     const img = `<img class="big" src="${this._esc(item.full || item.thumb)}" alt="${this._esc(item.name)}">`;
+    const stage = (inner) => `<div class="lbstage">${nav.prev}${inner}${nav.next}</div>`;
     const width = Number(item.width);
     const height = Number(item.height);
-    if (!item.crop || !(width > 0) || !(height > 0)) return img;
+    if (!item.crop || !(width > 0) || !(height > 0)) return stage(img);
     const editable = this._cropEditable(item);
     const win = this._cropWindowFor(item);
     let overlay = "";
@@ -1588,7 +1605,7 @@ class FrameArtBrowser extends HTMLElement {
         item.focus_source === "manual" ? `<button class="pill small" data-act="crop-reset" data-id="${id}">Reset to AI</button>` : "",
       ].join("");
     }
-    return `<div class="cropbox" style="--crop-ratio: ${width} / ${height}">${img}${overlay}</div>
+    return `${stage(`<div class="cropbox" style="--crop-ratio: ${width} / ${height}">${img}${overlay}</div>`)}
         <div class="cropnote">${this._esc(note)}</div>
         ${buttons ? `<div class="row croprow">${buttons}</div>` : ""}`;
   }
@@ -1697,11 +1714,141 @@ class FrameArtBrowser extends HTMLElement {
       );
   }
 
-  _openLightbox(item) {
+  // ---- previous / next in the photo popup (2.0.5) ----
+  // The opening view's order: play order for Current rotation (names missing
+  // from the index skipped), the rendered order for All, Favorites and tags.
+
+  _lbOrder() {
+    if (!this._index) return [];
+    return this._viewItems().map((item) => item.id);
+  }
+
+  _lbIndex() {
+    const list = this._lbList || [];
+    return this._lightbox ? list.indexOf(this._lightbox.id) : -1;
+  }
+
+  _lbPosHtml() {
+    const index = this._lbIndex();
+    if (index < 0) return "";
+    return `<span class="lbpos">${Number(index) + 1} / ${Number(this._lbList.length)}</span>`;
+  }
+
+  _lbNavHtml() {
+    const index = this._lbIndex();
+    if (index < 0) return { prev: "", next: "" };
+    const last = this._lbList.length - 1;
+    const button = (side, act, label, glyph, off) =>
+      `<button class="lbnav ${side}" data-act="${act}" title="${label}" aria-label="${label}"${off ? " disabled" : ""}>${glyph}</button>`;
+    return {
+      prev: button("prev", "lb-prev", "Previous photo", "‹", index <= 0),
+      next: button("next", "lb-next", "Next photo", "›", index >= last),
+    };
+  }
+
+  // Replace the popup's contents with the neighbour; stops at the ends.
+  _stepLightbox(delta) {
+    const index = this._lbIndex();
+    if (index < 0) return false;
+    const target = index + delta;
+    if (target < 0 || target >= this._lbList.length) return false;
+    const id = this._lbList[target];
+    const item = this._index && this._index.items.find((i) => i.id === id);
+    if (!item) return false;
+    this._cropEdit = null; // unsaved crop changes are dropped
+    this._openLightbox(item, this._lbList);
+    return true;
+  }
+
+  _preloadNeighbours() {
+    const index = this._lbIndex();
+    const urls = [];
+    for (const offset of [-1, 1]) {
+      const id = index >= 0 ? this._lbList[index + offset] : undefined;
+      const item = id && this._index ? this._index.items.find((i) => i.id === id) : null;
+      if (item && (item.full || item.thumb)) urls.push(item.full || item.thumb);
+    }
+    this._preloaded = urls;
+    if (typeof Image === "function") {
+      for (const url of urls) {
+        const img = new Image();
+        img.src = url;
+      }
+    }
+  }
+
+  // Document keys while the popup is open: ← → step, Escape closes. Keys
+  // from the crop window (it nudges with the arrows) or a form field do not.
+  _onLightboxKey(event) {
+    if (!this._lightbox || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      this._closeLightbox();
+      return;
+    }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const path = event.composedPath ? event.composedPath() : [event.target];
+    const blocked = path.some((el) => el && (
+      (el.classList && el.classList.contains("cropwin"))
+      || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || "")));
+    if (blocked) return;
+    if (this._stepLightbox(event.key === "ArrowLeft" ? -1 : 1)) event.preventDefault();
+  }
+
+  _syncLightboxKeys() {
+    const want = !!this._lightbox && !this._detached;
+    if (!this._onKeyBound) this._onKeyBound = (event) => this._onLightboxKey(event);
+    if (want && !this._keysBound) {
+      document.addEventListener("keydown", this._onKeyBound);
+      this._keysBound = true;
+    } else if (!want && this._keysBound) {
+      document.removeEventListener("keydown", this._onKeyBound);
+      this._keysBound = false;
+    }
+  }
+
+  _zoomed() {
+    const viewport = typeof window !== "undefined" ? window.visualViewport : null;
+    return !!(viewport && viewport.scale > 1.01);
+  }
+
+  // A single-finger horizontal swipe on the popup steps (>= 50 px, more
+  // horizontal than vertical). Never for a pinch, a zoomed page, inside the
+  // crop window or during a crop drag.
+  _onSwipeStart(event) {
+    this._swipe = null;
+    const touches = event.touches || [];
+    const target = event.target;
+    if (!this._lightbox || touches.length !== 1 || !target || !target.closest) return;
+    if (!target.closest('[data-panel="lightbox"]') || target.closest(".cropwin")) return;
+    if (this._cropDrag || this._zoomed()) return;
+    this._swipe = { x: touches[0].clientX, y: touches[0].clientY };
+  }
+
+  _onSwipeMove(event) {
+    if (event.touches && event.touches.length > 1) this._swipe = null;
+  }
+
+  _onSwipeEnd(event) {
+    const start = this._swipe;
+    this._swipe = null;
+    const end = event.changedTouches && event.changedTouches[0];
+    if (!start || !end || this._cropDrag || this._zoomed()) return;
+    const dx = end.clientX - start.x;
+    const dy = end.clientY - start.y;
+    if (Math.abs(dx) < 50 || Math.abs(dx) <= Math.abs(dy)) return;
+    this._stepLightbox(dx < 0 ? 1 : -1);
+  }
+
+  _openLightbox(item, list) {
+    if (list) this._lbList = list;
+    else if (!this._lbList || !this._lbList.includes(item.id)) this._lbList = [];
     if (!this._cropEdit || this._cropEdit.id !== item.id) this._cropEdit = null;
     this._cropDrag = null;
     this._lightbox = item;
     this._syncScrollLock();
+    this._syncLightboxKeys();
+    this._preloadNeighbours();
     this._applyOk = "";
     this._applyError = "";
     const viewer = this.shadowRoot.querySelector('[data-panel="viewer"]');
@@ -1812,6 +1959,7 @@ class FrameArtBrowser extends HTMLElement {
     this._cropDrag = null;
     this._lightbox = null;
     this._syncScrollLock();
+    this._syncLightboxKeys();
     this._applyOk = "";
     this._applyError = "";
     const node = this.shadowRoot.querySelector('[data-panel="lightbox"]');
@@ -1863,6 +2011,8 @@ class FrameArtBrowser extends HTMLElement {
       if (act === "tag") { this._view = button.dataset.tag; this._visible = this._config.page_size; this._render(); return; }
       if (act === "close-panel") { this._view = null; this._render(); return; }
       if (act === "close-light") { this._closeLightbox(); return; }
+      if (act === "lb-prev") { this._stepLightbox(-1); return; }
+      if (act === "lb-next") { this._stepLightbox(1); return; }
       if (act === "crop-start" && this._lightbox) {
         this._cropEdit = { id: this._lightbox.id, window: this._defaultCropWindow(this._lightbox) };
         this._rerenderLightbox();
@@ -1967,7 +2117,8 @@ class FrameArtBrowser extends HTMLElement {
         const tags = item.tags.map((t) => t.toLowerCase());
         const hit = this._groups.findIndex((group) => (group.inc.size || group.fav) && this._groupMatches(group, tags, !!item.fav));
         if (hit !== -1) this._group = hit;
-        this._openLightbox(item);
+        // Step through the view the photo was opened from.
+        this._openLightbox(item, this._lbOrder());
       }
       return;
     }
