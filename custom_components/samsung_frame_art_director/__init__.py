@@ -304,6 +304,57 @@ def _remote_filename(path: str) -> str:
     return filename
 
 
+async def async_apply_artmode(hass: HomeAssistant, opts, client, enabled: bool) -> None:
+    """Turn Art Mode on or off, with the frame's Wake-on-LAN and power-key
+    options. Raises on failure (the set_artmode action logs; the Art Mode
+    switch reports it)."""
+    _LOGGER.debug("set_artmode: invoking client on host=%s", getattr(client, "host", "?"))
+    if enabled and opts and opts.get("use_wol_before_on"):
+        mac = opts.get("mac_address")
+        if mac:
+            try:
+                # Also try the common /24 broadcast candidate derived
+                # from the TV's IP (e.g. .61 -> .255). The global
+                # broadcast remains the portable fallback because
+                # the TV does not expose its subnet mask here.
+                bcasts = []
+                host_ip = getattr(client, "host", None)
+                if host_ip and host_ip.count(".") == 3:
+                    bcasts.append(host_ip.rsplit(".", 1)[0] + ".255")
+                await hass.async_add_executor_job(_send_magic_packet, mac, bcasts)
+                _LOGGER.debug("Sent WoL to %s (broadcasts=%s), sleeping before Art ON", mac, bcasts)
+                await asyncio.sleep(3)
+            except Exception as wol_err:  # noqa: BLE001
+                _LOGGER.warning("WoL send to %s failed: %r", mac, wol_err)
+    await client.async_set_artmode(enabled)
+    if enabled and opts and opts.get("use_power_key_on_off"):
+        # A fully powered-off Frame accepts set_artmode over the art
+        # channel but won't physically light the panel. If it still
+        # reports off, send the POWER key to wake it, then re-assert
+        # Art Mode so it lands on art rather than live TV.
+        status = await client.async_get_artmode_status()
+        if status in ("off", "false", "0", "none"):
+            _LOGGER.debug("ON wake: TV still off; sending POWER key to wake")
+            try:
+                await client.async_send_key("KEY_POWER")
+                await asyncio.sleep(3)
+                await client.async_set_artmode(True)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("ON wake: POWER key path unavailable")
+    if not enabled and opts and opts.get("use_power_key_on_off"):
+        # Re-check quickly; if still on, attempt POWER key once
+        status = await client.async_get_artmode_status()
+        if status in ("on", "true", "1"):
+            _LOGGER.debug("OFF fallback: sending POWER key via websocket remote")
+            try:
+                # Use the client's identified connection (name + token)
+                # so this does not trigger a TV authorization popup.
+                await client.async_send_key("KEY_POWER")
+                await asyncio.sleep(1.5)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("OFF fallback: POWER key path unavailable")
+
+
 def _register_domain_actions(hass: HomeAssistant) -> None:
     """Register action handlers shared by every loaded Frame."""
 
@@ -313,53 +364,8 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
         targets = await async_resolve_action_targets(hass, call)
         for target in targets:
             client = target.runtime.client
-            opts = target.entry.options
-            _LOGGER.debug("set_artmode: invoking client on host=%s", getattr(client, "host", "?"))
             try:
-                if enabled and opts and opts.get("use_wol_before_on"):
-                    mac = opts.get("mac_address")
-                    if mac:
-                        try:
-                            # Also try the common /24 broadcast candidate derived
-                            # from the TV's IP (e.g. .61 -> .255). The global
-                            # broadcast remains the portable fallback because
-                            # the TV does not expose its subnet mask here.
-                            bcasts = []
-                            host_ip = getattr(client, "host", None)
-                            if host_ip and host_ip.count(".") == 3:
-                                bcasts.append(host_ip.rsplit(".", 1)[0] + ".255")
-                            await hass.async_add_executor_job(_send_magic_packet, mac, bcasts)
-                            _LOGGER.debug("Sent WoL to %s (broadcasts=%s), sleeping before Art ON", mac, bcasts)
-                            await asyncio.sleep(3)
-                        except Exception as wol_err:  # noqa: BLE001
-                            _LOGGER.warning("WoL send to %s failed: %r", mac, wol_err)
-                await client.async_set_artmode(enabled)
-                if enabled and opts and opts.get("use_power_key_on_off"):
-                    # A fully powered-off Frame accepts set_artmode over the art
-                    # channel but won't physically light the panel. If it still
-                    # reports off, send the POWER key to wake it, then re-assert
-                    # Art Mode so it lands on art rather than live TV.
-                    status = await client.async_get_artmode_status()
-                    if status in ("off", "false", "0", "none"):
-                        _LOGGER.debug("ON wake: TV still off; sending POWER key to wake")
-                        try:
-                            await client.async_send_key("KEY_POWER")
-                            await asyncio.sleep(3)
-                            await client.async_set_artmode(True)
-                        except Exception:  # noqa: BLE001
-                            _LOGGER.debug("ON wake: POWER key path unavailable")
-                if not enabled and opts and opts.get("use_power_key_on_off"):
-                    # Re-check quickly; if still on, attempt POWER key once
-                    status = await client.async_get_artmode_status()
-                    if status in ("on", "true", "1"):
-                        _LOGGER.debug("OFF fallback: sending POWER key via websocket remote")
-                        try:
-                            # Use the client's identified connection (name + token)
-                            # so this does not trigger a TV authorization popup.
-                            await client.async_send_key("KEY_POWER")
-                            await asyncio.sleep(1.5)
-                        except Exception:  # noqa: BLE001
-                            _LOGGER.debug("OFF fallback: POWER key path unavailable")
+                await async_apply_artmode(hass, target.entry.options, client, enabled)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("set_artmode error on host=%s: %r", getattr(client, "host", "?"), err)
 

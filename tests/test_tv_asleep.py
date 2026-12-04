@@ -333,6 +333,7 @@ TV_BACKED = {
     "motion_sensitivity",
     "motion_timer",
     "brightness_sensor",
+    "art_mode",  # G
 }
 
 

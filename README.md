@@ -639,6 +639,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 ### Switches
 | Entity | Description |
 |---|---|
+| `switch.samsung_frame_art_mode` | Art Mode on the TV, from the media player's Art Mode poll (no extra polling). On does the same as `set_artmode` with `enabled: true`, including the Wake-on-LAN and power-key options. **Off leaves Art Mode, so the TV switches to normal TV**, as `set_artmode` with `enabled: false` does. The state changes at once after a successful call and is then confirmed by the next poll. Unavailable while the TV is asleep or off the network. |
 | `switch.samsung_frame_slideshow_enabled` | Enable/disable automatic advance of the playlist. |
 | `switch.samsung_frame_auto_shuffle` | Auto Shuffle: each time the playlist wraps (a tick or Next from the last item), reshuffle it and start the new order, never with the item just shown. Off (default): wrap in the same order. Previous and the Shuffle button are unchanged. |
 | `switch.samsung_frame_auto_brightness` | Art Mode auto-brightness (the TV's light sensor). |

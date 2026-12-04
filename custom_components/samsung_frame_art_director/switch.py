@@ -4,10 +4,13 @@ import logging
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
 
+from .api import DeviceUnavailableError, TvAsleepError
 from .const import (
     CONF_DUID,
     CONF_ENABLE_ART_SETTINGS,
@@ -15,8 +18,9 @@ from .const import (
     DEFAULT_ENABLE_ART_SETTINGS,
     DOMAIN,
 )
+from .media_player import ensure_art_coordinator
 from .runtime import SamsungFrameConfigEntry, frame_device_info
-from .tv_entity import TvBackedEntity
+from .tv_entity import TvBackedEntity, tv_ready
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,7 +33,10 @@ async def async_setup_entry(
     """Set up the switch platform."""
     _LOGGER.debug("Setting up switch platform for entry: %s", entry.entry_id)
     client = entry.runtime_data.client
-    entities: list[SwitchEntity] = [SamsungFrameSlideshowSwitch(entry)]
+    entities: list[SwitchEntity] = [
+        SamsungFrameSlideshowSwitch(entry),
+        FrameArtModeSwitch(entry, client, ensure_art_coordinator(hass, entry)),
+    ]
     frame = getattr(entry.runtime_data, "frame", None)
     if frame is not None:
         entities.append(FrameAutoShuffleSwitch(entry, frame))
@@ -114,6 +121,69 @@ class FrameAutoShuffleSwitch(SwitchEntity):
     async def async_turn_off(self, **kwargs) -> None:
         await self._frame.set_auto_shuffle(False)
         self.async_write_ha_state()
+
+
+class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
+    """Art Mode on the TV (2.0.5), from the media player's Art Mode poll.
+
+    On calls the set_artmode path (with the Wake-on-LAN and power-key
+    options); off leaves Art Mode, which shows normal TV. The state is set
+    optimistically after a successful call and the poll is refreshed, so the
+    real state follows within one poll.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Art Mode"
+    _attr_icon = "mdi:image-frame"
+
+    def __init__(self, entry: ConfigEntry, client, coordinator: DataUpdateCoordinator) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._client = client
+        self._optimistic: bool | None = None
+        self._attr_unique_id = f"{entry.entry_id}_art_mode"
+        self._attr_device_info = frame_device_info(entry)
+
+    @property
+    def is_on(self) -> bool | None:
+        if self._optimistic is not None:
+            return self._optimistic
+        status = (self.coordinator.data or {}).get("status")
+        if status in ("on", "true", "1"):
+            return True
+        if status in ("off", "false", "0"):
+            return False
+        return None
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._optimistic = None  # a poll wins over the optimistic value
+        super()._handle_coordinator_update()
+
+    async def _async_set(self, enabled: bool) -> None:
+        from . import async_apply_artmode  # the integration's set_artmode path
+
+        if not tv_ready(self._client):
+            raise TvAsleepError
+        try:
+            await async_apply_artmode(self.hass, self._entry.options, self._client, enabled)
+        except HomeAssistantError:
+            raise
+        except (DeviceUnavailableError, TimeoutError, ConnectionError, OSError) as err:
+            raise TvAsleepError from err
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(
+                f"Could not turn Art Mode {'on' if enabled else 'off'}: {err}"
+            ) from err
+        self._optimistic = enabled
+        self.async_write_ha_state()
+        await self.coordinator.async_request_refresh()
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._async_set(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._async_set(False)
 
 
 class SamsungFrameBrightnessSensorSwitch(TvBackedEntity, SwitchEntity):

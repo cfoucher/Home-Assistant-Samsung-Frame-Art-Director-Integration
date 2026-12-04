@@ -32,6 +32,27 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Samsung Frame media player from a config entry."""
     client = entry.runtime_data.client
+    coordinator = ensure_art_coordinator(hass, entry)
+
+    if tv_ready(client):
+        await coordinator.async_config_entry_first_refresh()
+
+    async_add_entities([SamsungFrameMediaPlayer(hass, entry, coordinator)])
+    # NOTE: the set_artmode / upload_art / playlist services are registered
+    # as domain services in __init__.py (with WoL / power-key / matte
+    # handling) and target this entity via services.yaml. They are intentionally
+    # not registered as entity-platform services here to avoid a duplicate,
+    # divergent implementation.
+
+
+def ensure_art_coordinator(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> DataUpdateCoordinator:
+    """The frame's Art Mode poll, shared by the media player and the Art Mode
+    switch (2.0.5). Created by whichever platform sets up first; synchronous,
+    so it is created once."""
+    runtime = entry.runtime_data
+    if runtime.coordinator is not None:
+        return runtime.coordinator
+    client = runtime.client
     failures = 0
 
     async def async_update_data():
@@ -64,17 +85,8 @@ async def async_setup_entry(
         update_method=async_update_data,
         update_interval=dt_util.dt.timedelta(seconds=30),
     )
-    entry.runtime_data.coordinator = coordinator
-
-    if tv_ready(client):
-        await coordinator.async_config_entry_first_refresh()
-
-    async_add_entities([SamsungFrameMediaPlayer(hass, entry, coordinator)])
-    # NOTE: the set_artmode / upload_art / playlist services are registered
-    # as domain services in __init__.py (with WoL / power-key / matte
-    # handling) and target this entity via services.yaml. They are intentionally
-    # not registered as entity-platform services here to avoid a duplicate,
-    # divergent implementation.
+    runtime.coordinator = coordinator
+    return coordinator
 
 
 class SamsungFrameMediaPlayer(TvBackedEntity, CoordinatorEntity, MediaPlayerEntity):
