@@ -140,7 +140,9 @@ class FrameArtBrowser extends HTMLElement {
   setConfig(config) {
     const clean = { ...(config || {}) };
     for (const key of LEGACY_CONFIG_KEYS) delete clean[key];
-    const next = { title: "Frame Curator", page_size: 60, ...clean };
+    // 2.0.5: "Art Library" by default; `title: ""` (or null) hides the line.
+    if (clean.title === undefined) delete clean.title;
+    const next = { title: "Art Library", page_size: 60, ...clean };
     if (next.frame !== this._config.frame) this._resetFrame();
     this._config = next;
     this._configError = null;
@@ -1373,6 +1375,14 @@ class FrameArtBrowser extends HTMLElement {
     this._observer.observe(sentinel);
   }
 
+  // The card title on its own line, styled like an ha-card header (2.0.5).
+  // An empty or null `title` leaves no element, so no gap above the controls.
+  _titleHtml() {
+    const title = this._config.title;
+    if (title === null || title === undefined || String(title) === "") return "";
+    return `<h1 class="card-header">${this._esc(title)}</h1>`;
+  }
+
   _esc(value) {
     return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
@@ -1506,10 +1516,13 @@ class FrameArtBrowser extends HTMLElement {
       <style>
         :host { display: block; container-type: inline-size; container-name: fab-card; --fab-header-h: 40px; --fab-header-gap: 8px; }
         ha-card { padding: 12px; }
-        /* Header. Narrow cards: row 1 title, filter, settings, refresh; row 2
-           the three view pills across the full width. Wide cards: one row. */
-        .head { display: grid; grid-template-columns: auto 1fr auto auto; grid-template-areas: "title search cfg ref" "views views views views"; align-items: center; gap: var(--fab-header-gap); margin-bottom: 10px; }
-        .head .title { grid-area: title; margin: 0; height: var(--fab-header-h); line-height: var(--fab-header-h); font-size: 1.5rem; font-weight: 600; white-space: nowrap; }
+        /* 2.0.5: the title is its own line, in HA's card header style (theme
+           variables with HA's defaults as fallbacks). The 12px card padding
+           plus 4px gives the header's 16px inset. */
+        .card-header { margin: 0; padding: 0 4px 12px; color: var(--ha-card-header-color, var(--primary-text-color)); font-family: var(--ha-card-header-font-family, inherit); font-size: var(--ha-card-header-font-size, var(--ha-font-size-2xl, 24px)); font-weight: var(--ha-font-weight-normal, 400); line-height: var(--ha-line-height-expanded, 1.5); letter-spacing: -0.012em; }
+        /* Header row. Narrow cards: row 1 filter, settings, refresh; row 2 the
+           three view pills across the full width. Wide cards: one row. */
+        .head { display: grid; grid-template-columns: 1fr auto auto; grid-template-areas: "search cfg ref" "views views views"; align-items: center; gap: var(--fab-header-gap); margin-bottom: 10px; }
         .head .views { grid-area: views; display: flex; align-items: center; gap: var(--fab-header-gap); min-width: 0; }
         .views .chip { flex: 1 1 auto; min-width: 0; box-sizing: border-box; height: var(--fab-header-h); display: inline-flex; align-items: center; justify-content: center; padding: 0 16px; border: 1px solid var(--divider-color); border-radius: 999px; font-size: 1rem; font-weight: 500; white-space: nowrap; overflow: hidden; }
         .views .chip .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -1520,18 +1533,17 @@ class FrameArtBrowser extends HTMLElement {
         .head .hbtn svg { pointer-events: none; }
         .head [data-act="builder"] { grid-area: cfg; }
         .head [data-act="refresh"] { grid-area: ref; }
-        /* One row needs about 770px of card: title ~40, pills ~450 with
-           4-digit counts ("Current Rotation 1880" ~200), filter >= 140, two
-           40px buttons, four 8px gaps, 24px card padding. */
-        @container fab-card (min-width: 780px) {
-          .head { grid-template-columns: auto auto minmax(140px, 1fr) auto auto; grid-template-areas: "title views search cfg ref"; }
+        /* One row needs about 718px of card: pills ~450 with 4-digit counts
+           (All ~92, Favorites ~140, "Current Rotation 1880" ~196, two gaps),
+           filter >= 140, two 40px buttons, three 8px gaps, 24px card padding. */
+        @container fab-card (min-width: 720px) {
+          .head { grid-template-columns: auto minmax(140px, 1fr) auto auto; grid-template-areas: "views search cfg ref"; }
           .views .chip { flex: 0 0 auto; }
         }
         /* Very narrow cards: smaller pills rather than a third row. */
         @container fab-card (max-width: 360px) {
           .views .chip { padding: 0 8px; font-size: .9rem; }
           .views .chip .c { font-size: .75rem; margin-left: 2px; }
-          .head .title { font-size: 1.25rem; }
         }
         .muted { color: var(--secondary-text-color); font-size: 12px; }
         .pad { padding: 18px 4px; }
@@ -1664,8 +1676,7 @@ class FrameArtBrowser extends HTMLElement {
         .settings .row { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 0; }
       </style>
       <ha-card>
-        <div class="head">
-          <h3 class="title">${this._esc(this._config.title)}</h3>
+        ${this._titleHtml()}<div class="head">
           ${ready ? `<div class="views">${pills}</div>
           ${searchInput}
           <button class="hbtn" data-act="builder" title="Settings" aria-label="Settings">${FrameArtBrowser.ICON_SETTINGS}</button>

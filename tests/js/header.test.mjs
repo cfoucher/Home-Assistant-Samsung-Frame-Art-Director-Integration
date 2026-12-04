@@ -27,12 +27,39 @@ function rule(css, selector) {
   return match ? match[1] : null;
 }
 
-test("header items come in order: title, pills, filter, settings, refresh", async () => {
+// 2.0.5: the title is its own line above the header row, in the ha-card
+// header style; the row holds pills, filter, settings, refresh.
+test("the title sits on its own line above the header row; default 'Art Library'", async () => {
+  const a = frameRegistry(FRAME_A, "living_room_frame", "devA");
+  const hass = makeHass({ display: a.display, full: a.full, indexes: { entryA: makeIndex("entryA") } });
+  const { card } = await mountCard(hass);
+  const html = card.shadowRoot.innerHTML;
+  assert.match(html, /<ha-card>\s*<h1 class="card-header">Art Library<\/h1>\s*<div class="head">/);
+  assert.doesNotMatch(head(html), /card-header|class="title"/, "not in the header row");
+  const css = rule(html, ".card-header");
+  assert.ok(css, "card-header rule");
+  assert.match(css, /font-size:\s*var\(--ha-card-header-font-size,\s*[^;]+\)/);
+  assert.match(css, /color:\s*var\(--ha-card-header-color,\s*var\(--primary-text-color\)\)/);
+  assert.match(css, /font-weight:\s*var\(--ha-font-weight-normal,\s*400\)/);
+  assert.match(css, /padding:\s*0 4px 12px/);
+  assert.match(css, /margin:\s*0/);
+});
+
+test("title: overrides the default; an empty or null title removes the line", async () => {
+  assert.match((await mounted("Gallery")).shadowRoot.innerHTML, /<h1 class="card-header">Gallery<\/h1>/);
+  for (const title of ["", null]) {
+    const html = (await mounted(title)).shadowRoot.innerHTML;
+    assert.doesNotMatch(html, /card-header">/, `title ${JSON.stringify(title)}`);
+    assert.match(html, /<ha-card>\s*<div class="head">/, "no empty gap above the controls");
+  }
+});
+
+test("header items come in order: pills, filter, settings, refresh", async () => {
   const card = await mounted();
   const h = head(card.shadowRoot.innerHTML);
   assert.match(
     h,
-    /^\s*<h3 class="title">Art<\/h3>\s*<div class="views">\s*<button class="chip [^"]*" data-act="all"><span class="lbl">All<\/span><span class="c">\d+<\/span><\/button>\s*<button class="chip [^"]*" data-act="favs"><span class="lbl">Favorites<\/span><span class="c">\d+<\/span><\/button>\s*<button class="chip marker [^"]*" data-act="rotation"><span class="lbl">Current Rotation<\/span><span class="c">\d+<\/span><\/button>\s*<\/div>\s*<input class="search"[^>]*>\s*<button class="hbtn" data-act="builder"[^>]*><svg[^]*?<\/svg><\/button>\s*<button class="hbtn" data-act="refresh"[^>]*><svg[^]*?<\/svg><\/button>\s*$/,
+    /^\s*<div class="views">\s*<button class="chip [^"]*" data-act="all"><span class="lbl">All<\/span><span class="c">\d+<\/span><\/button>\s*<button class="chip [^"]*" data-act="favs"><span class="lbl">Favorites<\/span><span class="c">\d+<\/span><\/button>\s*<button class="chip marker [^"]*" data-act="rotation"><span class="lbl">Current Rotation<\/span><span class="c">\d+<\/span><\/button>\s*<\/div>\s*<input class="search"[^>]*>\s*<button class="hbtn" data-act="builder"[^>]*><svg[^]*?<\/svg><\/button>\s*<button class="hbtn" data-act="refresh"[^>]*><svg[^]*?<\/svg><\/button>\s*$/,
   );
   // The tag row no longer holds the view chips or the tools.
   const html = card.shadowRoot.innerHTML;
@@ -43,7 +70,7 @@ test("header items come in order: title, pills, filter, settings, refresh", asyn
 test("the title is escaped and both icons are the same size", async () => {
   const card = await mounted("A <b>&");
   const h = head(card.shadowRoot.innerHTML);
-  assert.match(h, /<h3 class="title">A &lt;b&gt;&amp;<\/h3>/);
+  assert.match(card.shadowRoot.innerHTML, /<h1 class="card-header">A &lt;b&gt;&amp;<\/h1>/);
   const sizes = [...h.matchAll(/<svg[^>]*width="(\d+)" height="(\d+)"/g)].map((m) => `${m[1]}x${m[2]}`);
   assert.equal(sizes.length, 2);
   assert.equal(sizes[0], sizes[1]);
@@ -51,10 +78,10 @@ test("the title is escaped and both icons are the same size", async () => {
   assert.match(h, /data-act="refresh" title="Refresh" aria-label="Refresh"/);
 });
 
-test("one shared height variable sizes the title, pills, filter and buttons", async () => {
+test("one shared height variable sizes the pills, filter and buttons", async () => {
   const css = (await mounted()).shadowRoot.innerHTML;
   assert.match(rule(css, ":host") || "", /--fab-header-h:\s*\d+px/);
-  for (const selector of [".head .title", ".views .chip", ".head .search", ".head .hbtn"]) {
+  for (const selector of [".views .chip", ".head .search", ".head .hbtn"]) {
     const body = rule(css, selector);
     assert.ok(body, `rule for ${selector}`);
     assert.match(body, /height:\s*var\(--fab-header-h\)/, `${selector} uses the shared height`);
@@ -79,18 +106,21 @@ test("narrow: two rows by grid areas; wide: one row via a container query", asyn
   const css = (await mounted()).shadowRoot.innerHTML;
   assert.match(rule(css, ":host"), /container-type:\s*inline-size/);
   assert.match(rule(css, ":host"), /container-name:\s*fab-card/);
-  // Default (narrow): row 1 title, filter, settings, refresh; row 2 the pills.
+  // Default (narrow): row 1 filter, settings, refresh; row 2 the pills.
   const narrow = rule(css, ".head");
   assert.match(narrow, /display:\s*grid/);
-  assert.match(narrow, /grid-template-areas:\s*"title search cfg ref"\s*"views views views views"/);
-  assert.match(narrow, /grid-template-columns:\s*auto 1fr auto auto/);
+  assert.match(narrow, /grid-template-areas:\s*"search cfg ref"\s*"views views views"/);
+  assert.match(narrow, /grid-template-columns:\s*1fr auto auto/);
   // Narrow: the pills share the row (grow to fill it, sized to their text).
   assert.match(rule(css, ".views .chip"), /flex:\s*1 1 auto/);
-  // Wide: everything on one row.
+  // Wide: pills left, the filter fills, then settings and refresh. 720px:
+  // pills ~450 (4-digit counts) + filter >= 140 + two 40px buttons + three
+  // 8px gaps + 24px card padding = ~718.
   const wide = css.match(/@container fab-card \(min-width: (\d+)px\) \{([^]*?)\n\s*\}\n/);
   assert.ok(wide, "wide container query");
-  assert.ok(Number(wide[1]) >= 700);
-  assert.match(wide[2], /grid-template-areas:\s*"title views search cfg ref"/);
+  assert.equal(Number(wide[1]), 720);
+  assert.match(wide[2], /grid-template-areas:\s*"views search cfg ref"/);
+  assert.match(wide[2], /grid-template-columns:\s*auto minmax\(140px, 1fr\) auto auto/);
   assert.match(wide[2], /\.views \.chip \{[^}]*flex:\s*0 0 auto/);
   // Very narrow: smaller pills rather than a third row.
   const tiny = css.match(/@container fab-card \(max-width: (\d+)px\) \{([^]*?)\n\s*\}\n/);
@@ -98,7 +128,7 @@ test("narrow: two rows by grid areas; wide: one row via a container query", asyn
   assert.match(tiny[2], /\.views \.chip \{[^}]*padding/);
   assert.doesNotMatch(rule(css, ".head .views"), /flex-wrap:\s*wrap/);
   // Grid areas are assigned.
-  for (const [selector, area] of [[".head .title", "title"], [".head .views", "views"], [".head .search", "search"], ['.head [data-act="builder"]', "cfg"], ['.head [data-act="refresh"]', "ref"]]) {
+  for (const [selector, area] of [[".head .views", "views"], [".head .search", "search"], ['.head [data-act="builder"]', "cfg"], ['.head [data-act="refresh"]', "ref"]]) {
     assert.match(rule(css, selector) || "", new RegExp(`grid-area:\\s*${area}`), selector);
   }
 });

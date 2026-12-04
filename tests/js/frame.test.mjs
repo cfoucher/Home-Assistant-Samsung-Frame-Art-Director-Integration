@@ -89,7 +89,7 @@ test("single frame needs no config", async () => {
   const indexCalls = hass.calls.ws.filter((m) => m.type === `${DOMAIN}/index`);
   assert.deepEqual(indexCalls, [{ type: `${DOMAIN}/index`, entry_id: "entryA" }]);
   const html = card.shadowRoot.innerHTML;
-  assert.match(html, /<h3 class="title">Frame Curator<\/h3>/);
+  assert.match(html, /<h1 class="card-header">Art Library<\/h1>/);
   assert.match(html, /<span class="lbl">All<\/span><span class="c">3<\/span>/);
   assert.match(html, /<span class="lbl">Favorites<\/span><span class="c">1<\/span>/);
   // A one-item playlist still gets the chip: no 3-match minimum.
