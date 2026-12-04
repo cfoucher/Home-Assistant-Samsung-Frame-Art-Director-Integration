@@ -7,7 +7,9 @@
 
 import { readFileSync } from "node:fs";
 
-export const CARD_PATH = new URL(
+// FAB_CARD_PATH runs the tests against another copy of the card (for
+// example main's, to reproduce a bug before the fix).
+export const CARD_PATH = process.env.FAB_CARD_PATH || new URL(
   "../../custom_components/samsung_frame_art_director/www/frame-art-browser.js",
   import.meta.url,
 );
@@ -59,7 +61,8 @@ function unrefTimeout(fn, ms, ...args) {
   return timer;
 }
 
-export function loadCard({ storage = makeStorage() } = {}) {
+// `globals` adds or replaces browser globals (IntersectionObserver, window, ...).
+export function loadCard({ storage = makeStorage(), globals = {} } = {}) {
   const source = readFileSync(CARD_PATH, "utf8");
   const defined = {};
   const env = {
@@ -91,6 +94,8 @@ export function loadCard({ storage = makeStorage() } = {}) {
     localStorage: storage,
     setTimeout: unrefTimeout,
     clearTimeout,
+    IntersectionObserver: undefined,
+    ...globals,
   };
   const names = Object.keys(env);
   const factory = new Function(...names, `${source}\n;return FrameArtBrowser;`);

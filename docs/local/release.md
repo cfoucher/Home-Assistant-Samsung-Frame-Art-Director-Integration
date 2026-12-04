@@ -99,6 +99,61 @@ After installing, verify:
 - a crop saved in the card changes the TV image after the next show, and a
   client shows the same crop window after its next sync.
 
+## 2.1.0: popup navigation, TV-off startup, sort, scroll and Art Mode switch
+
+- **Photo popup previous/next:** ‹ › buttons at the image's edges, the ← → keys
+  and a horizontal swipe step through the view the popup was opened from, in
+  its order. "12 / 45" shows by the title, and Escape closes the popup.
+- **The frame entry sets up while the TV is off.** It no longer retries
+  `ConfigEntryNotReady`.
+  - **Startup waits up to `TV_PROBE_SECONDS` = 8 s per TV** for the handshake:
+    an asleep TV's frame entry takes up to 8 s longer to finish setting up.
+  - After the probe, the TV is retried in the background with a back-off of
+    15, 30, 60, then every 90 s, so the TV is picked up within about 90 s of
+    waking. Each attempt first waits up to 45 s for the TV's REST endpoint to
+    report it powered on, and no websocket is opened before that. Frequent
+    retries therefore never show the pairing dialog.
+  - **Reset TV connection**, `set_artmode` and the Art Mode switch retry at
+    once.
+  - Meanwhile, the playlist, rule, favourites, auto shuffle and the card work.
+    TV entities are unavailable, slideshow ticks hold without advancing, and
+    TV actions answer "The TV is asleep or off the network".
+  - When the TV answers, it connects with the saved token, fills the TV
+    window, and ticks resume. A rejected token starts reauthentication.
+- **Sort** in All, Favorites and the tag views: Newest first (the default for
+  All and Favorites), Oldest first, Name A–Z (the default for tag views),
+  Recently shown, Least recently shown and Favorites first. The card
+  remembers the choice per frame. The card index gains `last_shown` and
+  `on_tv_ids`.
+- **Continuous scroll:** the views load more as you scroll. Fixed: "Show more"
+  did nothing on All, because the library views had a fixed cap of 300. A
+  status message, a favourite or an index refresh updates the open view in
+  place instead of rebuilding every loaded tile.
+- **Card title** on its own line in the HA card-header style, "Art Library" by
+  default; `title: ""` removes it. The header row is the pills, filter, ⚙ and ↻,
+  on one row from 720px of card width.
+- **Open the photo popup from another card** with `tap_action: fire-dom-event`
+  and `frame_curator: { open: current, frame: ... }` (README).
+- **Art Mode switch** (`switch.<frame>_art_mode`): it follows the TV's Art Mode,
+  and off switches the TV to normal TV. With Wake-on-LAN or the power-key
+  option set, it stays available while the TV is asleep, and On wakes the TV.
+- Fixed: opening a view no longer scrolls the dashboard to the top. The page
+  lock now locks only `<html>` and keeps the scroll position.
+
+After installing, verify:
+
+- the card resource reads `?v=2.1.0`;
+- with the TV off, a restart loads the frame entry, and the playlist sensor
+  and card work, while the media player is unavailable; after the TV is
+  switched on, the entities become available within about 90 s, or at once
+  after Reset TV connection;
+- All with the full library scrolls to "All N shown", and the sort menu
+  changes the order;
+- opening a tag view halfway down the dashboard leaves the dashboard where
+  it was;
+- the Art Mode switch follows the TV, and tapping the Now Showing picture
+  opens the popup on the current art.
+
 ## Steps
 
 1. Bump `version` in
@@ -127,7 +182,8 @@ After installing, verify:
 ## Wake-gate coupling
 
 `async_connect_and_pair` waits for the TV's REST `PowerState` to answer "on"
-before opening any websocket. Entry setup therefore depends on the REST endpoint
-responding; a TV whose REST side stalls keeps retrying `ConfigEntryNotReady` by
-design. The symptom is repeated setup retries with no reauthentication prompt,
-never a pairing dialog.
+before opening any websocket. Since 2.1.0, entry setup does not depend on it.
+Setup waits at most 8 s for the handshake, then the background connect loop
+keeps trying with back-off. A TV whose REST side stalls leaves the TV entities
+unavailable, with "TV not answering" debug lines and no reauthentication
+prompt, never a pairing dialog.

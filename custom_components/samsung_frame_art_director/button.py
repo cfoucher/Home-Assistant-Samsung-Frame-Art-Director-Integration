@@ -51,7 +51,12 @@ class FrameResetConnectionButton(ButtonEntity):
         self._attr_device_info = frame_device_info(entry)
 
     async def async_press(self) -> None:
-        await self._entry.runtime_data.client.async_reset_connection()
+        runtime = self._entry.runtime_data
+        await runtime.client.async_reset_connection()
+        # A TV that slept through startup: try it now, not at the next back-off.
+        kick = getattr(runtime, "kick_tv_connect", None)
+        if callable(kick):
+            kick()
 
 
 class FramePlaylistButton(ButtonEntity):

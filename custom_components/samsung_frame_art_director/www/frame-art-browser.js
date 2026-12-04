@@ -71,8 +71,24 @@ class FrameArtBrowser extends HTMLElement {
   static FAV_VIEW = "fav";
   // Not a possible tag name (tags never contain a NUL).
   static ROTATION_VIEW = "\u0000rotation";
+  // The integration's TvAsleepError text (api.TV_ASLEEP_MESSAGE).
+  static TV_ASLEEP = "The TV is asleep or off the network";
+  // Sorts for the All, Favorites and tag views (2.1.0): [value, label].
+  static SORTS = [
+    ["newest", "Newest first"],
+    ["oldest", "Oldest first"],
+    ["name", "Name A–Z"],
+    ["recent", "Recently shown on this frame"],
+    ["least", "Least recently shown"],
+    ["favs", "Favorites first"],
+  ];
   // Page scroll lock shared by every card on the page (see _syncScrollLock).
   static _scroll = { count: 0, saved: null };
+  // 2.1.0 open-from-another-card: the connected cards, and the ll-custom
+  // events one of them has claimed (an event, not its detail: HA passes the
+  // same action config object on every tap).
+  static _cards = new Set();
+  static _claimed = new WeakSet();
   // Header icons as SVG (Material Design Icons: cog, refresh) so both render
   // at one size; text glyphs differ per font. Constants, no user data.
   static ICON_SETTINGS = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12,15.5A3.5,3.5 0 0,1 8.5,12A3.5,3.5 0 0,1 12,8.5A3.5,3.5 0 0,1 15.5,12A3.5,3.5 0 0,1 12,15.5M19.43,12.97C19.47,12.65 19.5,12.33 19.5,12C19.5,11.67 19.47,11.34 19.43,11L21.54,9.37C21.73,9.22 21.78,8.95 21.66,8.73L19.66,5.27C19.54,5.05 19.27,4.96 19.05,5.05L16.56,6.05C16.04,5.66 15.5,5.32 14.87,5.07L14.5,2.42C14.46,2.18 14.25,2 14,2H10C9.75,2 9.54,2.18 9.5,2.42L9.13,5.07C8.5,5.32 7.96,5.66 7.44,6.05L4.95,5.05C4.73,4.96 4.46,5.05 4.34,5.27L2.34,8.73C2.21,8.95 2.27,9.22 2.46,9.37L4.57,11C4.53,11.34 4.5,11.67 4.5,12C4.5,12.33 4.53,12.65 4.57,12.97L2.46,14.63C2.27,14.78 2.21,15.05 2.34,15.27L4.34,18.73C4.46,18.95 4.73,19.03 4.95,18.95L7.44,17.94C7.96,18.34 8.5,18.68 9.13,18.93L9.5,21.58C9.54,21.82 9.75,22 10,22H14C14.25,22 14.46,21.82 14.5,21.58L14.87,18.93C15.5,18.67 16.04,18.34 16.56,17.94L19.05,18.95C19.27,19.03 19.54,18.95 19.66,18.73L21.66,15.27C21.78,15.05 21.73,14.78 21.54,14.63L19.43,12.97Z"/></svg>';
@@ -129,7 +145,9 @@ class FrameArtBrowser extends HTMLElement {
   setConfig(config) {
     const clean = { ...(config || {}) };
     for (const key of LEGACY_CONFIG_KEYS) delete clean[key];
-    const next = { title: "Frame Curator", page_size: 60, ...clean };
+    // 2.1.0: "Art Library" by default; `title: ""` (or null) hides the line.
+    if (clean.title === undefined) delete clean.title;
+    const next = { title: "Art Library", page_size: 60, ...clean };
     if (next.frame !== this._config.frame) this._resetFrame();
     this._config = next;
     this._configError = null;
@@ -173,6 +191,9 @@ class FrameArtBrowser extends HTMLElement {
   connectedCallback() {
     this._detached = false;
     this._syncScrollLock();
+    this._syncLightboxKeys();
+    this._syncObserver();
+    this._syncCustomAction();
     if (!this._index && !this._loading) this._load();
     if (!this._visBound) {
       this._visBound = true;
@@ -189,6 +210,9 @@ class FrameArtBrowser extends HTMLElement {
   disconnectedCallback() {
     this._detached = true;
     this._syncScrollLock();
+    this._syncLightboxKeys();
+    this._syncObserver();
+    this._syncCustomAction();
     clearTimeout(this._refreshTimer);
     if (this._visBound && this._onVisible) {
       document.removeEventListener("visibilitychange", this._onVisible);
@@ -252,11 +276,84 @@ class FrameArtBrowser extends HTMLElement {
     }, this._refreshDelay);
   }
 
+  // The status line is written in place (2.1.0): a flash must not rebuild a
+  // grid of up to every library tile. Callers whose action changed other
+  // state call `_update()` themselves.
   _flasher(message, ms = 2500) {
     this._status = message;
-    this._render();
+    this._paintStatus();
     clearTimeout(this._statusTimer);
-    this._statusTimer = setTimeout(() => { this._status = ""; this._render(); }, ms);
+    this._statusTimer = setTimeout(() => { this._status = ""; this._paintStatus(); }, ms);
+  }
+
+  _paintStatus() {
+    const el = this.shadowRoot ? this.shadowRoot.querySelector(".status") : null;
+    if (!el) {
+      this._render();
+      return;
+    }
+    el.textContent = this._status || "";
+    el.hidden = !this._status;
+  }
+
+  // A data change (index refresh, favourite, playlist move): patch the open
+  // view in place when its shown tiles are the same ones in the same order;
+  // otherwise a full render. The card behind the overlay is rendered when
+  // the overlay closes.
+  _update() {
+    if (this._holdRender()) return;
+    if (this._view && !this._builder && !this._configError && !this._error && this._patchView()) return;
+    this._render();
+  }
+
+  _visibleIds() {
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) return this._playlist().slice(0, this._visible);
+    return this._viewItems().slice(0, this._visible).map((item) => item.id);
+  }
+
+  _patchView() {
+    const root = this.shadowRoot;
+    if (!this._index || !this._shownIds || typeof root.querySelectorAll !== "function") return false;
+    const grid = root.querySelector(".panel.viewer .grid");
+    if (!grid) return false;
+    const ids = this._visibleIds();
+    const shown = this._shownIds;
+    if (ids.length !== shown.length || ids.some((id, i) => id !== shown[i])) return false;
+    const tiles = [...root.querySelectorAll(".panel.viewer .grid .tile")];
+    if (tiles.length !== ids.length) return false;
+    const parts = tiles.map((el) => [el, el.querySelector(".thead"), el.querySelector(".tfoot")]);
+    if (parts.some(([, head, foot]) => !head || !foot)) return false;
+    const rotation = this._view === FrameArtBrowser.ROTATION_VIEW;
+    const frame = this._index.frame || {};
+    const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+    const currentName = this._currentName();
+    const byId = new Map(this._index.items.map((i) => [i.id, i]));
+    const onTv = this._onTvSet();
+    parts.forEach(([el, head, foot], i) => {
+      const name = ids[i];
+      const item = byId.get(name);
+      const current = rotation ? i === cursor : name === currentName;
+      head.innerHTML = rotation ? this._ptileHeadInner(i, current) : this._libHeadInner(current);
+      foot.innerHTML = this._tileFootInner(item, this._esc(name), onTv.has(name));
+      if (rotation && el.classList) el.classList.toggle("current", current);
+    });
+    const total = this._pageTotal();
+    const count = root.querySelector(".panel.viewer .panel-head .count");
+    if (count) count.textContent = this._countText();
+    const end = root.querySelector(".panel.viewer .pageend");
+    if (end) end.innerHTML = this._pageEndInner(Math.min(this._visible, total), total);
+    if (this._lightbox) this._rerenderLightbox();
+    return true;
+  }
+
+  _countText() {
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      const playlist = this._playlist();
+      const frame = (this._index && this._index.frame) || {};
+      const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+      return `${playlist.length} artworks${cursor >= 0 && cursor < playlist.length ? ` · now ${cursor + 1}` : ""}`;
+    }
+    return `${this._viewItems().length} artworks`;
   }
 
   _cur() {
@@ -341,13 +438,13 @@ class FrameArtBrowser extends HTMLElement {
         this._retryStep = 0;
         this._retryAt = 0;
       }
-      this._render();
+      this._update();
     }
   }
 
   async _loadOnce() {
     this._error = null;
-    this._render();
+    this._update();
     try {
       const frame = await this._resolveFrame();
       if (!frame) return;
@@ -515,16 +612,144 @@ class FrameArtBrowser extends HTMLElement {
     return this._index && this._index.frame ? this._index.frame.playlist : [];
   }
 
+  // The open view's items in display order: play order for Current rotation,
+  // otherwise filtered, then sorted (2.1.0). Paging slices this whole list.
   _viewItems() {
     if (!this._index || !this._view) return [];
     const items = this._index.items;
-    if (this._view === FrameArtBrowser.ALL_VIEW) return items;
-    if (this._view === FrameArtBrowser.FAV_VIEW) return items.filter((i) => i.fav);
     if (this._view === FrameArtBrowser.ROTATION_VIEW) {
       const byId = new Map(items.map((i) => [i.id, i]));
       return this._playlist().map((name) => byId.get(name)).filter(Boolean);
     }
-    return items.filter((i) => i.tags.includes(this._view));
+    // Memoised on (index, view, sort, favourites): paging, the popup and
+    // patches call this often (2.1.0). The list is shared: callers copy.
+    const sort = this._sortFor();
+    const memo = this._memo;
+    if (memo && memo.index === this._index && memo.view === this._view
+        && memo.sort === sort && memo.fav === this._favRev) {
+      return memo.list;
+    }
+    let list;
+    if (this._view === FrameArtBrowser.ALL_VIEW) list = items;
+    else if (this._view === FrameArtBrowser.FAV_VIEW) list = items.filter((i) => i.fav);
+    else list = items.filter((i) => i.tags.includes(this._view));
+    list = this._sorted(list, sort);
+    this._memo = { index: this._index, view: this._view, sort, fav: this._favRev, list };
+    return list;
+  }
+
+  // Parsed sort dates per item object; a new index brings new objects.
+  _datesOf(item) {
+    if (!this._dates) this._dates = new WeakMap();
+    let dates = this._dates.get(item);
+    if (!dates) {
+      dates = { added: this._time(item.processed_at), shown: this._time(item.last_shown) };
+      this._dates.set(item, dates);
+    }
+    return dates;
+  }
+
+  // ---- sort (2.1.0) ----
+  // Remembered per view kind (all / fav / tag) and per frame. All and
+  // Favorites default to newest; tag views to name order, their old order.
+
+  _viewKind(view = this._view) {
+    if (!view || view === FrameArtBrowser.ROTATION_VIEW) return null;
+    if (view === FrameArtBrowser.ALL_VIEW) return "all";
+    if (view === FrameArtBrowser.FAV_VIEW) return "fav";
+    return "tag";
+  }
+
+  _sortStoreKey() {
+    return `frameart.sort.v1:${this._frame ? this._frame.entry_id : ""}`;
+  }
+
+  _sortPrefs() {
+    try {
+      const raw = localStorage.getItem(this._sortStoreKey());
+      const prefs = raw ? JSON.parse(raw) : {};
+      return prefs && typeof prefs === "object" ? prefs : {};
+    } catch (err) {
+      return {};
+    }
+  }
+
+  _sortFor(view = this._view) {
+    const kind = this._viewKind(view);
+    if (!kind) return null;
+    const saved = this._sortPrefs()[kind];
+    if (FrameArtBrowser.SORTS.some(([value]) => value === saved)) return saved;
+    return kind === "tag" ? "name" : "newest";
+  }
+
+  _setSort(value) {
+    const kind = this._viewKind();
+    if (!kind || !FrameArtBrowser.SORTS.some(([v]) => v === value)) return;
+    const prefs = this._sortPrefs();
+    prefs[kind] = value;
+    try {
+      localStorage.setItem(this._sortStoreKey(), JSON.stringify(prefs));
+    } catch (err) {
+      /* storage full or disabled: the choice lasts until reload */
+    }
+    this._resetPaging();
+    this._render();
+  }
+
+  // Back to page 1 at the top (a sort or filter change).
+  _resetPaging() {
+    this._visible = this._config.page_size;
+    this._scroll.view = 0;
+    const el = this.shadowRoot && this.shadowRoot.querySelector(".panel.viewer .scroll");
+    if (el) el.scrollTop = 0;
+  }
+
+  _time(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const t = Date.parse(value);
+    return Number.isFinite(t) ? t : null;
+  }
+
+  // Fields missing from an older index count as unknown: no added time sorts
+  // last, no last_shown counts as never shown. Every tie goes by name.
+  _sorted(items, sort) {
+    const rows = items.map((item) => ({ item, ...this._datesOf(item) }));
+    const byName = (a, b) => String(a.item.name).localeCompare(String(b.item.name), undefined, { numeric: true })
+      || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0);
+    // Known values first in the given direction; unknown last.
+    const by = (key, dir) => (a, b) => {
+      const x = a[key];
+      const y = b[key];
+      if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1;
+      return dir * (x - y);
+    };
+    const chain = (...compares) => (a, b) => {
+      for (const compare of compares) {
+        const result = compare(a, b);
+        if (result) return result;
+      }
+      return 0;
+    };
+    const neverFirst = (a, b) => (a.shown === null) === (b.shown === null) ? 0 : a.shown === null ? -1 : 1;
+    const favFirst = (a, b) => (!!a.item.fav === !!b.item.fav ? 0 : a.item.fav ? -1 : 1);
+    const compare = {
+      newest: chain(by("added", -1), byName),
+      oldest: chain(by("added", 1), byName),
+      name: byName,
+      recent: chain(by("shown", -1), byName),
+      least: chain(neverFirst, by("shown", 1), byName),
+      favs: chain(favFirst, by("added", -1), byName),
+    }[sort] || byName;
+    return rows.sort(compare).map((row) => row.item);
+  }
+
+  _sortHtml() {
+    const current = this._sortFor();
+    if (!current) return "";
+    const options = FrameArtBrowser.SORTS
+      .map(([value, label]) => `<option value="${this._esc(value)}"${value === current ? " selected" : ""}>${this._esc(label)}</option>`)
+      .join("");
+    return `<select class="sort" aria-label="Sort" title="Sort">${options}</select>`;
   }
 
   _viewTitle() {
@@ -543,6 +768,7 @@ class FrameArtBrowser extends HTMLElement {
 
   _setFav(item, fav) {
     item.fav = fav;
+    this._favRev = (this._favRev || 0) + 1; // invalidates the sorted view
     if (this._index && this._index.frame) {
       const favorites = this._index.frame.favorites.filter((name) => name !== item.id);
       if (fav) favorites.push(item.id);
@@ -554,8 +780,12 @@ class FrameArtBrowser extends HTMLElement {
   _toggleFav(item) {
     const wanted = !item.fav;
     this._setFav(item, wanted);
+    this._update();
     this._call("toggle_favorite", { name: item.id }).catch((err) => {
-      if (item.fav === wanted) this._setFav(item, !wanted);
+      if (item.fav === wanted) {
+        this._setFav(item, !wanted);
+        this._update();
+      }
       this._flasher(`Favorite failed: ${this._errorText(err)}`, 4000);
     });
     this._flasher(wanted ? "Added to favorites" : "Removed from favorites");
@@ -591,10 +821,26 @@ class FrameArtBrowser extends HTMLElement {
     playlist.splice(index, 0, name);
     if (head !== undefined) frame.cursor = playlist.indexOf(head);
     this._playlistAction("playlist_move", { name, index }, "Move");
+    this._update();
     this._flasher(`Moved to position ${index + 1}`);
   }
 
+  // 2.1.0: the frame entry runs while the TV sleeps; its media player is
+  // unavailable then. TV actions say so instead of calling.
+  _tvAsleep() {
+    const id = this._frameEntity();
+    const state = id && this._hass && this._hass.states ? this._hass.states[id] : null;
+    return !!state && state.state === "unavailable";
+  }
+
+  _asleepFlash() {
+    if (!this._tvAsleep()) return false;
+    this._flasher(FrameArtBrowser.TV_ASLEEP, 4000);
+    return true;
+  }
+
   _sendToTv(item) {
+    if (this._asleepFlash()) return;
     this._call("show_now", { name: item.id }).catch((err) => {
       this._flasher(`Show now failed: ${this._errorText(err)}`, 4000);
     });
@@ -783,6 +1029,7 @@ class FrameArtBrowser extends HTMLElement {
       this._lastWrittenRule = previousWritten;
       this._applying = false;
       this._applyError = error;
+      this._render();
       this._flasher(error, 4000);
       return;
     }
@@ -791,6 +1038,7 @@ class FrameArtBrowser extends HTMLElement {
     await this._load();
     this._applying = false;
     this._applyOk = count === null ? "Rotation rule applied" : `Applied: ${count} artworks in the rotation`;
+    this._render();
     this._flasher(this._applyOk, 4000);
   }
 
@@ -889,6 +1137,10 @@ class FrameArtBrowser extends HTMLElement {
 
   _onChange(event) {
     const field = event.target;
+    if (field && field.classList && field.classList.contains("sort")) {
+      this._setSort(field.value);
+      return;
+    }
     const key = field && field.dataset ? field.dataset.set : null;
     const spec = key && SETTINGS.find(([k]) => k === key);
     const id = spec && this._entities[key];
@@ -910,15 +1162,20 @@ class FrameArtBrowser extends HTMLElement {
   _press(key) {
     const id = this._entities[key];
     if (!id || !this._hass) return;
+    if (["trim_tv", "next", "previous"].includes(key) && this._asleepFlash()) return;
     const label = { trim_tv: "Trim TV", next: "Next", previous: "Previous", shuffle: "Shuffle" }[key] || key;
     this._entityCall(id.split(".")[0], "press", {}, id, label);
   }
 
   _entityCall(domain, service, data, entityId, label) {
+    // A TV-backed setting is unavailable while the TV sleeps.
+    const target = this._hass && this._hass.states ? this._hass.states[entityId] : null;
+    if (target && target.state === "unavailable" && this._asleepFlash()) return;
     Promise.resolve()
       .then(() => this._hass.callService(domain, service, data, { entity_id: entityId }))
       .catch((err) => {
         // The control shows the value it was set to; put hass's value back.
+        this._update();
         this._flasher(`${label} failed: ${this._errorText(err)}`, 4000);
       });
   }
@@ -934,6 +1191,24 @@ class FrameArtBrowser extends HTMLElement {
 
   // Bottom row of a tile: ♡ (left), status chip, ▣ (right).
   _tileFoot(item, id, onTv) {
+    return `<div class="tfoot">${this._tileFootInner(item, id, onTv)}</div>`;
+  }
+
+  // Top rows: a library tile's centred Now badge; a playlist tile's
+  // position, Now badge and drag handle.
+  _libHeadInner(current) {
+    return `<span></span><span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span><span></span>`;
+  }
+
+  _ptileHeadInner(pos, current) {
+    return `
+        <span class="pos">${Number(pos) + 1}</span>
+        <span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span>
+        <span class="handle" title="Drag to reorder">⠿</span>
+      `;
+  }
+
+  _tileFootInner(item, id, onTv) {
     const fav = item
       ? `<button class="ov fav ${item.fav ? "on" : ""}" data-act="fav" data-id="${id}"
         title="${item.fav ? "Remove from favorites" : "Add to favorites"}">${item.fav ? "♥" : "♡"}</button>`
@@ -941,7 +1216,7 @@ class FrameArtBrowser extends HTMLElement {
     const send = item
       ? `<button class="ov tv" data-act="tv" data-id="${id}" title="Show now on the Frame">▣</button>`
       : `<span></span>`;
-    return `<div class="tfoot">${fav}<span class="tmid">${this._statusChip(item, onTv)}</span>${send}</div>`;
+    return `${fav}<span class="tmid">${this._statusChip(item, onTv)}</span>${send}`;
   }
 
   // The playlist item at the cursor (the one showing now), or null.
@@ -964,11 +1239,7 @@ class FrameArtBrowser extends HTMLElement {
       : `<div class="missing">${n}</div>`;
     return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
       ${picture}
-      <div class="thead">
-        <span class="pos">${pos + 1}</span>
-        <span class="tmid">${current ? `<span class="badge now">Now</span>` : ""}</span>
-        <span class="handle" title="Drag to reorder">⠿</span>
-      </div>
+      <div class="thead">${this._ptileHeadInner(pos, current)}</div>
       ${this._tileFoot(item, n, onTv)}
     </div>`;
   }
@@ -981,20 +1252,19 @@ class FrameArtBrowser extends HTMLElement {
     const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
     // Pages of `_visible`; data-pos is the absolute playlist position.
     const shown = playlist.slice(0, this._visible);
-    const left = playlist.length - shown.length;
     const tiles = shown
       .map((name, pos) => this._playlistTile(name, pos, byId.get(name), pos === cursor, onTv.has(name)))
       .join("");
     const body = playlist.length
       ? `<div class="grid">${tiles}</div>
-        ${left > 0 ? `<button class="more" data-act="more">Show more (${left} left)</button>` : ""}
+        ${this._pageEndHtml(shown.length, playlist.length)}
         <div class="muted pad-s">Drag a tile, or its ⠿ handle on touch, to reorder.</div>`
       : `<div class="muted pad">Nothing here yet.</div>`;
     return `<div class="overlay${this._lightbox ? " behind" : ""}" data-panel="viewer">
       <div class="panel viewer">
         <div class="panel-head">
           <strong>${this._esc(this._viewTitle())}</strong>
-          <span class="muted">${playlist.length} artworks${cursor >= 0 && cursor < playlist.length ? ` · now ${cursor + 1}` : ""}</span>
+          <span class="muted count">${this._esc(this._countText())}</span>
           <button class="pill small" data-act="pl-previous" title="Previous">⏮ Previous</button>
           <button class="pill small" data-act="pl-next" title="Next">Next ⏭</button>
           <button class="pill small" data-act="pl-shuffle" title="Shuffle, keeping the current item first">⤮ Shuffle</button>
@@ -1107,7 +1377,7 @@ class FrameArtBrowser extends HTMLElement {
     const current = this._currentName() === item.id;
     return `<div class="tile" data-id="${id}">
       <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
-      ${current ? `<div class="thead"><span></span><span class="tmid"><span class="badge now">Now</span></span><span></span></div>` : ""}
+      <div class="thead">${this._libHeadInner(current)}</div>
       ${this._tileFoot(item, id, onTv.has(item.id))}
     </div>`;
   }
@@ -1115,11 +1385,123 @@ class FrameArtBrowser extends HTMLElement {
   _grid(items, cap) {
     if (!items.length) return `<div class="muted pad">Nothing here yet.</div>`;
     const shown = cap ? items.slice(0, cap) : items;
-    const more = cap && items.length > cap;
     const onTv = this._onTvSet();
     return `
       <div class="grid">${shown.map((i) => this._tile(i, onTv)).join("")}</div>
-      ${more ? `<button class="more" data-act="more">Show more (${items.length - shown.length} left)</button>` : ""}`;
+      ${this._pageEndHtml(shown.length, items.length)}`;
+  }
+
+  // ---- paging (2.1.0) ----
+  // Every view shows `_visible` items of its whole (sorted) list. One loader,
+  // `_loadNextPage`, serves the sentinel's IntersectionObserver and the
+  // "Show more" button (shown only without IntersectionObserver); it appends
+  // the next page in place, so scroll, focus and open state are kept.
+  // 2.0.4 bug: the library views rendered a constant 300 (`_grid(items,
+  // 300)`), so "Show more" raised `_visible` and nothing changed on All.
+
+  _canObserve() {
+    return typeof IntersectionObserver === "function";
+  }
+
+  _pageEndInner(shown, total) {
+    const n = Number(shown);
+    const all = Number(total);
+    if (n >= all) return `All ${all} shown`;
+    if (this._canObserve()) return `Loading… ${n} of ${all}`;
+    return `<span>${n} of ${all} shown</span><button class="more" data-act="more">Show more (${all - n} left)</button>`;
+  }
+
+  _pageEndHtml(shown, total) {
+    return `<div class="pageend muted">${this._pageEndInner(shown, total)}</div><div class="sentinel" aria-hidden="true"></div>`;
+  }
+
+  _pageTotal() {
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) return this._playlist().length;
+    return this._viewItems().length;
+  }
+
+  _pageTilesHtml(from, to) {
+    const onTv = this._onTvSet();
+    if (this._view === FrameArtBrowser.ROTATION_VIEW) {
+      const frame = this._index && this._index.frame ? this._index.frame : {};
+      const cursor = Number.isInteger(frame.cursor) ? frame.cursor : -1;
+      const byId = new Map((this._index ? this._index.items : []).map((i) => [i.id, i]));
+      return this._playlist().slice(from, to)
+        .map((name, i) => this._playlistTile(name, from + i, byId.get(name), from + i === cursor, onTv.has(name)))
+        .join("");
+    }
+    return this._viewItems().slice(from, to).map((item) => this._tile(item, onTv)).join("");
+  }
+
+  _loadNextPage() {
+    if (!this._view || !this._index) return false;
+    const total = this._pageTotal();
+    if (this._visible >= total) return false;
+    const from = this._visible;
+    this._visible = Math.min(total, from + this._config.page_size);
+    const root = this.shadowRoot;
+    const grid = root.querySelector(".panel.viewer .grid");
+    const end = root.querySelector(".panel.viewer .pageend");
+    if (grid && end && typeof grid.insertAdjacentHTML === "function") {
+      grid.insertAdjacentHTML("beforeend", this._pageTilesHtml(from, this._visible));
+      end.innerHTML = this._pageEndInner(this._visible, total);
+      this._shownIds = this._visibleIds();
+      this._reobserve(total);
+    } else {
+      this._render();
+    }
+    return true;
+  }
+
+  // The popup stepped to `id`: load the pages up to it, so the grid behind
+  // the popup holds every item the popup has reached.
+  _ensureLoaded(id) {
+    if (!this._view || !this._index) return;
+    const pos = this._view === FrameArtBrowser.ROTATION_VIEW
+      ? this._playlist().indexOf(id)
+      : this._viewItems().findIndex((item) => item.id === id);
+    let guard = 0;
+    while (pos >= this._visible && guard < 1000 && this._loadNextPage()) guard += 1;
+  }
+
+  // After every full render: a new observer on the new sentinel, rooted at
+  // the viewer's scroll box, starting the next page one screen early.
+  _syncObserver() {
+    if (this._observer) {
+      this._observer.disconnect();
+      this._observer = null;
+    }
+    if (!this._view || this._detached || !this._index || !this._canObserve()) return;
+    if (this._visible >= this._pageTotal()) return;
+    const root = this.shadowRoot.querySelector(".panel.viewer .scroll");
+    const sentinel = this.shadowRoot.querySelector(".panel.viewer .sentinel");
+    if (!root || !sentinel) return;
+    this._observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) this._loadNextPage();
+    }, { root, rootMargin: "0px 0px 100% 0px" });
+    this._observer.observe(sentinel);
+  }
+
+  // After an append: stop at the end; otherwise observe again, which reports
+  // the sentinel's state at once (it may still be within the margin).
+  _reobserve(total) {
+    if (!this._observer) return;
+    const sentinel = this.shadowRoot.querySelector(".panel.viewer .sentinel");
+    if (this._visible >= total || !sentinel) {
+      this._observer.disconnect();
+      this._observer = null;
+      return;
+    }
+    this._observer.unobserve(sentinel);
+    this._observer.observe(sentinel);
+  }
+
+  // The card title on its own line, styled like an ha-card header (2.1.0).
+  // An empty or null `title` leaves no element, so no gap above the controls.
+  _titleHtml() {
+    const title = this._config.title;
+    if (title === null || title === undefined || String(title) === "") return "";
+    return `<h1 class="card-header">${this._esc(title)}</h1>`;
   }
 
   _esc(value) {
@@ -1140,6 +1522,7 @@ class FrameArtBrowser extends HTMLElement {
       return;
     }
     this._syncScrollLock();
+    this._syncLightboxKeys();
     if (this._holdRender()) return;
     const prevView = this.shadowRoot.querySelector(".panel.viewer .scroll");
     const prevBuilder = this.shadowRoot.querySelector(".bgrid.scroll");
@@ -1177,10 +1560,11 @@ class FrameArtBrowser extends HTMLElement {
         <div class="panel viewer">
           <div class="panel-head">
             <strong>${this._esc(this._viewTitle())}</strong>
-            <span class="muted">${items.length} artworks</span>
+            ${this._sortHtml()}
+            <span class="muted count">${items.length} artworks</span>
             <button class="close" data-act="close-panel" title="Close">✕</button>
           </div>
-          <div class="scroll">${this._grid(items, 300)}</div>
+          <div class="scroll">${this._grid(items, this._visible)}</div>
         </div>
       </div>`;
     }
@@ -1253,10 +1637,13 @@ class FrameArtBrowser extends HTMLElement {
       <style>
         :host { display: block; container-type: inline-size; container-name: fab-card; --fab-header-h: 40px; --fab-header-gap: 8px; }
         ha-card { padding: 12px; }
-        /* Header. Narrow cards: row 1 title, filter, settings, refresh; row 2
-           the three view pills across the full width. Wide cards: one row. */
-        .head { display: grid; grid-template-columns: auto 1fr auto auto; grid-template-areas: "title search cfg ref" "views views views views"; align-items: center; gap: var(--fab-header-gap); margin-bottom: 10px; }
-        .head .title { grid-area: title; margin: 0; height: var(--fab-header-h); line-height: var(--fab-header-h); font-size: 1.5rem; font-weight: 600; white-space: nowrap; }
+        /* 2.1.0: the title is its own line, in HA's card header style (theme
+           variables with HA's defaults as fallbacks). The 12px card padding
+           plus 4px gives the header's 16px inset. */
+        .card-header { margin: 0; padding: 0 4px 12px; color: var(--ha-card-header-color, var(--primary-text-color)); font-family: var(--ha-card-header-font-family, inherit); font-size: var(--ha-card-header-font-size, var(--ha-font-size-2xl, 24px)); font-weight: var(--ha-font-weight-normal, 400); line-height: var(--ha-line-height-expanded, 1.5); letter-spacing: -0.012em; }
+        /* Header row. Narrow cards: row 1 filter, settings, refresh; row 2 the
+           three view pills across the full width. Wide cards: one row. */
+        .head { display: grid; grid-template-columns: 1fr auto auto; grid-template-areas: "search cfg ref" "views views views"; align-items: center; gap: var(--fab-header-gap); margin-bottom: 10px; }
         .head .views { grid-area: views; display: flex; align-items: center; gap: var(--fab-header-gap); min-width: 0; }
         .views .chip { flex: 1 1 auto; min-width: 0; box-sizing: border-box; height: var(--fab-header-h); display: inline-flex; align-items: center; justify-content: center; padding: 0 16px; border: 1px solid var(--divider-color); border-radius: 999px; font-size: 1rem; font-weight: 500; white-space: nowrap; overflow: hidden; }
         .views .chip .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -1267,18 +1654,17 @@ class FrameArtBrowser extends HTMLElement {
         .head .hbtn svg { pointer-events: none; }
         .head [data-act="builder"] { grid-area: cfg; }
         .head [data-act="refresh"] { grid-area: ref; }
-        /* One row needs about 770px of card: title ~40, pills ~450 with
-           4-digit counts ("Current Rotation 1880" ~200), filter >= 140, two
-           40px buttons, four 8px gaps, 24px card padding. */
-        @container fab-card (min-width: 780px) {
-          .head { grid-template-columns: auto auto minmax(140px, 1fr) auto auto; grid-template-areas: "title views search cfg ref"; }
+        /* One row needs about 718px of card: pills ~450 with 4-digit counts
+           (All ~92, Favorites ~140, "Current Rotation 1880" ~196, two gaps),
+           filter >= 140, two 40px buttons, three 8px gaps, 24px card padding. */
+        @container fab-card (min-width: 720px) {
+          .head { grid-template-columns: auto minmax(140px, 1fr) auto auto; grid-template-areas: "views search cfg ref"; }
           .views .chip { flex: 0 0 auto; }
         }
         /* Very narrow cards: smaller pills rather than a third row. */
         @container fab-card (max-width: 360px) {
           .views .chip { padding: 0 8px; font-size: .9rem; }
           .views .chip .c { font-size: .75rem; margin-left: 2px; }
-          .head .title { font-size: 1.25rem; }
         }
         .muted { color: var(--secondary-text-color); font-size: 12px; }
         .pad { padding: 18px 4px; }
@@ -1312,6 +1698,8 @@ class FrameArtBrowser extends HTMLElement {
           overflow: hidden; text-overflow: ellipsis; max-width: 100%; background: rgba(0,0,0,.6); color: #fff; }
         .badge.now { background: var(--primary-color); color: var(--text-primary-color); }
         .badge.tv { background: #2e7d32; }
+        .pageend { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 0 2px; text-align: center; }
+        .sentinel { height: 1px; }
         .more { margin-top: 10px; width: 100%; padding: 8px; border-radius: 8px; cursor: pointer;
           border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
         .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 9999;
@@ -1324,6 +1712,8 @@ class FrameArtBrowser extends HTMLElement {
         .panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
           padding: 4px 2px 8px; border-bottom: 1px solid var(--divider-color); z-index: 2; }
         .panel-head strong { flex: 1; }
+        /* 2.1.0 sort: the header controls' height and pill shape. */
+        .panel-head .sort { box-sizing: border-box; height: var(--fab-header-h); max-width: 46%; padding: 0 12px; border: 1px solid var(--divider-color); border-radius: 999px; font-size: 1rem; background: var(--card-background-color); color: var(--primary-text-color); cursor: pointer; }
         .close { border: 0; background: transparent; color: var(--primary-text-color); font-size: 18px;
           cursor: pointer; padding: 4px 8px; border-radius: 8px; }
         .close:hover { background: var(--secondary-background-color); }
@@ -1336,6 +1726,13 @@ class FrameArtBrowser extends HTMLElement {
         .cropwin { position: absolute; box-sizing: border-box; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0,0,0,.5); cursor: grab; touch-action: pinch-zoom; }
         .cropwin:focus-visible { outline: 3px solid var(--primary-color); }
         .cropwin.ro { cursor: default; pointer-events: none; }
+        /* 2.1.0: previous / next beside the photo; 48 px tap targets. */
+        .lbstage { position: relative; }
+        .lbnav { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; width: 48px; height: 48px; border-radius: 50%; border: 0; padding: 0; background: rgba(0,0,0,.5); color: #fff; font-size: 32px; line-height: 44px; cursor: pointer; }
+        .lbnav.prev { left: 4px; }
+        .lbnav.next { right: 4px; }
+        .lbnav[disabled] { opacity: .25; cursor: default; }
+        .lbpos { margin-left: 10px; font-size: 13px; color: var(--secondary-text-color); white-space: nowrap; }
         .cropnote { font-size: 12px; color: var(--secondary-text-color); margin: 6px 0 0; }
         .croprow { margin-top: 6px; }
         .row { display: flex; gap: 8px; justify-content: center; margin: 10px 0 6px; }
@@ -1351,6 +1748,7 @@ class FrameArtBrowser extends HTMLElement {
         .tchip.exc { border-color: #b3261e; color: #e0695f; }
         .tb { width: 20px; height: 20px; border: 0; border-radius: 50%; cursor: pointer;
           background: var(--secondary-background-color); color: var(--primary-text-color); line-height: 1; }
+        .status[hidden] { display: none; }
         .status { font-size: 12px; color: var(--primary-color); min-height: 16px; margin-top: 8px; }
         .warn { color: #e0695f; }
         .ok { color: var(--success-color, #43a047); }
@@ -1400,8 +1798,7 @@ class FrameArtBrowser extends HTMLElement {
         .settings .row { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 0; }
       </style>
       <ha-card>
-        <div class="head">
-          <h3 class="title">${this._esc(this._config.title)}</h3>
+        ${this._titleHtml()}<div class="head">
           ${ready ? `<div class="views">${pills}</div>
           ${searchInput}
           <button class="hbtn" data-act="builder" title="Settings" aria-label="Settings">${FrameArtBrowser.ICON_SETTINGS}</button>
@@ -1409,7 +1806,7 @@ class FrameArtBrowser extends HTMLElement {
         </div>
         ${ready ? `<div class="chips">${tagChips}</div>` : ""}
         ${body}
-        ${this._status ? `<div class="status">${this._esc(this._status)}</div>` : ""}
+        <div class="status"${this._status ? "" : " hidden"}>${this._esc(this._status)}</div>
       </ha-card>
       ${panel}
       ${builder}
@@ -1451,12 +1848,19 @@ class FrameArtBrowser extends HTMLElement {
       root.addEventListener("wheel", (event) => this._onOverlayWheel(event), { passive: false });
       root.addEventListener("touchstart", (event) => this._onOverlayTouchStart(event), { passive: true });
       root.addEventListener("touchmove", (event) => this._onOverlayTouchMove(event), { passive: false });
+      // Swipe left / right in the photo popup (2.1.0).
+      root.addEventListener("touchstart", (event) => this._onSwipeStart(event), { passive: true });
+      root.addEventListener("touchmove", (event) => this._onSwipeMove(event), { passive: true });
+      root.addEventListener("touchend", (event) => this._onSwipeEnd(event), { passive: true });
     }
     this._settingsSig = this._builder ? this._settingsSignature() : null;
+    // The tiles now in the grid, for in-place patches (_patchView).
+    this._shownIds = this._view && this._index ? this._visibleIds() : null;
     if (this._view) {
       const el = this.shadowRoot.querySelector(".panel.viewer .scroll");
       if (el) el.scrollTop = this._scroll.view;
     }
+    this._syncObserver();
     if (this._builder) {
       const el = this.shadowRoot.querySelector(".bgrid.scroll");
       if (el) el.scrollTop = this._scroll.builder;
@@ -1477,10 +1881,10 @@ class FrameArtBrowser extends HTMLElement {
     return `<div class="overlay" data-panel="lightbox">
       <div class="panel light">
         <div class="panel-head light-head">
-          <strong class="ttl">${this._esc(item.name)}</strong>
+          <strong class="ttl">${this._esc(item.name)}</strong>${this._lbPosHtml()}
           <button class="close round" data-act="close-light" title="Close">✕</button>
         </div>
-        ${this._cropHtml(item)}
+        ${this._cropHtml(item, this._lbNavHtml())}
         <div class="row">
           <button class="pill" data-act="fav" data-id="${this._esc(item.id)}">${item.fav ? "♥ Unfavorite" : "♡ Favorite"}</button>
           <button class="pill" data-act="tv" data-id="${this._esc(item.id)}">▣ Send to Frame</button>
@@ -1557,11 +1961,14 @@ class FrameArtBrowser extends HTMLElement {
     return { left: pct(w[0]), top: pct(w[1]), width: pct(w[2] - w[0]), height: pct(w[3] - w[1]) };
   }
 
-  _cropHtml(item) {
+  // The image (with its crop overlay) in a stage; `nav` puts the ‹ › buttons
+  // at the stage's edges, vertically centred on the image (2.1.0).
+  _cropHtml(item, nav = { prev: "", next: "" }) {
     const img = `<img class="big" src="${this._esc(item.full || item.thumb)}" alt="${this._esc(item.name)}">`;
+    const stage = (inner) => `<div class="lbstage">${nav.prev}${inner}${nav.next}</div>`;
     const width = Number(item.width);
     const height = Number(item.height);
-    if (!item.crop || !(width > 0) || !(height > 0)) return img;
+    if (!item.crop || !(width > 0) || !(height > 0)) return stage(img);
     const editable = this._cropEditable(item);
     const win = this._cropWindowFor(item);
     let overlay = "";
@@ -1588,7 +1995,7 @@ class FrameArtBrowser extends HTMLElement {
         item.focus_source === "manual" ? `<button class="pill small" data-act="crop-reset" data-id="${id}">Reset to AI</button>` : "",
       ].join("");
     }
-    return `<div class="cropbox" style="--crop-ratio: ${width} / ${height}">${img}${overlay}</div>
+    return `${stage(`<div class="cropbox" style="--crop-ratio: ${width} / ${height}">${img}${overlay}</div>`)}
         <div class="cropnote">${this._esc(note)}</div>
         ${buttons ? `<div class="row croprow">${buttons}</div>` : ""}`;
   }
@@ -1690,6 +2097,7 @@ class FrameArtBrowser extends HTMLElement {
       .then(
         () => {
           this._cropEdit = null;
+          this._update();
           this._flasher(`${done}; the Frame updates the next time it shows this image`, 4000);
           this._scheduleRefresh();
         },
@@ -1697,11 +2105,224 @@ class FrameArtBrowser extends HTMLElement {
       );
   }
 
-  _openLightbox(item) {
+  // ---- open the popup from another card (2.1.0) ----
+  // A picture card's `tap_action: { action: fire-dom-event, frame_curator:
+  // { open: current, frame: media_player.x } }` makes HA fire `ll-custom`
+  // (bubbles, composed; detail = the action config) up to window.
+
+  _syncCustomAction() {
+    const win = typeof window !== "undefined" ? window : null;
+    if (!win || typeof win.addEventListener !== "function") return;
+    if (!this._onCustomBound) this._onCustomBound = (event) => this._onCustomAction(event);
+    const want = !this._detached;
+    if (want && !this._customBound) {
+      win.addEventListener("ll-custom", this._onCustomBound);
+      this._customBound = true;
+      FrameArtBrowser._cards.add(this);
+    } else if (!want && this._customBound) {
+      win.removeEventListener("ll-custom", this._onCustomBound);
+      this._customBound = false;
+      FrameArtBrowser._cards.delete(this);
+    }
+  }
+
+  _onCustomAction(event) {
+    const detail = event ? event.detail : null;
+    const spec = detail && typeof detail === "object" ? detail.frame_curator : null;
+    if (!spec || typeof spec !== "object" || FrameArtBrowser._claimed.has(event)) return;
+    if (spec.frame) {
+      if (spec.frame !== this._frameEntity()) return;
+    } else if (FrameArtBrowser._cards.size !== 1) {
+      return; // no frame named and several cards: ambiguous
+    }
+    FrameArtBrowser._claimed.add(event); // one popup per tap
+    this._openFromAction(spec.open === undefined || spec.open === null ? "current" : String(spec.open));
+  }
+
+  // The name on the TV: the media player's content_id through the index's
+  // on_tv_ids; without either, the playlist's current item. `unknown` when
+  // the TV names art that is not a library upload (a Show-now one-off).
+  _nameOnTv() {
+    const id = this._frameEntity();
+    const state = id && this._hass && this._hass.states ? this._hass.states[id] : null;
+    const contentId = state && state.attributes ? state.attributes.content_id : null;
+    const ids = this._index && this._index.frame ? this._index.frame.on_tv_ids : null;
+    if (contentId && ids && typeof ids === "object") {
+      const name = Object.keys(ids).find((key) => ids[key] === contentId);
+      return name ? { name } : { unknown: true };
+    }
+    return { name: this._currentName() };
+  }
+
+  _toast(message) {
+    this._flasher(message, 4000);
+    if (typeof this.dispatchEvent !== "function" || typeof Event !== "function") return;
+    const event = new Event("hass-notification", { bubbles: true, composed: true });
+    event.detail = { message };
+    this.dispatchEvent(event);
+  }
+
+  async _openFromAction(open) {
+    if (!this._index) {
+      try {
+        await this._load();
+      } catch (err) {
+        /* reported by the card */
+      }
+    }
+    if (!this._index) {
+      this._toast("The Art Library is not loaded yet");
+      return;
+    }
+    const current = open === "current";
+    const found = current ? this._nameOnTv() : { name: open };
+    const item = found.name ? this._index.items.find((i) => i.id === found.name) : null;
+    if (!item) {
+      this._toast(current ? "The art on the TV is not in the library" : `${open} is not in the library`);
+      return;
+    }
+    // Previous / next step through the play order; outside it, no stepping.
+    const known = new Set(this._index.items.map((i) => i.id));
+    const rotation = this._playlist().filter((name) => known.has(name));
+    this._openLightbox(item, rotation.includes(item.id) ? rotation : [item.id]);
+  }
+
+  // ---- previous / next in the photo popup (2.1.0) ----
+  // The opening view's order: play order for Current rotation (names missing
+  // from the index skipped), the rendered order for All, Favorites and tags.
+
+  _lbOrder() {
+    if (!this._index) return [];
+    return this._viewItems().map((item) => item.id);
+  }
+
+  _lbIndex() {
+    const list = this._lbList || [];
+    return this._lightbox ? list.indexOf(this._lightbox.id) : -1;
+  }
+
+  _lbPosHtml() {
+    const index = this._lbIndex();
+    if (index < 0) return "";
+    return `<span class="lbpos">${Number(index) + 1} / ${Number(this._lbList.length)}</span>`;
+  }
+
+  _lbNavHtml() {
+    const index = this._lbIndex();
+    if (index < 0) return { prev: "", next: "" };
+    const last = this._lbList.length - 1;
+    const button = (side, act, label, glyph, off) =>
+      `<button class="lbnav ${side}" data-act="${act}" title="${label}" aria-label="${label}"${off ? " disabled" : ""}>${glyph}</button>`;
+    return {
+      prev: button("prev", "lb-prev", "Previous photo", "‹", index <= 0),
+      next: button("next", "lb-next", "Next photo", "›", index >= last),
+    };
+  }
+
+  // Replace the popup's contents with the neighbour; stops at the ends.
+  _stepLightbox(delta) {
+    const index = this._lbIndex();
+    if (index < 0) return false;
+    const target = index + delta;
+    if (target < 0 || target >= this._lbList.length) return false;
+    const id = this._lbList[target];
+    const item = this._index && this._index.items.find((i) => i.id === id);
+    if (!item) return false;
+    this._cropEdit = null; // unsaved crop changes are dropped
+    this._ensureLoaded(id); // the grid behind follows past the loaded pages
+    this._openLightbox(item, this._lbList);
+    return true;
+  }
+
+  _preloadNeighbours() {
+    const index = this._lbIndex();
+    const urls = [];
+    for (const offset of [-1, 1]) {
+      const id = index >= 0 ? this._lbList[index + offset] : undefined;
+      const item = id && this._index ? this._index.items.find((i) => i.id === id) : null;
+      if (item && (item.full || item.thumb)) urls.push(item.full || item.thumb);
+    }
+    this._preloaded = urls;
+    if (typeof Image === "function") {
+      for (const url of urls) {
+        const img = new Image();
+        img.src = url;
+      }
+    }
+  }
+
+  // Document keys while the popup is open: ← → step, Escape closes. Keys
+  // from the crop window (it nudges with the arrows) or a form field do not.
+  _onLightboxKey(event) {
+    if (!this._lightbox || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      this._closeLightbox();
+      return;
+    }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const path = event.composedPath ? event.composedPath() : [event.target];
+    const blocked = path.some((el) => el && (
+      (el.classList && el.classList.contains("cropwin"))
+      || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || "")));
+    if (blocked) return;
+    if (this._stepLightbox(event.key === "ArrowLeft" ? -1 : 1)) event.preventDefault();
+  }
+
+  _syncLightboxKeys() {
+    const want = !!this._lightbox && !this._detached;
+    if (!this._onKeyBound) this._onKeyBound = (event) => this._onLightboxKey(event);
+    if (want && !this._keysBound) {
+      document.addEventListener("keydown", this._onKeyBound);
+      this._keysBound = true;
+    } else if (!want && this._keysBound) {
+      document.removeEventListener("keydown", this._onKeyBound);
+      this._keysBound = false;
+    }
+  }
+
+  _zoomed() {
+    const viewport = typeof window !== "undefined" ? window.visualViewport : null;
+    return !!(viewport && viewport.scale > 1.01);
+  }
+
+  // A single-finger horizontal swipe on the popup steps (>= 50 px, more
+  // horizontal than vertical). Never for a pinch, a zoomed page, inside the
+  // crop window or during a crop drag.
+  _onSwipeStart(event) {
+    this._swipe = null;
+    const touches = event.touches || [];
+    const target = event.target;
+    if (!this._lightbox || touches.length !== 1 || !target || !target.closest) return;
+    if (!target.closest('[data-panel="lightbox"]') || target.closest(".cropwin")) return;
+    if (this._cropDrag || this._zoomed()) return;
+    this._swipe = { x: touches[0].clientX, y: touches[0].clientY };
+  }
+
+  _onSwipeMove(event) {
+    if (event.touches && event.touches.length > 1) this._swipe = null;
+  }
+
+  _onSwipeEnd(event) {
+    const start = this._swipe;
+    this._swipe = null;
+    const end = event.changedTouches && event.changedTouches[0];
+    if (!start || !end || this._cropDrag || this._zoomed()) return;
+    const dx = end.clientX - start.x;
+    const dy = end.clientY - start.y;
+    if (Math.abs(dx) < 50 || Math.abs(dx) <= Math.abs(dy)) return;
+    this._stepLightbox(dx < 0 ? 1 : -1);
+  }
+
+  _openLightbox(item, list) {
+    if (list) this._lbList = list;
+    else if (!this._lbList || !this._lbList.includes(item.id)) this._lbList = [];
     if (!this._cropEdit || this._cropEdit.id !== item.id) this._cropEdit = null;
     this._cropDrag = null;
     this._lightbox = item;
     this._syncScrollLock();
+    this._syncLightboxKeys();
+    this._preloadNeighbours();
     this._applyOk = "";
     this._applyError = "";
     const viewer = this.shadowRoot.querySelector('[data-panel="viewer"]');
@@ -1725,21 +2346,39 @@ class FrameArtBrowser extends HTMLElement {
     // A config error renders no overlay at all.
     const want = (!!this._lightbox || !!this._view || !!this._builder)
       && !this._detached && !this._configError;
+    // 2.1.0: only <html> is locked. HA sets body { height: 100% }; locking
+    // <body> too clipped the page to one screen and the browser dropped the
+    // dashboard scroll to the top. The window position is saved, put back if
+    // a browser resets it, and put back on unlock; the scrollbar gutter stays
+    // reserved so nothing shifts.
     const shared = FrameArtBrowser._scroll;
+    const win = typeof window !== "undefined" ? window : null;
+    const html = typeof document !== "undefined" ? document.documentElement : null;
+    const scrollY = () => (win && Number.isFinite(win.scrollY) ? win.scrollY : null);
+    const putBack = (y) => {
+      if (y !== null && win && typeof win.scrollTo === "function" && scrollY() !== y) win.scrollTo(0, y);
+    };
     if (want && !this._scrollLock) {
       this._scrollLock = true;
       shared.count += 1;
-      if (shared.count === 1) {
-        const targets = [document.documentElement, document.body].filter((el) => el && el.style);
-        shared.saved = targets.map((el) => [el, el.style.overflow]);
-        for (const el of targets) el.style.overflow = "hidden";
+      if (shared.count === 1 && html && html.style) {
+        const saved = scrollY();
+        shared.saved = { overflow: html.style.overflow, gutter: html.style.scrollbarGutter, scrollY: saved };
+        html.style.scrollbarGutter = "stable";
+        html.style.overflow = "hidden";
+        putBack(saved);
       }
     } else if (!want && this._scrollLock) {
       this._scrollLock = false;
       shared.count = Math.max(0, shared.count - 1);
       if (shared.count === 0 && shared.saved) {
-        for (const [el, previous] of shared.saved) el.style.overflow = previous;
+        const saved = shared.saved;
         shared.saved = null;
+        if (html && html.style) {
+          html.style.overflow = saved.overflow;
+          html.style.scrollbarGutter = saved.gutter || "";
+        }
+        putBack(saved.scrollY);
       }
     }
   }
@@ -1812,6 +2451,7 @@ class FrameArtBrowser extends HTMLElement {
     this._cropDrag = null;
     this._lightbox = null;
     this._syncScrollLock();
+    this._syncLightboxKeys();
     this._applyOk = "";
     this._applyError = "";
     const node = this.shadowRoot.querySelector('[data-panel="lightbox"]');
@@ -1844,6 +2484,7 @@ class FrameArtBrowser extends HTMLElement {
         this._render();
         return;
       }
+      if ((act === "pl-previous" || act === "pl-next") && this._asleepFlash()) return;
       if (act === "pl-previous") { this._playlistAction("playlist_previous", {}, "Previous"); this._flasher("Previous"); return; }
       if (act === "pl-next") { this._playlistAction("playlist_next", {}, "Next"); this._flasher("Next"); return; }
       if (act === "pl-shuffle") { this._playlistAction("playlist_shuffle", {}, "Shuffle"); this._flasher("Shuffled"); return; }
@@ -1863,6 +2504,8 @@ class FrameArtBrowser extends HTMLElement {
       if (act === "tag") { this._view = button.dataset.tag; this._visible = this._config.page_size; this._render(); return; }
       if (act === "close-panel") { this._view = null; this._render(); return; }
       if (act === "close-light") { this._closeLightbox(); return; }
+      if (act === "lb-prev") { this._stepLightbox(-1); return; }
+      if (act === "lb-next") { this._stepLightbox(1); return; }
       if (act === "crop-start" && this._lightbox) {
         this._cropEdit = { id: this._lightbox.id, window: this._defaultCropWindow(this._lightbox) };
         this._rerenderLightbox();
@@ -1873,7 +2516,7 @@ class FrameArtBrowser extends HTMLElement {
       if (act === "crop-reset") { this._saveCrop("reset", button.dataset.id); return; }
       if (act === "refresh") { this._load(); return; }
       if (act === "retry") { this._load(); return; }
-      if (act === "more") { this._visible += this._config.page_size; this._render(); return; }
+      if (act === "more") { this._loadNextPage(); return; }
       if (act === "builder") { this._openBuilder(); return; }
       if (act === "close-builder") {
         this._builder = false;
@@ -1967,7 +2610,8 @@ class FrameArtBrowser extends HTMLElement {
         const tags = item.tags.map((t) => t.toLowerCase());
         const hit = this._groups.findIndex((group) => (group.inc.size || group.fav) && this._groupMatches(group, tags, !!item.fav));
         if (hit !== -1) this._group = hit;
-        this._openLightbox(item);
+        // Step through the view the photo was opened from.
+        this._openLightbox(item, this._lbOrder());
       }
       return;
     }

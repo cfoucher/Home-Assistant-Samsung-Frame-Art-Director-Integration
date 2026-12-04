@@ -20,6 +20,7 @@ from .cache import check_name
 from .compat import create_entry_coordinator
 from .const import CONF_DUID, DOMAIN
 from .runtime import SamsungFrameConfigEntry
+from .tv_entity import TvBackedEntity, tv_ready
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,11 +32,36 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Samsung Frame media player from a config entry."""
     client = entry.runtime_data.client
+    coordinator = ensure_art_coordinator(hass, entry)
+
+    if tv_ready(client):
+        await coordinator.async_config_entry_first_refresh()
+
+    async_add_entities([SamsungFrameMediaPlayer(hass, entry, coordinator)])
+    # NOTE: the set_artmode / upload_art / playlist services are registered
+    # as domain services in __init__.py (with WoL / power-key / matte
+    # handling) and target this entity via services.yaml. They are intentionally
+    # not registered as entity-platform services here to avoid a duplicate,
+    # divergent implementation.
+
+
+def ensure_art_coordinator(hass: HomeAssistant, entry: SamsungFrameConfigEntry) -> DataUpdateCoordinator:
+    """The frame's Art Mode poll, shared by the media player and the Art Mode
+    switch (2.1.0). Created by whichever platform sets up first; synchronous,
+    so it is created once."""
+    runtime = entry.runtime_data
+    if runtime.coordinator is not None:
+        return runtime.coordinator
+    client = runtime.client
     failures = 0
 
     async def async_update_data():
         """Fetch art-mode status + current artwork over a single connection."""
         nonlocal failures
+        if not tv_ready(client):
+            # 2.1.0: asleep since startup; the entity is unavailable and the
+            # poll makes no TV call until the handshake finishes.
+            return {"status": None, "content_id": None}
         try:
             data = await client.async_get_state()
         except Exception as err:
@@ -59,19 +85,11 @@ async def async_setup_entry(
         update_method=async_update_data,
         update_interval=dt_util.dt.timedelta(seconds=30),
     )
-    entry.runtime_data.coordinator = coordinator
-
-    await coordinator.async_config_entry_first_refresh()
-
-    async_add_entities([SamsungFrameMediaPlayer(hass, entry, coordinator)])
-    # NOTE: the set_artmode / upload_art / playlist services are registered
-    # as domain services in __init__.py (with WoL / power-key / matte
-    # handling) and target this entity via services.yaml. They are intentionally
-    # not registered as entity-platform services here to avoid a duplicate,
-    # divergent implementation.
+    runtime.coordinator = coordinator
+    return coordinator
 
 
-class SamsungFrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
+class SamsungFrameMediaPlayer(TvBackedEntity, CoordinatorEntity, MediaPlayerEntity):
     """Representation of the Samsung Frame TV."""
 
     _attr_has_entity_name = True
@@ -98,6 +116,15 @@ class SamsungFrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             manufacturer="Samsung",
             model="The Frame",
         )
+
+    async def _async_tv_connected(self) -> None:
+        """The TV answered: poll it now rather than at the next interval.
+
+        (Not on add: setup already did the first refresh when the TV was up.)
+        """
+        await self.coordinator.async_request_refresh()
+        if self.entity_id:
+            self.async_write_ha_state()
 
     @property
     def state(self):

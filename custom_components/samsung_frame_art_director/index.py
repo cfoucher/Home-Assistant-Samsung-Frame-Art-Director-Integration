@@ -152,8 +152,9 @@ class _SignedUrls:
     urls: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
-def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str]]:
-    """Blocking: the frame's favourites and its uploads still on the TV."""
+def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str], dict[str, str]]:
+    """Blocking: the frame's favourites, its uploads still on the TV, and when
+    each item was last shown on it."""
     with sqlite_connection(db_path) as conn:
         try:
             favourites = frame_store.favorites(conn)
@@ -163,7 +164,11 @@ def _frame_rows(db_path: str) -> tuple[set[str], dict[str, str]]:
             uploaded = frame_store.uploaded_by_name(conn)
         except sqlite3.OperationalError:
             uploaded = {}
-    return favourites, uploaded
+        try:
+            shown = frame_store.last_shown(conn)
+        except sqlite3.OperationalError:
+            shown = {}
+    return favourites, uploaded, shown
 
 
 def _crop_fields(row: dict, mode: str) -> dict[str, Any]:
@@ -186,8 +191,8 @@ def build_index_data(
     frame_db_path: str,
     cache_names: Callable[[], set[str]],
     mode: str = crop_mod.MODE_SMART,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
-    """Blocking: (items, tag summary, favourites, on-TV names).
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str], dict[str, str]]:
+    """Blocking: (items, tag summary, favourites, on-TV names, on-TV name -> content id).
 
     Items carry no URLs; they are signed per caller. ``cached`` comes from
     one listing of the cache directory. ``crop`` is the decision for this
@@ -196,7 +201,7 @@ def build_index_data(
     with sqlite_connection(replica_path) as conn:
         replica.ensure_replica_schema(conn)
         rows = replica.all_rows(conn)
-    favourites, uploaded = _frame_rows(frame_db_path)
+    favourites, uploaded, shown = _frame_rows(frame_db_path)
     try:
         cached = cache_names()
     except OSError as err:
@@ -216,6 +221,8 @@ def build_index_data(
                 "title": _title(name),
                 "tags": tags,
                 "processed_at": row["processed_at"],
+                # 2.1.0, optional for older cards: last shown on this frame.
+                "last_shown": shown.get(name),
                 "cached": name in cached,
                 "description": row["description"] or "",
                 "width": row["width"],
@@ -228,7 +235,10 @@ def build_index_data(
         for tag, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     ]
     on_tv = sorted(name for name in uploaded if not name.startswith(frame_store.ONEOFF_PREFIX))
-    return items, summary, sorted(favourites), on_tv
+    # 2.1.0: name -> content_id on the TV, so the card can name the art on
+    # screen (the media player's content_id attribute).
+    on_tv_ids = {name: uploaded[name] for name in on_tv}
+    return items, summary, sorted(favourites), on_tv, on_tv_ids
 
 
 class CardIndex:
@@ -300,7 +310,7 @@ class CardIndex:
             mode = getattr(frame, "_fit_mode", lambda: crop_mod.MODE_SMART)()
             if mode not in crop_mod.MODES:
                 mode = crop_mod.MODE_SMART
-            items, tags, favourites, on_tv = await self.hass.async_add_executor_job(
+            items, tags, favourites, on_tv, on_tv_ids = await self.hass.async_add_executor_job(
                 build_index_data,
                 library.replica_path,
                 frame.db_path,
@@ -317,6 +327,7 @@ class CardIndex:
                     "playlist": list(playlist.names),
                     "favorites": favourites,
                     "on_tv": on_tv,
+                    "on_tv_ids": on_tv_ids,
                     # 2.0.4: the frame's Image fit, and whether this box can
                     # edit crops (the library primary; clients are read-only).
                     "fit": mode,

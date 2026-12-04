@@ -14,6 +14,8 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.exceptions import HomeAssistantError
+
 from . import crop as crop_mod
 from . import frame_store, io_abort, library_db
 from .cache import CACHE_DIR
@@ -117,6 +119,17 @@ class TvOperationAborted(TimeoutError):
     """A TV operation was stopped by a connection reset or an unload."""
 
 
+# The card shows this text as is (2.1.0).
+TV_ASLEEP_MESSAGE = "The TV is asleep or off the network"
+
+
+class TvAsleepError(HomeAssistantError):
+    """A TV action while the TV has not answered (asleep or off the network)."""
+
+    def __init__(self, message: str = TV_ASLEEP_MESSAGE) -> None:
+        super().__init__(message)
+
+
 class _ActiveOp:
     """One in-flight TV worker: its connections and its caller's give-up signal."""
 
@@ -204,6 +217,35 @@ class SamsungFrameClient:
         self._name_roots: tuple[str, ...] | None = None
         # The frame cache: since 2.0 every library upload comes from here.
         self._cache_dir: Path = CACHE_DIR
+        # 2.1.0: the entry sets up without the TV. True once the startup
+        # handshake has finished; listeners run then (entities, the frame).
+        self._tv_ready = False
+        self._connection_listeners: list = []
+
+    @property
+    def tv_ready(self) -> bool:
+        """True once the TV has answered the startup handshake."""
+        return self._tv_ready
+
+    def add_connection_listener(self, callback):
+        """Call ``callback()`` (in the event loop) when the handshake finishes.
+
+        Returns a function that removes it.
+        """
+        self._connection_listeners.append(callback)
+
+        def _remove() -> None:
+            if callback in self._connection_listeners:
+                self._connection_listeners.remove(callback)
+
+        return _remove
+
+    def _notify_connected(self) -> None:
+        for callback in list(self._connection_listeners):
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - one listener must not stop the rest
+                _LOGGER.exception("TV connection listener failed")
 
     def set_cache_dir(self, directory: str | os.PathLike[str]) -> None:
         """Set the frame cache directory that previews read uploaded files from."""
@@ -1426,6 +1468,8 @@ class SamsungFrameClient:
                 port,
                 self._duid,
             )
+            self._tv_ready = True
+            self._notify_connected()
             return
 
         # A remote-control handshake that HUNG against a TV that is answering

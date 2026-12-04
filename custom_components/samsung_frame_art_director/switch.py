@@ -1,13 +1,17 @@
 """Switch platform for Samsung Frame Art Director."""
 import logging
+from time import monotonic
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
 
+from .api import DeviceUnavailableError, TvAsleepError
 from .const import (
     CONF_DUID,
     CONF_ENABLE_ART_SETTINGS,
@@ -15,9 +19,14 @@ from .const import (
     DEFAULT_ENABLE_ART_SETTINGS,
     DOMAIN,
 )
+from .media_player import ensure_art_coordinator
 from .runtime import SamsungFrameConfigEntry, frame_device_info
+from .tv_entity import TvBackedEntity, tv_ready
 
 _LOGGER = logging.getLogger(__name__)
+
+# The Art Mode switch keeps its optimistic state this long unless a poll agrees.
+OPTIMISTIC_SECONDS = 10
 
 
 async def async_setup_entry(
@@ -28,7 +37,10 @@ async def async_setup_entry(
     """Set up the switch platform."""
     _LOGGER.debug("Setting up switch platform for entry: %s", entry.entry_id)
     client = entry.runtime_data.client
-    entities: list[SwitchEntity] = [SamsungFrameSlideshowSwitch(entry)]
+    entities: list[SwitchEntity] = [
+        SamsungFrameSlideshowSwitch(entry),
+        FrameArtModeSwitch(entry, client, ensure_art_coordinator(hass, entry)),
+    ]
     frame = getattr(entry.runtime_data, "frame", None)
     if frame is not None:
         entities.append(FrameAutoShuffleSwitch(entry, frame))
@@ -115,7 +127,113 @@ class FrameAutoShuffleSwitch(SwitchEntity):
         self.async_write_ha_state()
 
 
-class SamsungFrameBrightnessSensorSwitch(SwitchEntity):
+class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
+    """Art Mode on the TV (2.1.0), from the media player's Art Mode poll.
+
+    On calls the set_artmode path (with the Wake-on-LAN and power-key
+    options); off leaves Art Mode, which shows normal TV. The state is set
+    optimistically after a successful call and the poll is refreshed, so the
+    real state follows within one poll.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Art Mode"
+    _attr_icon = "mdi:image-frame"
+
+    def __init__(self, entry: ConfigEntry, client, coordinator: DataUpdateCoordinator) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._client = client
+        self._optimistic: bool | None = None
+        self._optimistic_until = 0.0
+        self._attr_unique_id = f"{entry.entry_id}_art_mode"
+        self._attr_device_info = frame_device_info(entry)
+
+    def _wake_path(self) -> tuple[bool, bool]:
+        """(Wake-on-LAN, power key) configured for turning Art Mode on."""
+        options = self._entry.options or {}
+        wol = bool(options.get("use_wol_before_on") and options.get("mac_address"))
+        return wol, bool(options.get("use_power_key_on_off"))
+
+    @property
+    def available(self) -> bool:
+        # 2.1.0: with a wake path configured, On can wake a TV that slept
+        # through startup, so the switch stays available while it is asleep.
+        if any(self._wake_path()):
+            return CoordinatorEntity.available.fget(self)
+        return super().available
+
+    def _poll_state(self) -> bool | None:
+        status = (self.coordinator.data or {}).get("status")
+        if status in ("on", "true", "1"):
+            return True
+        if status in ("off", "false", "0"):
+            return False
+        return None
+
+    @property
+    def is_on(self) -> bool | None:
+        if self._optimistic is not None:
+            return self._optimistic
+        return self._poll_state()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        # The optimistic value holds until a poll agrees or OPTIMISTIC_SECONDS
+        # pass: the TV can report the old state for a poll or two (2.1.0).
+        if self._optimistic is not None and (
+            self._poll_state() == self._optimistic or monotonic() >= self._optimistic_until
+        ):
+            self._optimistic = None
+        super()._handle_coordinator_update()
+
+    def _kick(self) -> None:
+        kick = getattr(self._entry.runtime_data, "kick_tv_connect", None)
+        if callable(kick):
+            kick()
+
+    async def _async_set(self, enabled: bool) -> None:
+        from . import async_apply_artmode  # the integration's set_artmode path
+
+        if not tv_ready(self._client):
+            wol, power_key = self._wake_path()
+            if not enabled or not (wol or power_key):
+                raise TvAsleepError
+            # Asleep since startup with a wake path: wake it, then retry the
+            # handshake now. The state follows once the TV answers.
+            try:
+                await async_apply_artmode(self.hass, self._entry.options, self._client, True)
+            except Exception as err:  # noqa: BLE001
+                if not wol:
+                    raise TvAsleepError from err
+                # The magic packet went out; a TV still waking does not answer yet.
+                _LOGGER.debug("Art Mode on: woke %s, not answering yet: %r", self._client.host, err)
+            finally:
+                self._kick()
+            return
+        try:
+            await async_apply_artmode(self.hass, self._entry.options, self._client, enabled)
+        except HomeAssistantError:
+            raise
+        except (DeviceUnavailableError, TimeoutError, ConnectionError, OSError) as err:
+            raise TvAsleepError from err
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(
+                f"Could not turn Art Mode {'on' if enabled else 'off'}: {err}"
+            ) from err
+        self._optimistic = enabled
+        self._optimistic_until = monotonic() + OPTIMISTIC_SECONDS
+        self.async_write_ha_state()
+        await self.coordinator.async_request_refresh()
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._async_set(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._async_set(False)
+
+
+class SamsungFrameBrightnessSensorSwitch(TvBackedEntity, SwitchEntity):
     """Auto-brightness (Art Mode light sensor). Backed by the TV, read once."""
 
     _attr_has_entity_name = True
@@ -141,11 +259,9 @@ class SamsungFrameBrightnessSensorSwitch(SwitchEntity):
     def is_on(self) -> bool | None:
         return self._is_on
 
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
+    async def async_read_tv(self) -> None:
         val = await self._client.async_get_artmode_setting("brightness_sensor_setting")
         self._is_on = str(val).lower() in ("on", "1", "true") if val is not None else None
-        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs) -> None:
         await self._client.async_set_brightness_sensor(True)

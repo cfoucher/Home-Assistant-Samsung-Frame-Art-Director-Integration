@@ -280,6 +280,28 @@ frame: media_player.living_room_frame
 - The card finds the frame's rule, window and favourite entities through the frame's device, so `frame:` is the only line that differs between frames.
 - With exactly one frame on the box, `frame:` may be left out. With several, a card without `frame:` shows a configuration error instead of guessing.
 - The ⚙ panel shows the frame's slideshow switch, interval, matte and brightness.
+- The card's title line reads **Art Library** by default. `title:` changes it, and `title: ""` removes the line. Use the empty title when a `heading` card above it names the section.
+- The All, Favorites and tag views have a sort menu: Newest first (the default for All and Favorites), Oldest first, Name A–Z (the default for tag views), Recently shown on this frame, Least recently shown, and Favorites first. The card remembers the choice per frame. The views load more photos as you scroll.
+
+### Open the photo popup from another card
+
+Another card can open this card's photo popup with Home Assistant's `fire-dom-event` action. This example opens the art on the TV when someone taps a picture of it:
+
+```yaml
+type: picture-entity
+entity: image.living_room_frame_art_preview
+show_state: false
+show_name: false
+tap_action:
+  action: fire-dom-event
+  frame_curator:
+    open: current
+    frame: media_player.living_room_frame
+```
+
+- `open: current` opens the art on the TV. The card matches the media player's `content_id` to the frame's uploads; without one it uses the playlist's current item. Previous and next step through the playlist. If the art on the TV is not in the library (a one-off Show now), a short message says so.
+- `open: <file name>` opens that library item.
+- `frame` must be the card's frame. You may leave it out when the dashboard has only one Art Library card. When two cards show the same frame, only one popup opens.
 
 The complete example is [`examples/frame-art-dashboard.yaml`](examples/frame-art-dashboard.yaml): the current artwork, Art Mode status, Previous / Next / Shuffle buttons, the rotation rule, display settings and the card. It uses built-in cards only; the comments at the top name two optional Marketplace plugins for a seamless look.
 
@@ -617,6 +639,7 @@ Each frame creates the following entities (where `samsung_frame` is the frame's 
 ### Switches
 | Entity | Description |
 |---|---|
+| `switch.samsung_frame_art_mode` | Art Mode on the TV, from the media player's Art Mode poll (no extra polling). On does the same as `set_artmode` with `enabled: true`, including the Wake-on-LAN and power-key options. **Off leaves Art Mode, so the TV switches to normal TV**, as `set_artmode` with `enabled: false` does. The state changes at once after a successful call and stays until a poll agrees, or for up to 10 s. Unavailable while the TV is asleep or off the network, unless Wake-on-LAN (with a MAC address) or the power-key option is set. In that case On wakes the TV and the integration reconnects at once. |
 | `switch.samsung_frame_slideshow_enabled` | Enable/disable automatic advance of the playlist. |
 | `switch.samsung_frame_auto_shuffle` | Auto Shuffle: each time the playlist wraps (a tick or Next from the last item), reshuffle it and start the new order, never with the item just shown. Off (default): wrap in the same order. Previous and the Shuffle button are unchanged. |
 | `switch.samsung_frame_auto_brightness` | Art Mode auto-brightness (the TV's light sensor). |

@@ -1271,7 +1271,8 @@ async def test_action_rejects_an_unknown_target(hass):
     ("client_error", "setup_error"),
     [
         (AuthenticationRejectedError("rejected"), ConfigEntryAuthFailed),
-        (DeviceUnavailableError("offline"), ConfigEntryNotReady),
+        # 2.1.0: an offline TV no longer fails setup (ConfigEntryNotReady); the
+        # entry sets up and reconnects in the background (tests/test_tv_asleep.py).
     ],
 )
 async def test_setup_maps_auth_and_reachability_failures_separately(
@@ -1279,7 +1280,7 @@ async def test_setup_maps_auth_and_reachability_failures_separately(
     client_error,
     setup_error,
 ):
-    """HA starts reauth only for rejection and retries an offline device."""
+    """HA starts reauth for a rejection during the startup probe."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"host": "frame.local", "port": 8002, "token": "SAVED"},
