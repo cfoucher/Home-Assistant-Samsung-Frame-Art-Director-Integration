@@ -336,6 +336,7 @@ class FrameArtBrowser extends HTMLElement {
       head.innerHTML = rotation ? this._ptileHeadInner(i, current) : this._libHeadInner(current);
       foot.innerHTML = this._tileFootInner(item, this._esc(name), onTv.has(name));
       if (rotation && el.classList) el.classList.toggle("current", current);
+      this._patchThumb(el, item);
     });
     const total = this._pageTotal();
     const count = root.querySelector(".panel.viewer .panel-head .count");
@@ -344,6 +345,20 @@ class FrameArtBrowser extends HTMLElement {
     if (end) end.innerHTML = this._pageEndInner(Math.min(this._visible, total), total);
     if (this._lightbox) this._rerenderLightbox();
     return true;
+  }
+
+  // 2.1.1: thumbnail URLs are signed for 12 h (index.py SIGN_EXPIRY). A view
+  // left open gets the re-signed URL from the next index refresh; write it
+  // only when it changed, so an unchanged tile does not reload its image.
+  _patchThumb(el, item) {
+    if (!item || !item.thumb || !el || typeof el.querySelector !== "function") return;
+    // The tile's thumbnail only (both tile kinds render it as img.thumb).
+    const img = el.querySelector("img.thumb");
+    if (!img || typeof img.getAttribute !== "function") return;
+    if (img.getAttribute("src") !== item.thumb) img.setAttribute("src", item.thumb);
+    // Lazy loaders that keep the real URL in data-src (none in this card yet).
+    const lazy = img.getAttribute("data-src");
+    if (lazy !== null && lazy !== item.thumb) img.setAttribute("data-src", item.thumb);
   }
 
   _countText() {
@@ -1235,7 +1250,7 @@ class FrameArtBrowser extends HTMLElement {
   _playlistTile(name, pos, item, current, onTv) {
     const n = this._esc(name);
     const picture = item
-      ? `<img loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
+      ? `<img class="thumb" loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
       : `<div class="missing">${n}</div>`;
     return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
       ${picture}
@@ -1376,7 +1391,7 @@ class FrameArtBrowser extends HTMLElement {
     const id = this._esc(item.id);
     const current = this._currentName() === item.id;
     return `<div class="tile" data-id="${id}">
-      <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
+      <img class="thumb" loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
       <div class="thead">${this._libHeadInner(current)}</div>
       ${this._tileFoot(item, id, onTv.has(item.id))}
     </div>`;

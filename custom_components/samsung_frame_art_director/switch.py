@@ -6,12 +6,11 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
 
-from .api import DeviceUnavailableError, TvAsleepError
+from .api import TvAsleepError
 from .const import (
     CONF_DUID,
     CONF_ENABLE_ART_SETTINGS,
@@ -157,11 +156,17 @@ class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        # 2.1.0: with a wake path configured, On can wake a TV that slept
-        # through startup, so the switch stays available while it is asleep.
+        # 2.1.1: with a wake path configured, On can wake the TV, so the
+        # switch stays available while the TV is asleep: since startup (no
+        # handshake yet) or after it (the poll fails). 2.1.0 followed the
+        # poll, so a TV that fell asleep later made the switch unavailable.
         if any(self._wake_path()):
-            return CoordinatorEntity.available.fget(self)
+            return True
         return super().available
+
+    def _reachable(self) -> bool:
+        """The TV answered the handshake and the last poll."""
+        return tv_ready(self._client) and self.coordinator.last_update_success
 
     def _poll_state(self) -> bool | None:
         status = (self.coordinator.data or {}).get("status")
@@ -175,6 +180,10 @@ class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
     def is_on(self) -> bool | None:
         if self._optimistic is not None:
             return self._optimistic
+        if not self._reachable():
+            # Off (a toggle that can be pressed), not unknown and not the
+            # failed poll's stale value.
+            return False
         return self._poll_state()
 
     @callback
@@ -192,35 +201,47 @@ class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
         if callable(kick):
             kick()
 
-    async def _async_set(self, enabled: bool) -> None:
-        from . import async_apply_artmode  # the integration's set_artmode path
+    async def _async_apply(self, enabled: bool, **kwargs) -> None:
+        """The integration's set_artmode path, verified; errors made clear."""
+        from . import art_mode_error, async_apply_artmode
 
-        if not tv_ready(self._client):
-            wol, power_key = self._wake_path()
-            if not enabled or not (wol or power_key):
-                raise TvAsleepError
-            # Asleep since startup with a wake path: wake it, then retry the
-            # handshake now. The state follows once the TV answers.
-            try:
-                await async_apply_artmode(self.hass, self._entry.options, self._client, True)
-            except Exception as err:  # noqa: BLE001
-                if not wol:
-                    raise TvAsleepError from err
-                # The magic packet went out; a TV still waking does not answer yet.
-                _LOGGER.debug("Art Mode on: woke %s, not answering yet: %r", self._client.host, err)
-            finally:
-                self._kick()
-            return
         try:
-            await async_apply_artmode(self.hass, self._entry.options, self._client, enabled)
-        except HomeAssistantError:
-            raise
-        except (DeviceUnavailableError, TimeoutError, ConnectionError, OSError) as err:
-            raise TvAsleepError from err
+            await async_apply_artmode(
+                self.hass, self._entry.options, self._client, enabled, verify=True, **kwargs
+            )
         except Exception as err:  # noqa: BLE001
-            raise HomeAssistantError(
-                f"Could not turn Art Mode {'on' if enabled else 'off'}: {err}"
-            ) from err
+            error = art_mode_error(err, enabled)
+            if error is err:
+                raise
+            raise error from err
+
+    async def _async_turn_on(self) -> None:
+        """2.1.1: wake the TV when needed (REST gate, then the handshake),
+        then Art Mode on, verified, with retries (``art_mode_on``)."""
+        from . import art_mode_error
+        from .art_mode_on import async_turn_art_mode_on
+
+        try:
+            await async_turn_art_mode_on(
+                self.hass,
+                self._entry.options,
+                self._client,
+                self._kick,
+                runtime=self._entry.runtime_data,
+            )
+        except Exception as err:  # noqa: BLE001
+            error = art_mode_error(err, True)
+            if error is err:
+                raise
+            raise error from err
+
+    async def _async_set(self, enabled: bool) -> None:
+        if not tv_ready(self._client) and not (enabled and any(self._wake_path())):
+            raise TvAsleepError
+        if enabled:
+            await self._async_turn_on()
+        else:
+            await self._async_apply(False)
         self._optimistic = enabled
         self._optimistic_until = monotonic() + OPTIMISTIC_SECONDS
         self.async_write_ha_state()

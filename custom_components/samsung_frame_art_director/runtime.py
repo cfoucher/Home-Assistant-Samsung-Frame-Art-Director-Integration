@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -37,6 +38,9 @@ class SamsungFrameRuntimeData:
     # 2.1.0: retry the TV now (Reset TV connection, set_artmode, the Art Mode
     # switch); a no-op once the TV has answered.
     kick_tv_connect: Callable[[], None] | None = None
+    # 2.1.1: the running Art Mode on sequence (wake and retries), shared by
+    # the Art Mode switch and set_artmode so only one runs per frame.
+    art_on_task: asyncio.Task | None = None
 
 
 type SamsungFrameConfigEntry = ConfigEntry[SamsungFrameRuntimeData]
