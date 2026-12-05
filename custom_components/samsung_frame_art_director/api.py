@@ -130,6 +130,10 @@ class TvAsleepError(HomeAssistantError):
         super().__init__(message)
 
 
+class TvResetError(HomeAssistantError):
+    """A verified TV call stopped by Reset TV connection or an unload (2.1.1)."""
+
+
 class _ActiveOp:
     """One in-flight TV worker: its connections and its caller's give-up signal."""
 
@@ -1518,6 +1522,11 @@ class SamsungFrameClient:
             )
             return False
 
+    async def async_tv_awake(self) -> bool:
+        """One REST wake-gate probe (2.1.1): True when the TV answers REST and
+        reports itself powered on. Opens no websocket and takes no Art lock."""
+        return await self._async_rest_ready(self._port or 8002)
+
     async def _async_wait_for_awake_tv(self, port: int) -> None:
         """Wait for a settled TV so the first websocket cannot prompt."""
         loop = asyncio.get_running_loop()
@@ -1847,12 +1856,20 @@ class SamsungFrameClient:
             self._art_preview_cache_time = monotonic()
         return self._art_preview_cache
 
-    async def async_set_artmode(self, enabled: bool) -> None:
-        """Enable or disable Art Mode using samsungtvws."""
-        async with self._art_lock:
-            await self._async_set_artmode_locked(enabled)
+    async def async_set_artmode(self, enabled: bool, *, verify: bool = False) -> None:
+        """Enable or disable Art Mode using samsungtvws.
 
-    async def _async_set_artmode_locked(self, enabled: bool) -> None:
+        By default a TV that does not answer or does not switch is only
+        logged (the media player relies on this). ``verify=True`` (2.1.1, the
+        Art Mode switch and the set_artmode action) raises instead:
+        :class:`TvAsleepError` when the TV did not answer within the bound,
+        a :class:`HomeAssistantError` when its final status is not the
+        requested one or a reset stopped the call.
+        """
+        async with self._art_lock:
+            await self._async_set_artmode_locked(enabled, verify=verify)
+
+    async def _async_set_artmode_locked(self, enabled: bool, *, verify: bool = False) -> None:
         """Internal set_artmode assuming caller holds _art_lock."""
         # Early exit if already in desired state to avoid unnecessary requests
         try:
@@ -1872,6 +1889,10 @@ class SamsungFrameClient:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("samsungtvws import failed, cannot set art mode: %s", err)
             await asyncio.sleep(0.01)
+            if verify:
+                raise HomeAssistantError(
+                    f"Cannot set Art Mode: samsungtvws is not available ({err})"
+                ) from err
             return
 
         def _make_client():
@@ -1886,8 +1907,10 @@ class SamsungFrameClient:
             )
 
         def _set():
+            """Returns (final status, the error that ended it early, if any)."""
             tv_local = _make_client()
             art_client = None
+            failure = None
             _LOGGER.debug("ArtMode: sending set_artmode(%s) to %s", bool(enabled), self._host)
             import time
             last_status = None
@@ -1950,14 +1973,41 @@ class SamsungFrameClient:
                             _LOGGER.debug("ArtMode: select image fallback failed on %s: %r", self._host, sel_err)
                     time.sleep(2)
                 _LOGGER.debug("ArtMode: final status=%s on %s", last_status, self._host)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as err:  # noqa: BLE001
+                failure = err
             finally:
                 self._close_art_connection(tv_local, art_client)
+            return last_status, failure
 
-        await self._async_run_blocking_contained(
-            _set,
-            ART_OPERATION_TIMEOUT_SECONDS,
+        state = "on" if enabled else "off"
+        try:
+            result = await self._async_run_blocking_contained(
+                _set,
+                ART_OPERATION_TIMEOUT_SECONDS,
+            )
+        except TvOperationAborted as err:
+            if not verify:
+                raise
+            raise TvResetError(
+                f"Art Mode {state} on {self._host} was stopped by a TV connection reset"
+            ) from err
+        except (TimeoutError, ConnectionError, OSError) as err:
+            if not verify:
+                raise
+            raise TvAsleepError from err
+        if not verify:
+            return
+        status, failure = result if isinstance(result, tuple) else (None, None)
+        reached = str(status).lower() if status is not None else None
+        wanted = ("on", "true", "1") if enabled else ("off", "false", "0", "none")
+        if reached in wanted:
+            return
+        if reached is None:
+            # The TV never reported a status: asleep, off the network, or the
+            # Art channel did not answer within the bound.
+            raise TvAsleepError from failure
+        raise HomeAssistantError(
+            f"Art Mode is still {reached} on {self._host}; the TV did not switch {state}"
         )
 
     async def async_preprocess_image(

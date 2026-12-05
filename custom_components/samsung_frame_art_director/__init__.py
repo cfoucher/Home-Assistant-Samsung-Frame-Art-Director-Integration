@@ -12,7 +12,12 @@ from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
@@ -20,6 +25,7 @@ from homeassistant.helpers.event import async_call_later
 # Qualified: importing the ``library_runtime`` submodule rebinds that name
 # on this package, so the roles helper must not be imported bare.
 from . import migration, roles
+from .api import DeviceUnavailableError, TvAsleepError
 from .cache import CACHE_DIR
 from .const import (
     CONF_LIBRARY_DIR,
@@ -304,43 +310,87 @@ def _remote_filename(path: str) -> str:
     return filename
 
 
-async def async_apply_artmode(hass: HomeAssistant, opts, client, enabled: bool) -> None:
+async def async_send_wake_on_lan(hass: HomeAssistant, opts, client) -> bool:
+    """Send the frame's Wake-on-LAN packet when the options configure it.
+
+    Returns True when a packet went out (then waits 3 s for the TV's network
+    to come up), False when WoL is not configured or the send failed.
+    """
+    if not (opts and opts.get("use_wol_before_on")):
+        return False
+    mac = opts.get("mac_address")
+    if not mac:
+        return False
+    try:
+        # Also try the common /24 broadcast candidate derived
+        # from the TV's IP (e.g. .61 -> .255). The global
+        # broadcast remains the portable fallback because
+        # the TV does not expose its subnet mask here.
+        bcasts = []
+        host_ip = getattr(client, "host", None)
+        if host_ip and host_ip.count(".") == 3:
+            bcasts.append(host_ip.rsplit(".", 1)[0] + ".255")
+        await hass.async_add_executor_job(_send_magic_packet, mac, bcasts)
+        _LOGGER.debug("Sent WoL to %s (broadcasts=%s), sleeping before Art ON", mac, bcasts)
+        await asyncio.sleep(3)
+    except Exception as wol_err:  # noqa: BLE001
+        _LOGGER.warning("WoL send to %s failed: %r", mac, wol_err)
+        return False
+    return True
+
+
+async def async_apply_artmode(
+    hass: HomeAssistant,
+    opts,
+    client,
+    enabled: bool,
+    *,
+    verify: bool = False,
+    send_wol: bool = True,
+    power_key: bool = True,
+) -> None:
     """Turn Art Mode on or off, with the frame's Wake-on-LAN and power-key
-    options. Raises on failure (the set_artmode action logs; the Art Mode
-    switch reports it)."""
+    options.
+
+    ``verify`` (2.1.1; the set_artmode action and the Art Mode switch) raises
+    a HomeAssistantError when the TV did not answer (the asleep message) or
+    did not reach the requested state. Without it a TV that did not switch is
+    only logged, as before. ``send_wol=False`` skips a Wake-on-LAN packet the
+    caller already sent; ``power_key=False`` skips the POWER key step (a retry
+    must not toggle the TV again).
+    """
     _LOGGER.debug("set_artmode: invoking client on host=%s", getattr(client, "host", "?"))
-    if enabled and opts and opts.get("use_wol_before_on"):
-        mac = opts.get("mac_address")
-        if mac:
-            try:
-                # Also try the common /24 broadcast candidate derived
-                # from the TV's IP (e.g. .61 -> .255). The global
-                # broadcast remains the portable fallback because
-                # the TV does not expose its subnet mask here.
-                bcasts = []
-                host_ip = getattr(client, "host", None)
-                if host_ip and host_ip.count(".") == 3:
-                    bcasts.append(host_ip.rsplit(".", 1)[0] + ".255")
-                await hass.async_add_executor_job(_send_magic_packet, mac, bcasts)
-                _LOGGER.debug("Sent WoL to %s (broadcasts=%s), sleeping before Art ON", mac, bcasts)
-                await asyncio.sleep(3)
-            except Exception as wol_err:  # noqa: BLE001
-                _LOGGER.warning("WoL send to %s failed: %r", mac, wol_err)
-    await client.async_set_artmode(enabled)
-    if enabled and opts and opts.get("use_power_key_on_off"):
+    checked = {"verify": True} if verify else {}
+    power_key = power_key and bool(opts and opts.get("use_power_key_on_off"))
+    if enabled and send_wol:
+        await async_send_wake_on_lan(hass, opts, client)
+    if enabled and power_key:
         # A fully powered-off Frame accepts set_artmode over the art
         # channel but won't physically light the panel. If it still
         # reports off, send the POWER key to wake it, then re-assert
-        # Art Mode so it lands on art rather than live TV.
+        # Art Mode so it lands on art rather than live TV. The first call
+        # is never verified: "still off" is what the POWER key fixes.
+        await client.async_set_artmode(True)
         status = await client.async_get_artmode_status()
         if status in ("off", "false", "0", "none"):
             _LOGGER.debug("ON wake: TV still off; sending POWER key to wake")
             try:
                 await client.async_send_key("KEY_POWER")
                 await asyncio.sleep(3)
-                await client.async_set_artmode(True)
+                # Verified: the switch and the action report a TV still off.
+                await client.async_set_artmode(True, **checked)
             except Exception:  # noqa: BLE001
+                if verify:
+                    raise
                 _LOGGER.debug("ON wake: POWER key path unavailable")
+        elif verify and status not in ("on", "true", "1"):
+            # No status at all: the TV did not answer.
+            raise TvAsleepError
+        return
+    # Art Mode off with the power key: the POWER key below is the fallback
+    # for a TV still on, and a TV that powers off stops answering, so this
+    # path is not verified (a TV that is off is the goal).
+    await client.async_set_artmode(enabled, **({} if power_key else checked))
     if not enabled and opts and opts.get("use_power_key_on_off"):
         # Re-check quickly; if still on, attempt POWER key once
         status = await client.async_get_artmode_status()
@@ -355,25 +405,60 @@ async def async_apply_artmode(hass: HomeAssistant, opts, client, enabled: bool) 
                 _LOGGER.debug("OFF fallback: POWER key path unavailable")
 
 
+def _no_kick() -> None:
+    """Stand-in for a runtime without a connect loop to kick."""
+
+
+def art_mode_error(err: BaseException, enabled: bool) -> HomeAssistantError:
+    """The HomeAssistantError to report for a failed Art Mode call (2.1.1)."""
+    if isinstance(err, HomeAssistantError):
+        return err
+    if isinstance(err, (DeviceUnavailableError, TimeoutError, ConnectionError, OSError)):
+        return TvAsleepError()
+    return HomeAssistantError(f"Could not turn Art Mode {'on' if enabled else 'off'}: {err}")
+
+
 def _register_domain_actions(hass: HomeAssistant) -> None:
     """Register action handlers shared by every loaded Frame."""
 
     async def _svc_set_artmode(call: ServiceCall) -> None:
         enabled = bool(call.data.get("enabled"))
         _LOGGER.debug("Action set_artmode called: enabled=%s, data=%s", enabled, dict(call.data))
+        from .art_mode_on import async_turn_art_mode_on
+
         targets = await async_resolve_action_targets(hass, call)
+        failures: list[tuple[str, HomeAssistantError]] = []
         for target in targets:
             client = target.runtime.client
+            host = str(getattr(client, "host", "?"))
+            # 2.1.0: a wake attempt on a TV that slept through startup retries
+            # the handshake now (a no-op once it has answered).
+            kick = getattr(target.runtime, "kick_tv_connect", None)
+            if not callable(kick):
+                kick = _no_kick
             try:
-                await async_apply_artmode(hass, target.entry.options, client, enabled)
+                if enabled:
+                    # 2.1.1: wake when needed, then verified with retries
+                    # (the wake kicks the connect loop itself).
+                    await async_turn_art_mode_on(hass, target.entry.options, client, kick)
+                else:
+                    try:
+                        await async_apply_artmode(
+                            hass, target.entry.options, client, False, verify=True
+                        )
+                    finally:
+                        kick()
             except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("set_artmode error on host=%s: %r", getattr(client, "host", "?"), err)
-            finally:
-                # 2.1.0: a wake attempt on a TV that slept through startup
-                # retries the handshake now (a no-op once it has answered).
-                kick = getattr(target.runtime, "kick_tv_connect", None)
-                if callable(kick):
-                    kick()
+                _LOGGER.debug("set_artmode error on host=%s: %r", host, err)
+                failures.append((host, art_mode_error(err, enabled)))
+        # 2.1.1: report a TV that did not answer or did not switch, after
+        # every target had its try.
+        if len(failures) == 1 and len(targets) == 1:
+            raise failures[0][1]
+        if failures:
+            raise HomeAssistantError(
+                "; ".join(f"{host}: {error}" for host, error in failures)
+            )
 
     async def _svc_upload_art(call: ServiceCall) -> dict | None:
         path = call.data.get("path")

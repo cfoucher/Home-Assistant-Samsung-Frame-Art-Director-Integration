@@ -283,6 +283,7 @@ async def test_reset_button_and_set_artmode_kick_the_loop(hass, tmp_path):
     entry.add_to_hass(hass)
     client = _client(side_effect=DeviceUnavailableError("asleep"))
     client.async_set_artmode = AsyncMock(side_effect=DeviceUnavailableError("asleep"))
+    client.async_tv_awake = AsyncMock(return_value=False)  # 2.1.1: REST wake gate
     p = _setup_patches(hass, tmp_path, client)
     with p[0], p[1], p[2], p[3], p[4], patch.object(api_init, "TV_RECONNECT_DELAYS", (30,)):
         assert await api_init.async_setup_entry(hass, entry)
@@ -292,7 +293,11 @@ async def test_reset_button_and_set_artmode_kick_the_loop(hass, tmp_path):
         client.async_reset_connection.assert_awaited()
         await _until(lambda: client.async_connect_and_pair.await_count == count + 1)
         target = SimpleNamespace(runtime=entry.runtime_data, entry=entry)
-        with patch.object(api_init, "async_resolve_action_targets", AsyncMock(return_value=[target])):
+        with (
+            patch.object(api_init, "async_resolve_action_targets", AsyncMock(return_value=[target])),
+            # 2.1.1: the action reports the TV that did not answer.
+            pytest.raises(HomeAssistantError, match=TV_ASLEEP_MESSAGE),
+        ):
             await hass.services.async_call(DOMAIN, "set_artmode", {"enabled": True}, blocking=True)
         await _until(lambda: client.async_connect_and_pair.await_count == count + 2)
         with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
