@@ -154,6 +154,36 @@ After installing, verify:
 - the Art Mode switch follows the TV, and tapping the Now Showing picture
   opens the popup on the current art.
 
+## 2.1.1: Art Mode switch wakes a TV that fell asleep; set_artmode reports failure
+
+- **The Art Mode switch stays available while the TV sleeps** when Wake-on-LAN
+  (with a MAC address) or the power-key option is set. In 2.1.0 it followed
+  the Art Mode poll, so a TV that fell asleep after Home Assistant started
+  made it unavailable after two failed polls, and On could not be pressed.
+  While the TV cannot be reached the switch shows off, not unknown.
+- **On wakes the TV and waits for it.** It sends the Wake-on-LAN packet,
+  retries the TV connection at once, waits up to 45 s for the TV to answer,
+  then turns Art Mode on (with the power key when that option is set). The
+  wait uses the Art lock like every other TV call and is bounded, so a stuck
+  call or Reset TV connection cannot hold it longer.
+- **set_artmode and the Art Mode switch report failure** instead of
+  succeeding silently: "The TV is asleep or off the network" when the TV did
+  not answer, "Art Mode is still off on <host>; the TV did not switch on"
+  when it answered without switching, and "Sent Wake-on-LAN; the TV did not
+  answer within 45 s. The TV is asleep or off the network" when a wake was
+  not answered. Automations that call it with `continue_on_error: true` are
+  not affected. The media player's own on/off keeps the silent behaviour.
+- Fixed: the card's open view keeps working thumbnails past the 12 h URL
+  signature. An index refresh now updates a tile's image URL when it changed.
+
+After installing, verify:
+
+- the card resource reads `?v=2.1.1`;
+- with Wake-on-LAN set and the TV put to sleep after a restart, the Art Mode
+  switch stays available and shows off; On wakes the TV into Art Mode, or
+  reports "Sent Wake-on-LAN; the TV did not answer" after about 45 s;
+- `set_artmode` with the TV unplugged fails with the asleep message.
+
 ## Steps
 
 1. Bump `version` in
