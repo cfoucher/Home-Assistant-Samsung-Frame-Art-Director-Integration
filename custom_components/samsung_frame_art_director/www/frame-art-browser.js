@@ -352,7 +352,8 @@ class FrameArtBrowser extends HTMLElement {
   // only when it changed, so an unchanged tile does not reload its image.
   _patchThumb(el, item) {
     if (!item || !item.thumb || !el || typeof el.querySelector !== "function") return;
-    const img = el.querySelector("img");
+    // The tile's thumbnail only (both tile kinds render it as img.thumb).
+    const img = el.querySelector("img.thumb");
     if (!img || typeof img.getAttribute !== "function") return;
     if (img.getAttribute("src") !== item.thumb) img.setAttribute("src", item.thumb);
     // Lazy loaders that keep the real URL in data-src (none in this card yet).
@@ -1249,7 +1250,7 @@ class FrameArtBrowser extends HTMLElement {
   _playlistTile(name, pos, item, current, onTv) {
     const n = this._esc(name);
     const picture = item
-      ? `<img loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
+      ? `<img class="thumb" loading="lazy" draggable="false" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">`
       : `<div class="missing">${n}</div>`;
     return `<div class="tile ptile${current ? " current" : ""}" data-id="${n}" data-pos="${pos}" data-name="${n}" draggable="true">
       ${picture}
@@ -1390,7 +1391,7 @@ class FrameArtBrowser extends HTMLElement {
     const id = this._esc(item.id);
     const current = this._currentName() === item.id;
     return `<div class="tile" data-id="${id}">
-      <img loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
+      <img class="thumb" loading="lazy" src="${this._esc(item.thumb)}" alt="${this._esc(item.name)}">
       <div class="thead">${this._libHeadInner(current)}</div>
       ${this._tileFoot(item, id, onTv.has(item.id))}
     </div>`;

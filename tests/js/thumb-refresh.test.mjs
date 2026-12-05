@@ -43,7 +43,7 @@ function fakeDom(c) {
       return {
         dataset: { id },
         classList: { toggle: (k, on) => (on ? classes.add(k) : classes.delete(k)), contains: (k) => classes.has(k) },
-        querySelector: (s) => (s === ".thead" ? head : s === ".tfoot" ? foot : s === "img" ? img : null),
+        querySelector: (s) => (s === ".thead" ? head : s === ".tfoot" ? foot : s === "img" || s === "img.thumb" ? img : null),
         img,
       };
     });
@@ -80,6 +80,25 @@ async function setup(view) {
 }
 
 for (const view of ["all", "rotation"]) {
+  test(`${view}: the patch targets the thumbnail <img class="thumb">, not the first <img> in the tile`, async () => {
+    const { c, dom, resign } = await setup(view);
+    assert.ok(dom.tiles.every((t) => /(^|\s)thumb(\s|$)/.test(t.img.attrs.class || "")), "the thumbnail carries class thumb");
+    // Another image ahead of the thumbnail (a badge icon, say).
+    for (const t of dom.tiles) {
+      const decoy = { attrs: { src: "/icon.svg" }, getAttribute: (k) => decoy.attrs[k] ?? null, setAttribute: (k, v) => { decoy.attrs[k] = v; } };
+      const query = t.querySelector;
+      t.decoy = decoy;
+      t.querySelector = (s) => (s === "img" ? decoy : s === "img.thumb" ? t.img : query(s));
+    }
+    resign("two");
+    await c._load();
+    await flush();
+    for (const t of dom.tiles) {
+      assert.equal(t.decoy.attrs.src, "/icon.svg", "the other image is left alone");
+      assert.equal(t.img.attrs.src, `/thumb/${t.dataset.id}?authSig=two`);
+    }
+  });
+
   test(`${view}: an index refresh with re-signed thumbnails updates each tile's img src in place`, async () => {
     const { c, dom, renders, resign } = await setup(view);
     assert.ok(dom.tiles.every((t) => t.img.attrs.src.endsWith("?authSig=one")), "first signature");
