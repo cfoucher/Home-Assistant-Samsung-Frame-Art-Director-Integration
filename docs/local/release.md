@@ -161,18 +161,34 @@ After installing, verify:
   the Art Mode poll, so a TV that fell asleep after Home Assistant started
   made it unavailable after two failed polls, and On could not be pressed.
   While the TV cannot be reached the switch shows off, not unknown.
-- **On wakes the TV and waits for it.** It sends the Wake-on-LAN packet,
-  retries the TV connection at once, waits up to 45 s for the TV to answer,
-  then turns Art Mode on (with the power key when that option is set). The
-  wait uses the Art lock like every other TV call and is bounded, so a stuck
-  call or Reset TV connection cannot hold it longer.
+- **On wakes the TV and waits for it.** An awake TV (REST reports PowerState
+  on) gets Art Mode at once. Otherwise On sends the Wake-on-LAN packet,
+  retries the TV connection at once, and waits up to 60 s for PowerState on
+  and the connection. It then turns Art Mode on and reads the status back,
+  retrying every 4 s for up to 45 s: a TV that has just woken, or is in
+  normal TV mode, may not switch at the first try. `set_artmode` with
+  `enabled: true` does the same.
+  - The POWER key is never sent to a TV that reports PowerState on: on a TV
+    in TV mode it toggles. It is used only for a TV in standby without
+    Wake-on-LAN, once.
+  - One sequence runs per frame: a second tap or `set_artmode` during one
+    waits for it and gets its result, without another Wake-on-LAN or retry
+    run. Reset TV connection stops it for every caller.
+  - The Art lock is not held between attempts. Each phase has a hard bound
+    (plus 20 s for a stuck call), so the worst case is about
+    (60 + 20) + (45 + 20) = 145 s.
 - **set_artmode and the Art Mode switch report failure** instead of
-  succeeding silently: "The TV is asleep or off the network" when the TV did
-  not answer, "Art Mode is still off on <host>; the TV did not switch on"
-  when it answered without switching, and "Sent Wake-on-LAN; the TV did not
-  answer within 45 s. The TV is asleep or off the network" when a wake was
-  not answered. Automations that call it with `continue_on_error: true` are
-  not affected. The media player's own on/off keeps the silent behaviour.
+  succeeding silently:
+  - "The TV is asleep or off the network" when the TV did not answer;
+  - "Sent Wake-on-LAN; the TV did not answer within 60 s. The TV is asleep or
+    off the network" when a wake was not answered;
+  - "Woke the TV but it did not enter Art Mode within 45 s (…)", or "The TV
+    did not enter Art Mode within 45 s (…)" for an awake TV;
+  - "Art Mode is still off on <host>; the TV did not switch on" for a single
+    attempt.
+  
+  Automations that call it with `continue_on_error: true` are not affected.
+  The media player's own on/off keeps the silent behaviour.
 - Fixed: the card's open view keeps working thumbnails past the 12 h URL
   signature. An index refresh now updates a tile's image URL when it changed.
 
@@ -181,7 +197,9 @@ After installing, verify:
 - the card resource reads `?v=2.1.1`;
 - with Wake-on-LAN set and the TV put to sleep after a restart, the Art Mode
   switch stays available and shows off; On wakes the TV into Art Mode, or
-  reports "Sent Wake-on-LAN; the TV did not answer" after about 45 s;
+  reports "Sent Wake-on-LAN; the TV did not answer" after about 60 s;
+- with the TV on in normal TV mode, On switches it to Art Mode without
+  turning it off;
 - `set_artmode` with the TV unplugged fails with the asleep message.
 
 ## Steps
