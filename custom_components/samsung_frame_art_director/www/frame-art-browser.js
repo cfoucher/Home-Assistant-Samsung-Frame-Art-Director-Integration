@@ -336,6 +336,7 @@ class FrameArtBrowser extends HTMLElement {
       head.innerHTML = rotation ? this._ptileHeadInner(i, current) : this._libHeadInner(current);
       foot.innerHTML = this._tileFootInner(item, this._esc(name), onTv.has(name));
       if (rotation && el.classList) el.classList.toggle("current", current);
+      this._patchThumb(el, item);
     });
     const total = this._pageTotal();
     const count = root.querySelector(".panel.viewer .panel-head .count");
@@ -344,6 +345,19 @@ class FrameArtBrowser extends HTMLElement {
     if (end) end.innerHTML = this._pageEndInner(Math.min(this._visible, total), total);
     if (this._lightbox) this._rerenderLightbox();
     return true;
+  }
+
+  // 2.1.1: thumbnail URLs are signed for 12 h (index.py SIGN_EXPIRY). A view
+  // left open gets the re-signed URL from the next index refresh; write it
+  // only when it changed, so an unchanged tile does not reload its image.
+  _patchThumb(el, item) {
+    if (!item || !item.thumb || !el || typeof el.querySelector !== "function") return;
+    const img = el.querySelector("img");
+    if (!img || typeof img.getAttribute !== "function") return;
+    if (img.getAttribute("src") !== item.thumb) img.setAttribute("src", item.thumb);
+    // Lazy loaders that keep the real URL in data-src (none in this card yet).
+    const lazy = img.getAttribute("data-src");
+    if (lazy !== null && lazy !== item.thumb) img.setAttribute("data-src", item.thumb);
   }
 
   _countText() {
