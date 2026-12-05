@@ -164,13 +164,121 @@ async def test_a_reset_stops_the_retries(hass, clock):
     client.async_set_artmode.assert_awaited_once()
 
 
-async def test_the_power_key_is_pressed_on_the_first_attempt_only(hass, clock):
-    client = _tv(clock, awake_at=0, art_at=10)
+PK = {"use_power_key_on_off": True}
+
+
+def _with_power_key(client):
+    client.async_get_artmode_status = AsyncMock(return_value="off")  # TV mode
+    client.async_send_key = AsyncMock()
+    return client
+
+
+async def test_an_awake_tv_in_tv_mode_never_gets_the_power_key(hass, clock):
+    """Review fix: PowerState just read on, so KEY_POWER would toggle the TV
+    (the user's Harmony TV -> Music case). The first set fails here."""
+    client = _with_power_key(_tv(clock, awake_at=0, art_at=10))
+    with patch(f"{PKG}.asyncio.sleep", AsyncMock()):
+        await art_mode_on.async_turn_art_mode_on(hass, PK, client, MagicMock())
+    assert len(client.set_times) > 1, "the first set failed and was retried"
+    client.async_send_key.assert_not_awaited()
+
+
+async def test_a_woken_tv_never_gets_the_power_key(hass, clock):
+    client = _with_power_key(_tv(clock, awake_at=5, art_at=20))
+    with patch(f"{PKG}.async_send_wake_on_lan", _wol(clock)), patch(f"{PKG}.asyncio.sleep", AsyncMock()):
+        await art_mode_on.async_turn_art_mode_on(hass, {**WOL, **PK}, client, MagicMock())
+    client.async_send_key.assert_not_awaited()
+
+
+async def test_an_asleep_tv_without_wake_on_lan_gets_the_power_key_at_most_once(hass, clock):
+    """Standby: REST does not report on, the Art channel answers 'off'."""
+    client = MagicMock()
+    client.host = "frame.local"
+    client.tv_ready = True
+    client.async_tv_awake = AsyncMock(return_value=False)
     client.async_get_artmode_status = AsyncMock(return_value="off")
     client.async_send_key = AsyncMock()
-    with patch(f"{PKG}.asyncio.sleep", AsyncMock()):
-        await art_mode_on.async_turn_art_mode_on(hass, {"use_power_key_on_off": True}, client, MagicMock())
+
+    async def _set(enabled, verify=False):
+        if verify:
+            raise HomeAssistantError("Art Mode is still off on frame.local; the TV did not switch on")
+
+    client.async_set_artmode = AsyncMock(side_effect=_set)
+    with patch(f"{PKG}.asyncio.sleep", AsyncMock()), pytest.raises(HomeAssistantError, match="still off"):
+        await art_mode_on.async_turn_art_mode_on(hass, PK, client, MagicMock())
     client.async_send_key.assert_awaited_once_with("KEY_POWER")
+
+
+# -- one sequence per client (review fix) ------------------------------------
+
+
+async def test_concurrent_turn_ons_share_one_sequence(hass, clock):
+    from custom_components.samsung_frame_art_director.runtime import SamsungFrameRuntimeData
+
+    client = _with_power_key(_tv(clock, awake_at=5, art_at=20))
+    runtime = SamsungFrameRuntimeData(client=client)
+    wol = _wol(clock)
+    kick = MagicMock()
+    opts = {**WOL, **PK}
+    with patch(f"{PKG}.async_send_wake_on_lan", wol):
+        first = asyncio.create_task(art_mode_on.async_turn_art_mode_on(hass, opts, client, kick, runtime=runtime))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(art_mode_on.async_turn_art_mode_on(hass, opts, client, kick, runtime=runtime))
+        results = await asyncio.gather(first, second, return_exceptions=True)
+    assert results == [None, None], results
+    wol.assert_awaited_once()
+    client.async_send_key.assert_not_awaited()
+    # The joiner adds one quick verified apply after the shared sequence.
+    sequence = [t for t in client.set_times if t < 20]
+    assert len(client.set_times) == len(sequence) + 2, client.set_times
+    assert runtime.art_on_task is None, "cleared when done"
+
+
+async def test_a_joiner_gets_the_running_sequences_failure(hass, clock):
+    from custom_components.samsung_frame_art_director.runtime import SamsungFrameRuntimeData
+
+    client = _tv(clock, awake_at=None, art_at=None)
+    runtime = SamsungFrameRuntimeData(client=client)
+    wol = _wol(clock)
+    with patch(f"{PKG}.async_send_wake_on_lan", wol):
+        first = asyncio.create_task(art_mode_on.async_turn_art_mode_on(hass, WOL, client, MagicMock(), runtime=runtime))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(art_mode_on.async_turn_art_mode_on(hass, WOL, client, MagicMock(), runtime=runtime))
+        results = await asyncio.gather(first, second, return_exceptions=True)
+    assert all(isinstance(r, TvAsleepError) and "did not answer" in str(r) for r in results), results
+    wol.assert_awaited_once()
+    assert client.set_times == []
+
+
+async def test_reset_tv_connection_aborts_the_sequence_for_every_caller(hass):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.samsung_frame_art_director import button
+    from custom_components.samsung_frame_art_director.runtime import SamsungFrameRuntimeData
+
+    never = asyncio.Event()
+    client = MagicMock()
+    client.host = "frame.local"
+    client.tv_ready = True
+    client.async_reset_connection = AsyncMock()
+
+    async def _probe():  # a REST probe that hangs
+        await never.wait()
+
+    client.async_tv_awake = AsyncMock(side_effect=_probe)
+    entry = MockConfigEntry(domain="samsung_frame_art_director", data={"host": "frame.local"}, title="Living")
+    entry.runtime_data = SamsungFrameRuntimeData(client=client)
+    runtime = entry.runtime_data
+    first = asyncio.create_task(art_mode_on.async_turn_art_mode_on(hass, WOL, client, MagicMock(), runtime=runtime))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(art_mode_on.async_turn_art_mode_on(hass, WOL, client, MagicMock(), runtime=runtime))
+    await asyncio.sleep(0)
+    await button.FrameResetConnectionButton(entry).async_press()
+    results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), 2)
+    assert all(isinstance(r, TvResetError) for r in results), results
+    assert "Reset TV connection" in str(results[0])
+    client.async_reset_connection.assert_awaited_once()
+    assert runtime.art_on_task is None
 
 
 async def test_not_awake_without_wake_on_lan_gets_one_attempt(hass, clock):

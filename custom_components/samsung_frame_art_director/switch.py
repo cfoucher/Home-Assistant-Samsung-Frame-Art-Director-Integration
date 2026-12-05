@@ -222,7 +222,13 @@ class FrameArtModeSwitch(TvBackedEntity, CoordinatorEntity, SwitchEntity):
         from .art_mode_on import async_turn_art_mode_on
 
         try:
-            await async_turn_art_mode_on(self.hass, self._entry.options, self._client, self._kick)
+            await async_turn_art_mode_on(
+                self.hass,
+                self._entry.options,
+                self._client,
+                self._kick,
+                runtime=self._entry.runtime_data,
+            )
         except Exception as err:  # noqa: BLE001
             error = art_mode_error(err, True)
             if error is err:

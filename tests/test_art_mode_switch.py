@@ -139,7 +139,8 @@ PKG = "custom_components.samsung_frame_art_director"
 def short_waits():
     """2.1.1: the wake wait (60 s) and the Art Mode retries (45 s); short here."""
     with (
-        patch.object(art_mode_on, "WAKE_ANSWER_SECONDS", 0.3),
+        # Real time: wide enough for a loaded test machine.
+        patch.object(art_mode_on, "WAKE_ANSWER_SECONDS", 2),
         patch.object(art_mode_on, "WAKE_POLL_SECONDS", 0.01),
         patch.object(art_mode_on, "ART_ON_RETRY_SECONDS", 0.2),
         patch.object(art_mode_on, "ART_ON_RETRY_INTERVAL", 0.01),
@@ -164,7 +165,7 @@ async def test_turn_on_while_asleep_wakes_waits_for_the_handshake_then_applies(h
     kick.assert_called()
     apply.assert_awaited_once()
     assert apply.await_args.args[1:] == (WOL, client, True)
-    assert apply.await_args.kwargs == {"verify": True, "send_wol": False, "power_key": True}
+    assert apply.await_args.kwargs == {"verify": True, "send_wol": False, "power_key": False}
     assert entity.is_on is True
 
 
@@ -248,8 +249,21 @@ async def test_turn_on_after_falling_asleep_wakes_waits_for_an_answer_then_appli
     entity._entry.runtime_data.kick_tv_connect.assert_called()
     assert client.async_tv_awake.await_count == 3
     apply.assert_awaited_once()
-    assert apply.await_args.kwargs == {"verify": True, "send_wol": False, "power_key": True}
+    assert apply.await_args.kwargs == {"verify": True, "send_wol": False, "power_key": False}
     assert entity.is_on is True
+
+
+@pytest.mark.parametrize("options", [WOL])
+async def test_turn_on_joins_the_frames_single_sequence(hass, art, options):
+    """Review fix: one wake-and-retry sequence per client (runtime)."""
+    entity, _client, coordinator = art
+    sequence = AsyncMock()
+    with (
+        patch.object(art_mode_on, "async_turn_art_mode_on", sequence),
+        patch.object(coordinator, "async_request_refresh", AsyncMock()),
+    ):
+        await entity.async_turn_on()
+    assert sequence.await_args.kwargs["runtime"] is entity._entry.runtime_data
 
 
 @pytest.mark.parametrize("options", [WOL])

@@ -245,6 +245,25 @@ async def test_the_action_asks_for_a_verified_result(hass):
     client.async_set_artmode.assert_awaited_once_with(True, verify=True)
 
 
+async def test_the_action_joins_the_frames_single_sequence(hass):
+    """Review fix: set_artmode(true) shares the switch's sequence per client."""
+    from custom_components.samsung_frame_art_director import art_mode_on, async_setup
+
+    hass.http = MagicMock(async_register_static_paths=AsyncMock())
+    assert await async_setup(hass, {})
+    runtime = SimpleNamespace(client=_mock_client(), kick_tv_connect=MagicMock())
+    target = SimpleNamespace(runtime=runtime, entry=SimpleNamespace(options={}))
+    sequence = AsyncMock()
+    with (
+        patch(f"{PKG}.async_resolve_action_targets", AsyncMock(return_value=[target])),
+        patch.object(art_mode_on, "async_turn_art_mode_on", sequence),
+    ):
+        await hass.services.async_call(
+            "samsung_frame_art_director", "set_artmode", {"enabled": True}, blocking=True
+        )
+    assert sequence.await_args.kwargs["runtime"] is runtime
+
+
 async def test_the_action_raises_the_asleep_message(hass):
     client = _mock_client()
     client.async_set_artmode.side_effect = TvAsleepError()

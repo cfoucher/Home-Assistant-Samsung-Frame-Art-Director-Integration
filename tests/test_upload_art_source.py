@@ -538,21 +538,19 @@ async def test_delete_art_reports_a_rejected_identifier(hass, upload_service):
 async def test_power_key_wake_requires_explicit_off_status(hass, upload_service):
     """An unknown status must not trigger the toggle-style POWER key."""
     upload_service.async_get_artmode_status.return_value = None
-    upload_service.async_tv_awake = AsyncMock(return_value=True)
+    # 2.1.1: the POWER key path is for a TV in standby (REST not reporting on);
+    # an awake or woken TV never gets it.
+    upload_service.async_tv_awake = AsyncMock(return_value=False)
 
-    await hass.services.async_call(
-        DOMAIN,
-        "set_artmode",
-        {"enabled": True},
-        blocking=True,
-    )
+    with pytest.raises(TvAsleepError):  # 2.1.1: no status is reported as asleep
+        await hass.services.async_call(
+            DOMAIN,
+            "set_artmode",
+            {"enabled": True},
+            blocking=True,
+        )
 
-    # 2.1.1: the unanswered status read is retried with a verified call
-    # (the mock TV accepts it), still without the POWER key.
-    assert upload_service.async_set_artmode.await_args_list == [
-        call(True),
-        call(True, verify=True),
-    ]
+    upload_service.async_set_artmode.assert_awaited_once_with(True)
     upload_service.async_send_key.assert_not_awaited()
 
 
@@ -560,6 +558,7 @@ async def test_power_key_wake_reports_a_tv_that_never_answers(hass, upload_servi
     """2.1.1: set_artmode raises the asleep message instead of succeeding."""
     upload_service.async_get_artmode_status.return_value = None
     upload_service.async_tv_awake = AsyncMock(return_value=True)
+
     async def _set(enabled, verify=False):
         if verify:  # the unverified first call is only logged by the real client
             raise TvAsleepError
@@ -583,7 +582,7 @@ async def test_power_key_wake_reports_a_tv_that_never_answers(hass, upload_servi
 async def test_power_key_wakes_tv_after_explicit_off_status(hass, upload_service):
     """An explicitly off TV gets POWER and Art Mode is reasserted."""
     upload_service.async_get_artmode_status.return_value = "off"
-    upload_service.async_tv_awake = AsyncMock(return_value=True)
+    upload_service.async_tv_awake = AsyncMock(return_value=False)  # standby
 
     with patch(
         "custom_components.samsung_frame_art_director.asyncio.sleep",

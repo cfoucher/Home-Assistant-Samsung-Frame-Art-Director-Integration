@@ -440,7 +440,9 @@ def _register_domain_actions(hass: HomeAssistant) -> None:
                 if enabled:
                     # 2.1.1: wake when needed, then verified with retries
                     # (the wake kicks the connect loop itself).
-                    await async_turn_art_mode_on(hass, target.entry.options, client, kick)
+                    await async_turn_art_mode_on(
+                        hass, target.entry.options, client, kick, runtime=target.runtime
+                    )
                 else:
                     try:
                         await async_apply_artmode(
@@ -1189,6 +1191,10 @@ async def _async_setup_frame(hass: HomeAssistant, entry: SamsungFrameConfigEntry
     entry.runtime_data.stop_tv_connect = _stop_connect_loop
     entry.runtime_data.kick_tv_connect = _kick_connect_loop
     entry.async_on_unload(_stop_connect_loop)
+    # 2.1.1: an unload stops a running Art Mode on sequence.
+    from .art_mode_on import abort_art_mode_on
+
+    entry.async_on_unload(partial(abort_art_mode_on, entry.runtime_data))
     return ok
 
 

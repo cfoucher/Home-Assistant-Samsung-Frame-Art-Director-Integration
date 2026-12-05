@@ -51,7 +51,12 @@ class FrameResetConnectionButton(ButtonEntity):
         self._attr_device_info = frame_device_info(entry)
 
     async def async_press(self) -> None:
+        from .art_mode_on import abort_art_mode_on
+
         runtime = self._entry.runtime_data
+        # 2.1.1: a running Art Mode on sequence stops too (its waits hold no
+        # TV call for the reset to abort); every caller gets the reset error.
+        abort_art_mode_on(runtime)
         await runtime.client.async_reset_connection()
         # A TV that slept through startup: try it now, not at the next back-off.
         kick = getattr(runtime, "kick_tv_connect", None)
